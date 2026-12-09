@@ -1,0 +1,122 @@
+"""Unit tests for the Pydantic contracts and the Director JSON utilities."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+from pydantic import ValidationError
+
+from studio.director import _extract_json, scaffold_project_dir
+from studio.schemas import ProjectManifest
+
+
+def make_scene(**overrides: object) -> dict:
+    """Return a valid scene dict, applying any overrides."""
+    scene: dict = {
+        "scene_id": 1,
+        "duration_sec": 3.0,
+        "narration_text": "",
+        "image_prompt": (
+            "A battle-worn knight in realistic rain-soaked armor, cinematic moonlight, "
+            "85mm lens, detailed skin texture, 100% photorealistic live-action"
+        ),
+        "motion_prompt": "Slow push-in on the knight's face as rain droplets fall",
+        "camera_movement": "push_in",
+        "sfx_cue": "heavy rain, distant thunder, low bass impact",
+    }
+    scene.update(overrides)
+    return scene
+
+
+def make_manifest(**overrides: object) -> dict:
+    """Return a valid manifest dict (4 scenes summing to 15.0s), applying overrides."""
+    manifest: dict = {
+        "project_id": "knight_reel",
+        "title": "The Last Knight",
+        "language": "en",
+        "target_duration_sec": 15.0,
+        "hook_text_overlay": "He was never supposed to survive",
+        "caption": "Dark fantasy short about a knight who trades everything.",
+        "hashtags": ["darkfantasy", "liveaction", "aigc"],
+        "music_mood": "slow dark orchestral with taiko drums, royalty-free",
+        "cta_comment_question": "Would you take this deal?",
+        "scenes": [
+            make_scene(scene_id=1, duration_sec=4.0),
+            make_scene(scene_id=2, duration_sec=4.0),
+            make_scene(scene_id=3, duration_sec=4.0),
+            make_scene(scene_id=4, duration_sec=3.0),
+        ],
+    }
+    manifest.update(overrides)
+    return manifest
+
+
+def test_valid_manifest_passes() -> None:
+    manifest = ProjectManifest.model_validate(make_manifest())
+    assert manifest.project_id == "knight_reel"
+    assert manifest.aspect_ratio == "9:16"
+    assert len(manifest.scenes) == 4
+
+
+def test_invalid_project_id_rejected() -> None:
+    with pytest.raises(ValidationError, match="project_id"):
+        ProjectManifest.model_validate(make_manifest(project_id="Invalid Slug!"))
+
+
+def test_hook_with_more_than_eight_words_rejected() -> None:
+    with pytest.raises(ValidationError, match="at most 8 words"):
+        ProjectManifest.model_validate(
+            make_manifest(hook_text_overlay="one two three four five six seven eight nine")
+        )
+
+
+def test_non_sequential_scene_ids_rejected() -> None:
+    scenes = make_manifest()["scenes"]
+    scenes[2]["scene_id"] = 9
+    with pytest.raises(ValidationError, match="sequential"):
+        ProjectManifest.model_validate(make_manifest(scenes=scenes))
+
+
+def test_total_duration_out_of_range_rejected() -> None:
+    scenes = [make_scene(scene_id=i, duration_sec=1.5) for i in range(1, 5)]
+    with pytest.raises(ValidationError, match="total scene duration"):
+        ProjectManifest.model_validate(make_manifest(scenes=scenes))
+
+
+def test_hashtags_normalized_with_hash() -> None:
+    manifest = ProjectManifest.model_validate(
+        make_manifest(hashtags=["darkfantasy", "#liveaction", " aigc "])
+    )
+    assert manifest.hashtags == ["#darkfantasy", "#liveaction", "#aigc"]
+
+
+def test_extract_json_strips_think_block() -> None:
+    raw = "<think>Let me plan this reel scene by scene...</think>\n" + json.dumps(make_manifest())
+    assert json.loads(_extract_json(raw))["project_id"] == "knight_reel"
+
+
+def test_extract_json_strips_markdown_fence() -> None:
+    raw = "Here is the manifest:\n```json\n" + json.dumps(make_manifest()) + "\n```\nDone!"
+    assert json.loads(_extract_json(raw))["project_id"] == "knight_reel"
+
+
+def test_extract_json_plain_object() -> None:
+    raw = json.dumps(make_manifest())
+    assert json.loads(_extract_json(raw))["project_id"] == "knight_reel"
+
+
+def test_scaffold_project_dir_creates_structure(tmp_path) -> None:
+    manifest = ProjectManifest.model_validate(make_manifest())
+    project_dir = scaffold_project_dir(tmp_path, manifest)
+
+    assert project_dir == tmp_path / "knight_reel"
+    for name in ("01_images", "02_clips", "03_audio", "04_subtitles", "05_output"):
+        assert (project_dir / name).is_dir()
+
+    manifest_path = project_dir / "manifest.json"
+    assert manifest_path.is_file()
+    reloaded = ProjectManifest.model_validate(
+        json.loads(manifest_path.read_text(encoding="utf-8"))
+    )
+    assert reloaded == manifest
