@@ -1,0 +1,38 @@
+# Entorno Python y caches
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# Secretos y configuración local
+.env
+*.pem
+*.token
+*.key
+
+# Assets pesados generados por IA (NO se suben a GitHub)
+projects/*/01_images/*
+projects/*/02_clips/*
+projects/*/03_audio/*
+projects/*/04_subtitles/*
+projects/*/05_output/*
+!projects/.gitkeep
+!workflows/.gitkeep
+
+# Binarios, modelos y media
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.onnx
+*.gguf
+*.mp4
+*.mov
+*.mkv
+*.wav
+*.mp3
+*.png
+*.jpg
+*.jpeg
+*.webp

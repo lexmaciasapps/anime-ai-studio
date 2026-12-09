@@ -1,0 +1,154 @@
+"""Pydantic v2 data contracts for episode projects (the single source of truth)."""
+
+from __future__ import annotations
+
+import re
+from typing import Literal
+
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+CameraMovement = Literal[
+    "static",
+    "push_in",
+    "pull_out",
+    "pan_left",
+    "pan_right",
+    "tilt_up",
+    "orbit",
+    "handheld_shake",
+]
+
+AssetStatus = Literal["pending", "rendered", "approved", "needs_redo"]
+
+DEFAULT_NEGATIVE_PROMPT = (
+    "anime, cartoon, 2d, 3d render, cgi, illustration, painting, drawing, watermark, "
+    "signature, logo, text, letters, words, subtitles, black bars, letterbox, borders, "
+    "blurry, low quality, low resolution, deformed, disfigured, bad anatomy, extra limbs, "
+    "extra fingers, mutated hands, plastic skin, oversaturated, doll-like face"
+)
+
+_PROJECT_ID_PATTERN = re.compile(r"^[a-z0-9_]+$")
+_MAX_HOOK_WORDS = 8
+_MIN_HASHTAGS = 3
+_MAX_HASHTAGS = 6
+_MIN_SCENES = 4
+_MIN_TOTAL_DURATION = 15.0
+_MAX_TOTAL_DURATION = 95.0
+
+
+class Scene(BaseModel):
+    """One shot of the vertical reel, from script to final clip."""
+
+    scene_id: int = Field(ge=1, description="Sequential scene number, starting at 1.")
+    duration_sec: float = Field(
+        ge=1.5,
+        le=6.0,
+        description="Shot duration in seconds (kept short for TikTok retention).",
+    )
+    narration_text: str = Field(
+        default="",
+        max_length=220,
+        description="Voice-over line; may be empty for pure visual/SFX impact scenes.",
+    )
+    image_prompt: str = Field(
+        min_length=20,
+        description=(
+            "English photorealistic live-action prompt for Z-Image-Turbo / FLUX: subject, "
+            "realistic wardrobe, cinematic lighting, 85mm/35mm lens, skin texture. "
+            "Never mention 'anime style'."
+        ),
+    )
+    negative_prompt: str = Field(
+        default=DEFAULT_NEGATIVE_PROMPT,
+        description="Anti-2D/cartoon/watermark/black-bars guard for image generation.",
+    )
+    motion_prompt: str = Field(
+        min_length=10,
+        description="English motion direction for Wan 2.2 / LTX-2.5 image-to-video.",
+    )
+    camera_movement: CameraMovement
+    sfx_cue: str = Field(
+        min_length=3,
+        description="Sound design cue, e.g. 'heavy rain, distant thunder, low bass impact'.",
+    )
+    image_status: AssetStatus = "pending"
+    clip_status: AssetStatus = "pending"
+    audio_status: AssetStatus = "pending"
+    image_path: str | None = None
+    clip_path: str | None = None
+    audio_path: str | None = None
+
+
+class ProjectManifest(BaseModel):
+    """Full contract of one episode project (persisted as manifest.json)."""
+
+    project_id: str = Field(description="Slug: [a-z0-9_]+ only.")
+    title: str = Field(min_length=3, max_length=120)
+    language: Literal["en", "es"]
+    target_duration_sec: float = Field(ge=15.0, le=95.0)
+    aspect_ratio: Literal["9:16"] = "9:16"
+    fps: Literal[24, 30] = 24
+    hook_text_overlay: str = Field(
+        description="On-screen hook for the TikTok top safe zone (max 8 words)."
+    )
+    caption: str = Field(min_length=5, max_length=300)
+    hashtags: list[str] = Field(
+        description="3 to 6 hashtags; '#' is added automatically when missing."
+    )
+    music_mood: str = Field(
+        description="Royalty-free music mood description; never a real copyrighted song."
+    )
+    cta_comment_question: str = Field(
+        description="Final question designed to drive comments."
+    )
+    is_aigc: bool = Field(
+        default=True,
+        description="Must stay true: the content is AI-generated and must be labeled.",
+    )
+    scenes: list[Scene] = Field(min_length=_MIN_SCENES)
+
+    @field_validator("project_id")
+    @classmethod
+    def _validate_project_id(cls, value: str) -> str:
+        if not _PROJECT_ID_PATTERN.match(value):
+            raise ValueError("project_id must match [a-z0-9_]+ (lowercase slug)")
+        return value
+
+    @field_validator("hook_text_overlay")
+    @classmethod
+    def _validate_hook_word_count(cls, value: str) -> str:
+        words = value.split()
+        if len(words) > _MAX_HOOK_WORDS:
+            raise ValueError(f"hook_text_overlay must have at most {_MAX_HOOK_WORDS} words")
+        return value
+
+    @field_validator("hashtags")
+    @classmethod
+    def _normalize_hashtags(cls, value: list[str]) -> list[str]:
+        normalized: list[str] = []
+        for tag in value:
+            tag = tag.strip()
+            if not tag:
+                continue
+            if not tag.startswith("#"):
+                tag = f"#{tag}"
+            normalized.append(tag)
+        if not _MIN_HASHTAGS <= len(normalized) <= _MAX_HASHTAGS:
+            raise ValueError(
+                f"hashtags must contain between {_MIN_HASHTAGS} and {_MAX_HASHTAGS} tags"
+            )
+        return normalized
+
+    @model_validator(mode="after")
+    def _validate_scene_sequence(self) -> ProjectManifest:
+        scene_ids = [scene.scene_id for scene in self.scenes]
+        expected = list(range(1, len(scene_ids) + 1))
+        if scene_ids != expected:
+            raise ValueError("scene_id values must be sequential starting at 1")
+        total = sum(scene.duration_sec for scene in self.scenes)
+        if not _MIN_TOTAL_DURATION <= total <= _MAX_TOTAL_DURATION:
+            raise ValueError(
+                f"total scene duration ({total:.1f}s) must be between "
+                f"{_MIN_TOTAL_DURATION} and {_MAX_TOTAL_DURATION} seconds"
+            )
+        return self
