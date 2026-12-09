@@ -1,0 +1,146 @@
+Actúa como un Arquitecto de Software Senior en Python sobre CachyOS (Arch Linux). 
+Vamos a construir el Bloque 1 del proyecto `anime-ai-studio`: un sistema agéntico modular para producir reels verticales (9:16) de "Anime Live-Action / Dark Fantasy" hechos 100% en local.
+
+CONTEXTO DEL REPOSITORIO:
+- Este directorio ya fue clonado desde GitHub y ya contiene `README.md` y `LICENSE`. NO borres ni sobrescribas `LICENSE` ni `README.md` (si quieres, solo puedes agregar al final de `README.md` una sección breve con los comandos de arranque cuando termines).
+
+ALCANCE ESTRICTO DEL BLOQUE 1:
+1. Configuración de `uv` (Python 3.12) y `.gitignore` blindado para assets pesados y secretos.
+2. El archivo `AGENTS.md` con reglas estrictas para ti (OpenCode) sobre cómo operar proyectos en `projects/`.
+3. El contrato estricto de datos en Pydantic v2 (`src/studio/schemas.py`).
+4. El módulo Director (`src/studio/director.py`) que se conecta a una API OpenAI-compatible local (Strata / LM Studio, configurable por `.env`) para generar un guion cinematográfico estructurado, validarlo contra el esquema y crear una carpeta de episodio editable (`projects/<slug>/`).
+5. Una CLI en Typer + Rich (`src/studio/cli.py`) con los comandos `new`, `validate` e `inspect`.
+6. Suite de pruebas unitarias con `pytest` (`tests/test_schemas.py`).
+
+REQUISITOS TÉCNICOS ESTRICTOS:
+- Usa `uv` para gestionar el entorno y crea `pyproject.toml` con dependencias mínimas: `pydantic>=2.9`, `pydantic-settings>=2.6`, `openai>=1.55`, `typer>=0.15`, `rich>=13.9`, `python-dotenv>=1.0`, y en `[dependency-groups] dev`: `pytest>=8.3`, `ruff>=0.8`. Configura `[project.scripts]` con `studio = "studio.cli:app"` y build system con `hatchling` (`packages = ["src/studio"]`).
+- Crea la estructura exacta:
+  - `.gitignore`
+  - `.env.example`
+  - `AGENTS.md`
+  - `pyproject.toml`
+  - `workflows/.gitkeep`
+  - `projects/.gitkeep`
+  - `src/studio/__init__.py`
+  - `src/studio/config.py`
+  - `src/studio/schemas.py`
+  - `src/studio/prompts.py`
+  - `src/studio/director.py`
+  - `src/studio/cli.py`
+  - `tests/test_schemas.py`
+
+CONTENIDO OBLIGATORIO DE `.gitignore`:
+Crea el archivo `.gitignore` con exactamente las siguientes líneas entre los marcadores INICIO y FIN:
+
+--- INICIO .gitignore ---
+# Entorno Python y caches
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# Secretos y configuración local
+.env
+*.pem
+*.token
+*.key
+
+# Assets pesados generados por IA (NO se suben a GitHub)
+projects/*/01_images/*
+projects/*/02_clips/*
+projects/*/03_audio/*
+projects/*/04_subtitles/*
+projects/*/05_output/*
+!projects/.gitkeep
+!workflows/.gitkeep
+
+# Binarios, modelos y media
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.onnx
+*.gguf
+*.mp4
+*.mov
+*.mkv
+*.wav
+*.mp3
+*.png
+*.jpg
+*.jpeg
+*.webp
+--- FIN .gitignore ---
+
+DETALLES DE `src/studio/config.py` y `.env.example`:
+- Usa `pydantic-settings` (`BaseSettings`) leyendo desde `.env`:
+  - `LLM_BASE_URL` (default `"http://127.0.0.1:8080/v1"`)
+  - `LLM_API_KEY` (default `"local-no-key-needed"`)
+  - `LLM_MODEL` (default `"qwen"`)
+  - `LLM_TEMPERATURE` (float, default `0.7`)
+  - `COMFYUI_URL` (default `"http://127.0.0.1:8188"`)
+  - `PROJECTS_DIR` (Path, default `Path("projects")`)
+
+DETALLES DE `src/studio/schemas.py`:
+- `CameraMovement` (Literal): `"static"`, `"push_in"`, `"pull_out"`, `"pan_left"`, `"pan_right"`, `"tilt_up"`, `"orbit"`, `"handheld_shake"`.
+- `AssetStatus` (Literal): `"pending"`, `"rendered"`, `"approved"`, `"needs_redo"`.
+- `Scene`:
+  - `scene_id: int` (>= 1)
+  - `duration_sec: float` (entre 1.5 y 6.0 segundos para mantener retención en TikTok)
+  - `narration_text: str` (máx 220 caracteres; puede ir vacío si la escena es puro impacto visual/SFX)
+  - `image_prompt: str` (min 20 chars; prompt detallado en inglés para Z-Image-Turbo / FLUX: sujeto, vestuario realista, iluminación cinematográfica, lente 85mm/35mm, textura de piel, 100% live-action fotorrealista, sin palabras tipo "anime style")
+  - `negative_prompt: str` (con default robusto anti-2D/cartoon/watermarks/black bars)
+  - `motion_prompt: str` (min 10 chars; instrucción de movimiento para Wan 2.2 / LTX-2.5 I2V)
+  - `camera_movement: CameraMovement`
+  - `sfx_cue: str` (min 3 chars; ej. `"heavy rain, distant thunder, low bass impact"`)
+  - `image_status: AssetStatus = "pending"`
+  - `clip_status: AssetStatus = "pending"`
+  - `audio_status: AssetStatus = "pending"`
+  - `image_path: str | None = None`
+  - `clip_path: str | None = None`
+  - `audio_path: str | None = None`
+- `ProjectManifest`:
+  - `project_id: str` (slug válido `[a-z0-9_]+`)
+  - `title: str` (3 a 120 chars)
+  - `language: Literal["en", "es"]`
+  - `target_duration_sec: float` (entre 15.0 y 95.0)
+  - `aspect_ratio: Literal["9:16"] = "9:16"`
+  - `fps: Literal[24, 30] = 24`
+  - `hook_text_overlay: str` (máx 8 palabras para la zona superior segura de TikTok)
+  - `caption: str` (5 a 300 chars)
+  - `hashtags: list[str]` (entre 3 y 6 hashtags; normalizar agregando `#` si falta)
+  - `music_mood: str` (descripción de música libre de derechos; NUNCA mencionar canciones oficiales con copyright)
+  - `cta_comment_question: str` (pregunta final para disparar comentarios)
+  - `is_aigc: bool = True`
+  - `scenes: list[Scene]` (mínimo 4 escenas)
+  - Validador `@model_validator(mode="after")`: la suma de `duration_sec` de todas las escenas debe estar entre 15.0 y 95.0 segundos, y los `scene_id` deben ser secuenciales empezando en 1.
+
+DETALLES DE `src/studio/prompts.py` y `src/studio/director.py`:
+- `prompts.py`: System prompt de director de cine oscuro + reglas de retención de TikTok (gancho brutal en escena 1 de 2–3s, cortes dinámicos, 100% fotorrealista live-action en inglés para `image_prompt`/`motion_prompt` independientemente de si `language` es `es` o `en`, cero música oficial con copyright, y formato JSON estricto con el esquema exacto).
+- `director.py`:
+  - Cliente `OpenAI(base_url=settings.llm_base_url, api_key=settings.llm_api_key)`.
+  - Limpieza robusta de salida JSON (elimina bloques `<think>...</think>` si el modelo emite razonamiento y limpia bloques markdown de código json).
+  - Valida con `ProjectManifest.model_validate(...)` y si falla, hace hasta 2 reintentos enviando el error exacto de Pydantic para autocorrección.
+  - `scaffold_project_dir()` crea `projects/<project_id>/` con las 5 subcarpetas (`01_images`, `02_clips`, `03_audio`, `04_subtitles`, `05_output`) y escribe `manifest.json` formateado.
+
+DETALLES DE `src/studio/cli.py`:
+- Comando `new`: opciones `--idea` (requerida), `--lang` (`en`|`es`, default `en`), `--duration` (int, default `30`), `--slug` (opcional). Llama al director, crea el proyecto e imprime una tabla con `rich` mostrando escena por escena.
+- Comando `validate <project_dir>`: valida `manifest.json` contra `ProjectManifest` y reporta éxito o errores claros.
+- Comando `inspect <project_dir>`: muestra resumen del proyecto, duración real sumada, estado de cada escena (`pending` vs `approved`) y si existen en disco los archivos referenciados.
+
+DETALLES DE `AGENTS.md`:
+- Documenta la estructura del repo, cómo editar o regenerar solo escenas puntuales cambiando `manifest.json` (`*_status` a `"needs_redo"` o `"pending"`), reglas de seguridad (respetar `.gitignore`, nunca usar bots de navegador para subir a TikTok, siempre mantener `is_aigc: true`, nunca usar música oficial con copyright), y los comandos `uv run` disponibles.
+
+DETALLES DE `tests/test_schemas.py`:
+- Pruebas con `pytest` cubriendo: manifest válido, rechazo por `project_id` inválido, rechazo por `hook_text_overlay` > 8 palabras, rechazo por `scene_id` no secuenciales, rechazo por duración total fuera de rango, normalización de `#` en hashtags, y pruebas unitarias del extractor de JSON (`_extract_json` con `<think>` y bloques markdown) y `scaffold_project_dir` usando `tmp_path`.
+
+VERIFICACIÓN FINAL OBLIGATORIA:
+Al terminar de escribir todos los archivos, ejecuta en terminal:
+1. `uv sync`
+2. `uv run pytest -v`
+3. `uv run ruff check .`
+Corrige cualquier error o warning hasta que todo pase 100% en verde. No implementes todavía clientes de ComfyUI, TTS ni FFmpeg; eso corresponde al Bloque 2 y 3.
+
+
+Preguntame si tienes alguna sugerencia, ademas agrega a engram lo pertinente de este primer bloque para tenerlo en contexto mas facilmente
