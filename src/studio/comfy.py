@@ -1,0 +1,913 @@
+"""ComfyUI client: dynamic workflow patching, universal casting, and renders.
+
+The three real workflow exports under ``workflows/`` are patched **in memory**
+(``copy.deepcopy``); the on-disk JSON is never mutated. REST goes through httpx
+(``/upload/image``, ``/prompt``, ``/history/{id}``, ``/view``); progress is
+best-effort observed over ComfyUI's WebSocket, with ``/history`` polling as the
+authoritative completion signal and fallback.
+
+Pipeline stages:
+
+- **A. Casting** (:func:`cast_characters`): anime reference -> live-action
+  portrait via Qwen Edit and the universal casting prompt.
+- **B. Keyframes** (:func:`render_images`): scenes with ``character_refs`` go
+  through Qwen Edit (1-3 characters); scenes without references go through
+  Z-Image-Turbo text-to-image.
+- **C. Clips** (:func:`render_clips`): Wan 2.2 image-to-video animation.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+import random
+import time
+import uuid
+from contextlib import suppress
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import httpx
+import websockets.asyncio.client
+from websockets.exceptions import WebSocketException
+
+from studio.config import Settings, get_settings
+from studio.schemas import ProjectManifest, Scene, slugify_name
+
+QWEN_WORKFLOW = "qwen_edit_api.json"
+Z_IMAGE_WORKFLOW = "z_image_turbo_api.json"
+WAN_WORKFLOW = "wan22_i2v_api.json"
+
+# Z-Image-Turbo native keyframe resolution (the spec pins environment shots to it).
+Z_IMAGE_WIDTH = 720
+Z_IMAGE_HEIGHT = 1280
+# Wan 2.2 I2V clip defaults (vertical 9:16).
+WAN_WIDTH = 576
+WAN_HEIGHT = 1024
+
+_MAX_REF_IMAGES = 3
+_CLONE_ID_START = 1000
+_RENDER_ERRORS = (httpx.HTTPError, OSError, RuntimeError, ValueError, KeyError)
+
+# Universal live-action casting prompt (EXACT wording; negative prompt stays "").
+CASTING_PROMPT = (
+    "Convert the 2D anime illustration in picture 1 into an ultra-photorealistic "
+    "live-action film photograph. Strictly preserve every exact detail from picture 1 "
+    "without altering or inventing anything: keep the exact hairstyle and hair color, "
+    "exact eye color and shape, exact pale fair skin tone, exact facial expression, "
+    "pose, markings, accessories, and exact clothing and colors. Only replace the 2D "
+    "flat cel-shaded drawing texture with realistic human skin pores, individual real "
+    "hair strands, natural fabric weave, and real glass/metal reflections, shot on "
+    "85mm cinema lens with crisp neutral lighting."
+)
+
+
+@dataclass(frozen=True)
+class CastResult:
+    """Outcome for one character casting."""
+
+    name: str
+    status: str  # "cast" | "skipped" | "failed"
+    path: Path | None = None
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class SceneRenderResult:
+    """Outcome for one scene in a render stage."""
+
+    scene_id: int
+    status: str  # "rendered" | "skipped" | "failed"
+    path: Path | None = None
+    detail: str = ""
+
+
+# ---------------------------------------------------------------------------
+# Workflow loading and node discovery
+# ---------------------------------------------------------------------------
+
+
+def _workflow_dir() -> Path:
+    """Repo-root ``workflows/`` when importable, else the cwd-relative one."""
+    candidate = Path(__file__).resolve().parents[2] / "workflows"
+    if candidate.is_dir():
+        return candidate
+    return Path("workflows")
+
+
+def load_workflow(name: str) -> dict[str, Any]:
+    """Load a ComfyUI API-format workflow JSON by file name (fresh dict)."""
+    path = _workflow_dir() / name
+    if not path.is_file():
+        raise FileNotFoundError(f"workflow not found: {path}")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def find_nodes_by_class(workflow: dict[str, Any], class_type: str) -> list[str]:
+    """Node ids whose ``class_type`` matches, in workflow order."""
+    return [
+        node_id
+        for node_id, node in workflow.items()
+        if isinstance(node, dict) and node.get("class_type") == class_type
+    ]
+
+
+def find_nodes_by_title(workflow: dict[str, Any], title: str) -> list[str]:
+    """Node ids whose ``_meta.title`` matches exactly."""
+    return [
+        node_id
+        for node_id, node in workflow.items()
+        if isinstance(node, dict) and (node.get("_meta") or {}).get("title") == title
+    ]
+
+
+def _require_single(workflow: dict[str, Any], class_type: str) -> str:
+    ids = find_nodes_by_class(workflow, class_type)
+    if len(ids) != 1:
+        raise ValueError(f"expected exactly one {class_type} node, found {len(ids)}")
+    return ids[0]
+
+
+def _link_target(value: Any) -> str | None:
+    """Return the node id of a ``[node_id, slot]`` input link, or ``None``."""
+    if isinstance(value, list) and len(value) == 2 and isinstance(value[0], str):
+        return value[0]
+    return None
+
+
+def _trace_to_class(
+    workflow: dict[str, Any], node_id: str, input_key: str, target_class: str
+) -> str | None:
+    """Follow ``input_key`` links until a node of ``target_class`` is found.
+
+    Intermediate conditioning-transform nodes are traversed via their
+    ``conditioning`` input (e.g. FluxKontextMultiReferenceLatentMethod).
+    """
+    seen: set[str] = set()
+    current, key = node_id, input_key
+    while current not in seen:
+        seen.add(current)
+        node = workflow.get(current)
+        if not isinstance(node, dict):
+            return None
+        link = _link_target((node.get("inputs") or {}).get(key))
+        if link is None:
+            return None
+        target = workflow.get(link)
+        if not isinstance(target, dict):
+            return None
+        if target.get("class_type") == target_class:
+            return link
+        current, key = link, "conditioning"
+    return None
+
+
+def qwen_text_encode_nodes(workflow: dict[str, Any]) -> tuple[str, str]:
+    """Return ``(positive_id, negative_id)`` TextEncodeQwenImageEditPlus ids."""
+    ksampler = _require_single(workflow, "KSampler")
+    positive = _trace_to_class(
+        workflow, ksampler, "positive", "TextEncodeQwenImageEditPlus"
+    )
+    negative = _trace_to_class(
+        workflow, ksampler, "negative", "TextEncodeQwenImageEditPlus"
+    )
+    if positive is None or negative is None:
+        raise ValueError("could not trace the Qwen Edit positive/negative text encoders")
+    return positive, negative
+
+
+def z_image_text_encode_nodes(workflow: dict[str, Any]) -> tuple[str, str]:
+    """Return ``(positive_id, negative_id)`` CLIPTextEncode ids."""
+    ksampler = _require_single(workflow, "KSampler")
+    positive = _trace_to_class(workflow, ksampler, "positive", "CLIPTextEncode")
+    negative = _trace_to_class(workflow, ksampler, "negative", "CLIPTextEncode")
+    if positive is None or negative is None:
+        raise ValueError("could not trace the Z-Image positive/negative text encoders")
+    return positive, negative
+
+
+def wan_prompt_nodes(workflow: dict[str, Any]) -> tuple[str, str]:
+    """Return ``(positive_id, negative_id)`` CLIPTextEncode ids via WanImageToVideo."""
+    i2v = _require_single(workflow, "WanImageToVideo")
+    inputs = workflow[i2v].get("inputs") or {}
+    positive = _link_target(inputs.get("positive"))
+    negative = _link_target(inputs.get("negative"))
+    if positive is None or negative is None:
+        raise ValueError("WanImageToVideo has no positive/negative conditioning links")
+    return positive, negative
+
+
+# ---------------------------------------------------------------------------
+# Dynamic workflow patching (deepcopy only: on-disk JSONs are never mutated)
+# ---------------------------------------------------------------------------
+
+
+def _next_clone_id(workflow: dict[str, Any]) -> str:
+    candidate = _CLONE_ID_START
+    while str(candidate) in workflow:
+        candidate += 1
+    return str(candidate)
+
+
+def patch_qwen_edit_workflow(
+    workflow: dict[str, Any],
+    *,
+    uploaded_images: list[str],
+    prompt: str,
+    negative_prompt: str = "",
+    seed: int | None = None,
+) -> dict[str, Any]:
+    """Patch the Qwen Edit workflow for 1-3 uploaded reference images.
+
+    The first image feeds the existing ``LoadImage`` (reaching ``image1`` through
+    ``FluxKontextImageScale``); each additional image clones a ``LoadImage`` node
+    with a fresh id and wires ``[clone_id, 0]`` into ``image2``/``image3`` of ALL
+    ``TextEncodeQwenImageEditPlus`` nodes (positive AND negative).
+    """
+    count = len(uploaded_images)
+    if not 1 <= count <= _MAX_REF_IMAGES:
+        raise ValueError(
+            f"Qwen Edit accepts between 1 and {_MAX_REF_IMAGES} reference images, got {count}"
+        )
+    patched = copy.deepcopy(workflow)
+
+    primary = _require_single(patched, "LoadImage")
+    patched[primary]["inputs"]["image"] = uploaded_images[0]
+
+    clone_ids: list[str] = []
+    for name in uploaded_images[1:]:
+        clone_id = _next_clone_id(patched)
+        patched[clone_id] = {"class_type": "LoadImage", "inputs": {"image": name}}
+        clone_ids.append(clone_id)
+
+    positive, negative = qwen_text_encode_nodes(patched)
+    patched[positive]["inputs"]["prompt"] = prompt
+    patched[negative]["inputs"]["prompt"] = negative_prompt
+    for slot, clone_id in enumerate(clone_ids, start=2):
+        key = f"image{slot}"
+        patched[positive]["inputs"][key] = [clone_id, 0]
+        patched[negative]["inputs"][key] = [clone_id, 0]
+
+    if seed is not None:
+        patched[_require_single(patched, "KSampler")]["inputs"]["seed"] = seed
+    return patched
+
+
+def patch_z_image_workflow(
+    workflow: dict[str, Any],
+    *,
+    prompt: str,
+    negative_prompt: str,
+    width: int,
+    height: int,
+    seed: int,
+) -> dict[str, Any]:
+    """Patch Z-Image-Turbo for a pure environment keyframe (text-to-image)."""
+    patched = copy.deepcopy(workflow)
+    positive, negative = z_image_text_encode_nodes(patched)
+    patched[positive]["inputs"]["text"] = prompt
+    patched[negative]["inputs"]["text"] = negative_prompt
+    latent = _require_single(patched, "EmptySD3LatentImage")
+    patched[latent]["inputs"]["width"] = width
+    patched[latent]["inputs"]["height"] = height
+    patched[_require_single(patched, "KSampler")]["inputs"]["seed"] = seed
+    return patched
+
+
+def patch_wan_i2v_workflow(
+    workflow: dict[str, Any],
+    *,
+    image: str,
+    motion_prompt: str,
+    width: int,
+    height: int,
+    duration_sec: float,
+    seed: int,
+) -> dict[str, Any]:
+    """Patch Wan 2.2 I2V for one animated clip.
+
+    Only the active ``KSamplerAdvanced`` (``add_noise='enable'``) gets the seed;
+    the workflow's own negative guard is preserved untouched on purpose.
+    """
+    patched = copy.deepcopy(workflow)
+    patched[_require_single(patched, "LoadImage")]["inputs"]["image"] = image
+
+    positive, _negative = wan_prompt_nodes(patched)
+    patched[positive]["inputs"]["text"] = motion_prompt
+
+    i2v = _require_single(patched, "WanImageToVideo")
+    patched[i2v]["inputs"]["width"] = width
+    patched[i2v]["inputs"]["height"] = height
+
+    duration_ids = find_nodes_by_title(patched, "Float (Duration)")
+    if len(duration_ids) != 1:
+        raise ValueError(
+            f"expected one 'Float (Duration)' node, found {len(duration_ids)}"
+        )
+    patched[duration_ids[0]]["inputs"]["value"] = duration_sec
+
+    active = [
+        node_id
+        for node_id in find_nodes_by_class(patched, "KSamplerAdvanced")
+        if (patched[node_id].get("inputs") or {}).get("add_noise") == "enable"
+    ]
+    if len(active) != 1:
+        raise ValueError(
+            "expected exactly one active KSamplerAdvanced (add_noise='enable'), "
+            f"found {len(active)}"
+        )
+    patched[active[0]]["inputs"]["noise_seed"] = seed
+    return patched
+
+
+# ---------------------------------------------------------------------------
+# Incremental render selection
+# ---------------------------------------------------------------------------
+
+
+def select_scenes(
+    manifest: ProjectManifest,
+    *,
+    status_field: str,
+    scene: int | None = None,
+    force: bool = False,
+    project_dir: Path | None = None,
+    path_attr: str | None = None,
+) -> list[Scene]:
+    """Return the scenes a render stage should process.
+
+    Batch mode selects scenes whose ``status_field`` is ``"pending"`` or
+    ``"needs_redo"``; ``force=True`` selects every scene; ``scene=N`` selects
+    exactly scene N regardless of status (unknown numbers raise ``ValueError``).
+    When ``project_dir`` and ``path_attr`` are given, only scenes whose
+    ``path_attr`` file exists on disk are kept (e.g. clips need a keyframe).
+    """
+    if scene is not None:
+        for candidate in manifest.scenes:
+            if candidate.scene_id == scene:
+                return [candidate]
+        raise ValueError(f"scene {scene} does not exist in this manifest")
+    if force:
+        selected = list(manifest.scenes)
+    else:
+        selected = [
+            candidate
+            for candidate in manifest.scenes
+            if getattr(candidate, status_field) in ("pending", "needs_redo")
+        ]
+    if project_dir is not None and path_attr is not None:
+        selected = [
+            candidate
+            for candidate in selected
+            if _asset_exists(project_dir, getattr(candidate, path_attr))
+        ]
+    return selected
+
+
+def _asset_exists(project_dir: Path, relative_path: str | None) -> bool:
+    if not relative_path:
+        return False
+    candidate = Path(relative_path)
+    if not candidate.is_absolute():
+        candidate = project_dir / candidate
+    return candidate.is_file()
+
+
+def scene_asset_filename(scene_id: int, extension: str) -> str:
+    """Zero-padded asset name: ``scene_asset_filename(7, "png")`` -> ``scene_07.png``."""
+    return f"scene_{scene_id:02d}.{extension}"
+
+
+# ---------------------------------------------------------------------------
+# REST helpers
+# ---------------------------------------------------------------------------
+
+
+def default_client() -> httpx.Client:
+    """An httpx client tuned for a local ComfyUI server."""
+    return httpx.Client(timeout=httpx.Timeout(120.0, connect=10.0))
+
+
+def upload_image(client: httpx.Client, base_url: str, path: Path) -> str:
+    """Upload a local image to ComfyUI; returns the server-side file name."""
+    path = Path(path)
+    with path.open("rb") as handle:
+        response = client.post(
+            f"{base_url.rstrip('/')}/upload/image",
+            files={"image": (path.name, handle, "application/octet-stream")},
+            data={"overwrite": "true"},
+        )
+    response.raise_for_status()
+    return response.json()["name"]
+
+
+def _server_error(response: httpx.Response) -> str:
+    try:
+        payload = response.json()
+    except (json.JSONDecodeError, ValueError):
+        return response.text or f"HTTP {response.status_code}"
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if isinstance(error, dict):
+        return str(error.get("message") or error)
+    if isinstance(error, str) and error:
+        return error
+    return response.text or f"HTTP {response.status_code}"
+
+
+def queue_prompt(
+    client: httpx.Client, base_url: str, workflow: dict[str, Any], client_id: str
+) -> str:
+    """Queue a workflow; returns the ``prompt_id``. Raises RuntimeError on rejection."""
+    response = client.post(
+        f"{base_url.rstrip('/')}/prompt",
+        json={"prompt": workflow, "client_id": client_id},
+    )
+    if response.status_code != 200:
+        raise RuntimeError(f"ComfyUI rejected the prompt: {_server_error(response)}")
+    return response.json()["prompt_id"]
+
+
+def extract_output_items(entry: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Flatten every output item of a /history entry, regardless of node or key."""
+    items: list[dict[str, Any]] = []
+    outputs = (entry or {}).get("outputs") or {}
+    for node_outputs in outputs.values():
+        if not isinstance(node_outputs, dict):
+            continue
+        for values in node_outputs.values():
+            if isinstance(values, list):
+                items.extend(item for item in values if isinstance(item, dict))
+    return items
+
+
+def ws_url_for(base_url: str) -> str:
+    """Map an http(s) ComfyUI URL to its WebSocket scheme."""
+    url = base_url.rstrip("/")
+    if url.startswith("https://"):
+        return "wss://" + url[len("https://") :]
+    if url.startswith("http://"):
+        return "ws://" + url[len("http://") :]
+    return url
+
+
+def download_view(client: httpx.Client, base_url: str, item: dict[str, Any], dest: Path) -> Path:
+    """Download one /view output item to ``dest`` and return the path."""
+    response = client.get(
+        f"{base_url.rstrip('/')}/view",
+        params={
+            "filename": item["filename"],
+            "subfolder": item.get("subfolder", ""),
+            "type": item.get("type", "output"),
+        },
+    )
+    response.raise_for_status()
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(response.content)
+    return dest
+
+
+# ---------------------------------------------------------------------------
+# Completion waiting (WebSocket best-effort, /history authoritative)
+# ---------------------------------------------------------------------------
+
+
+def _history_entry(client: httpx.Client, base_url: str, prompt_id: str) -> dict[str, Any] | None:
+    response = client.get(f"{base_url.rstrip('/')}/history/{prompt_id}")
+    response.raise_for_status()
+    payload = response.json()
+    entry = payload.get(prompt_id) if isinstance(payload, dict) else None
+    return entry if isinstance(entry, dict) else None
+
+
+def _is_done(entry: dict[str, Any] | None) -> bool:
+    if not entry:
+        return False
+    if entry.get("outputs"):
+        return True
+    status = entry.get("status")
+    return bool(isinstance(status, dict) and status.get("completed"))
+
+
+def _completion_event(message: dict[str, Any], prompt_id: str) -> bool:
+    """Best-effort completion detection across ComfyUI WebSocket event names."""
+    data = message.get("data")
+    data = data if isinstance(data, dict) else {}
+    event_prompt = data.get("prompt_id")
+    if event_prompt is not None and prompt_id and event_prompt != prompt_id:
+        return False
+    message_type = str(message.get("type", ""))
+    if message_type in {
+        "executed",
+        "execution_success",
+        "execution_complete",
+        "execution_error",
+    }:
+        return True
+    return message_type == "executing" and data.get("node") is None
+
+
+async def _watch_progress(
+    ws_url: str,
+    prompt_id: str,
+    client: httpx.Client,
+    base_url: str,
+    budget: float,
+) -> None:
+    """Best-effort: watch ComfyUI's WebSocket until the prompt finishes.
+
+    Exits early on a completion-like event or as soon as /history shows outputs;
+    the caller always verifies through /history regardless of event names.
+    """
+    deadline = time.monotonic() + budget
+    async with websockets.asyncio.client.connect(
+        ws_url, open_timeout=5.0, max_size=None
+    ) as ws:
+        while time.monotonic() < deadline:
+            try:
+                raw = await asyncio.wait_for(ws.recv(), timeout=1.0)
+            except TimeoutError:
+                raw = None
+            if raw is not None:
+                try:
+                    message = json.loads(raw)
+                except (json.JSONDecodeError, TypeError):
+                    message = None
+                if isinstance(message, dict) and _completion_event(message, prompt_id):
+                    return
+            entry = await asyncio.to_thread(_history_entry, client, base_url, prompt_id)
+            if _is_done(entry):
+                return
+
+
+def wait_for_completion(
+    client: httpx.Client,
+    base_url: str,
+    prompt_id: str,
+    *,
+    client_id: str | None = None,
+    timeout: float = 900.0,
+    poll_interval: float = 1.0,
+) -> dict[str, Any]:
+    """Block until ``prompt_id`` finishes; returns its /history entry.
+
+    A best-effort WebSocket progress channel (bounded) is observed first; if the
+    WebSocket is unreachable or silent, ``/history`` polling takes over and is
+    the authoritative completion signal.
+    """
+    ws_url = ws_url_for(base_url) + "/ws"
+    if client_id:
+        ws_url += f"?clientId={client_id}"
+    deadline = time.monotonic() + timeout
+    # The WebSocket is a best-effort progress channel; any failure here simply
+    # falls through to the authoritative /history polling below.
+    with suppress(OSError, WebSocketException, httpx.HTTPError, RuntimeError):
+        asyncio.run(
+            _watch_progress(ws_url, prompt_id, client, base_url, min(timeout, 15.0))
+        )
+    while time.monotonic() < deadline:
+        entry = _history_entry(client, base_url, prompt_id)
+        if _is_done(entry):
+            return entry
+        time.sleep(poll_interval)
+    raise TimeoutError(f"ComfyUI did not finish prompt {prompt_id} within {timeout:.0f}s")
+
+
+# ---------------------------------------------------------------------------
+# Stage A: universal live-action casting
+# ---------------------------------------------------------------------------
+
+
+def _find_anime_ref(project_dir: Path, slug: str) -> Path | None:
+    refs_dir = project_dir / "00_refs"
+    for extension in (".jpg", ".png"):
+        candidate = refs_dir / f"{slug}{extension}"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _find_character_image(project_dir: Path, slug: str) -> Path | None:
+    """Prefer the cast live-action portrait; fall back to the anime reference."""
+    refs_dir = project_dir / "00_refs"
+    for candidate in (
+        refs_dir / f"{slug}_real.png",
+        refs_dir / f"{slug}_real.jpg",
+        refs_dir / f"{slug}.jpg",
+        refs_dir / f"{slug}.png",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def cast_characters(
+    project_dir: Path,
+    characters: list[str],
+    *,
+    settings: Settings | None = None,
+    client: httpx.Client | None = None,
+    force: bool = False,
+) -> list[CastResult]:
+    """Turn each character's anime reference into a live-action portrait.
+
+    For every character with ``00_refs/<slug>.(jpg|png)`` and no existing
+    ``00_refs/<slug>_real.png`` (or ``force=True``), upload the anime reference to
+    Qwen Edit with :data:`CASTING_PROMPT` (empty negative prompt) and save the
+    result to ``00_refs/<slug>_real.png``.
+    """
+    settings = settings or get_settings()
+    base_url = settings.comfyui_url
+    owns_client = client is None
+    client = client or default_client()
+    client_id = uuid.uuid4().hex
+    results: list[CastResult] = []
+    try:
+        for name in characters:
+            slug = slugify_name(name)
+            real_path = project_dir / "00_refs" / f"{slug}_real.png"
+            if real_path.is_file() and not force:
+                results.append(
+                    CastResult(
+                        name, "skipped", path=real_path, detail="live-action ref exists"
+                    )
+                )
+                continue
+            anime_path = _find_anime_ref(project_dir, slug)
+            if anime_path is None:
+                results.append(
+                    CastResult(
+                        name,
+                        "failed",
+                        detail=(
+                            f"no anime reference in 00_refs/ for '{name}' "
+                            "(run studio refs first)"
+                        ),
+                    )
+                )
+                continue
+            try:
+                uploaded = upload_image(client, base_url, anime_path)
+                workflow = patch_qwen_edit_workflow(
+                    load_workflow(QWEN_WORKFLOW),
+                    uploaded_images=[uploaded],
+                    prompt=CASTING_PROMPT,
+                    negative_prompt="",
+                )
+                prompt_id = queue_prompt(client, base_url, workflow, client_id)
+                entry = wait_for_completion(
+                    client, base_url, prompt_id, client_id=client_id
+                )
+                items = extract_output_items(entry)
+                if not items:
+                    raise RuntimeError("ComfyUI returned no output for the casting prompt")
+                download_view(client, base_url, items[0], real_path)
+            except _RENDER_ERRORS as exc:
+                results.append(CastResult(name, "failed", detail=str(exc)))
+                continue
+            results.append(
+                CastResult(name, "cast", path=real_path, detail="live-action reference generated")
+            )
+    finally:
+        if owns_client:
+            client.close()
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Stage B: keyframes (Qwen Edit multi-character / Z-Image-Turbo environment)
+# ---------------------------------------------------------------------------
+
+
+def _new_seed() -> int:
+    return random.SystemRandom().getrandbits(48)
+
+
+def _persist_manifest(project_dir: Path, manifest: ProjectManifest) -> None:
+    manifest_path = project_dir / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(manifest.model_dump(mode="json"), indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _render_one_image(
+    project_dir: Path,
+    scene: Scene,
+    settings: Settings,
+    client: httpx.Client,
+) -> tuple[Path, int]:
+    base_url = settings.comfyui_url
+    client_id = uuid.uuid4().hex
+    seed = scene.seed
+    if seed is None:
+        seed = _new_seed()
+        scene.seed = seed
+    if scene.character_refs:
+        uploaded_images = []
+        for ref in scene.character_refs:
+            ref_path = _find_character_image(project_dir, ref)
+            if ref_path is None:
+                raise FileNotFoundError(
+                    f"no reference image for '{ref}' in 00_refs/ "
+                    "(run studio refs and studio cast)"
+                )
+            uploaded_images.append(upload_image(client, base_url, ref_path))
+        workflow = patch_qwen_edit_workflow(
+            load_workflow(QWEN_WORKFLOW),
+            uploaded_images=uploaded_images,
+            prompt=scene.image_prompt,
+            negative_prompt=scene.negative_prompt,
+            seed=seed,
+        )
+    else:
+        workflow = patch_z_image_workflow(
+            load_workflow(Z_IMAGE_WORKFLOW),
+            prompt=scene.image_prompt,
+            negative_prompt=scene.negative_prompt,
+            width=Z_IMAGE_WIDTH,
+            height=Z_IMAGE_HEIGHT,
+            seed=seed,
+        )
+    prompt_id = queue_prompt(client, base_url, workflow, client_id)
+    entry = wait_for_completion(client, base_url, prompt_id, client_id=client_id)
+    items = extract_output_items(entry)
+    if not items:
+        raise RuntimeError("ComfyUI returned no output for the keyframe prompt")
+    dest = project_dir / "01_images" / scene_asset_filename(scene.scene_id, "png")
+    return download_view(client, base_url, items[0], dest), seed
+
+
+def render_images(
+    project_dir: Path,
+    manifest: ProjectManifest,
+    *,
+    settings: Settings | None = None,
+    client: httpx.Client | None = None,
+    scene: int | None = None,
+    force: bool = False,
+) -> list[SceneRenderResult]:
+    """Render keyframes for every selected scene (stage ``images``).
+
+    Scenes with ``character_refs`` go through Qwen Edit (1-3 characters); scenes
+    without references go through Z-Image-Turbo text-to-image. ``manifest.json``
+    is persisted immediately after each scene.
+    """
+    settings = settings or get_settings()
+    selected = {
+        candidate.scene_id
+        for candidate in select_scenes(
+            manifest, status_field="image_status", scene=scene, force=force
+        )
+    }
+    owns_client = client is None
+    client = client or default_client()
+    results: list[SceneRenderResult] = []
+    try:
+        for target in manifest.scenes:
+            if scene is not None and target.scene_id != scene:
+                continue
+            if target.scene_id not in selected:
+                results.append(
+                    SceneRenderResult(
+                        target.scene_id, "skipped", detail="image already rendered"
+                    )
+                )
+                continue
+            try:
+                path, seed = _render_one_image(project_dir, target, settings, client)
+            except _RENDER_ERRORS as exc:
+                results.append(SceneRenderResult(target.scene_id, "failed", detail=str(exc)))
+                continue
+            target.image_status = "rendered"
+            target.image_path = f"01_images/{path.name}"
+            _persist_manifest(project_dir, manifest)
+            results.append(
+                SceneRenderResult(
+                    target.scene_id, "rendered", path=path, detail=f"seed {seed}"
+                )
+            )
+    finally:
+        if owns_client:
+            client.close()
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Stage C: Wan 2.2 image-to-video clips
+# ---------------------------------------------------------------------------
+
+
+def _resolve_keyframe(project_dir: Path, scene: Scene) -> Path | None:
+    if not scene.image_path:
+        return None
+    candidate = Path(scene.image_path)
+    if not candidate.is_absolute():
+        candidate = project_dir / candidate
+    return candidate if candidate.is_file() else None
+
+
+def _render_one_clip(
+    project_dir: Path,
+    scene: Scene,
+    keyframe: Path,
+    settings: Settings,
+    client: httpx.Client,
+    width: int,
+    height: int,
+) -> tuple[Path, int]:
+    base_url = settings.comfyui_url
+    client_id = uuid.uuid4().hex
+    seed = scene.seed
+    if seed is None:
+        seed = _new_seed()
+        scene.seed = seed
+    uploaded = upload_image(client, base_url, keyframe)
+    workflow = patch_wan_i2v_workflow(
+        load_workflow(WAN_WORKFLOW),
+        image=uploaded,
+        motion_prompt=scene.motion_prompt,
+        width=width,
+        height=height,
+        duration_sec=scene.duration_sec,
+        seed=seed,
+    )
+    prompt_id = queue_prompt(client, base_url, workflow, client_id)
+    entry = wait_for_completion(client, base_url, prompt_id, client_id=client_id)
+    items = extract_output_items(entry)
+    if not items:
+        raise RuntimeError("ComfyUI returned no output for the I2V prompt")
+    dest = project_dir / "02_clips" / scene_asset_filename(scene.scene_id, "mp4")
+    return download_view(client, base_url, items[0], dest), seed
+
+
+def render_clips(
+    project_dir: Path,
+    manifest: ProjectManifest,
+    *,
+    settings: Settings | None = None,
+    client: httpx.Client | None = None,
+    scene: int | None = None,
+    force: bool = False,
+    width: int = WAN_WIDTH,
+    height: int = WAN_HEIGHT,
+) -> list[SceneRenderResult]:
+    """Render Wan 2.2 I2V clips for scenes that already have a keyframe.
+
+    Scenes without ``clip_status`` in ``("pending", "needs_redo")`` are skipped
+    unless ``force``; ``scene=N`` processes exactly that scene. Scenes without a
+    keyframe on disk are skipped with a ``no keyframe`` detail. ``manifest.json``
+    is persisted immediately after each clip.
+    """
+    settings = settings or get_settings()
+    selected = {
+        candidate.scene_id
+        for candidate in select_scenes(
+            manifest, status_field="clip_status", scene=scene, force=force
+        )
+    }
+    owns_client = client is None
+    client = client or default_client()
+    results: list[SceneRenderResult] = []
+    try:
+        for target in manifest.scenes:
+            if scene is not None and target.scene_id != scene:
+                continue
+            if target.scene_id not in selected:
+                results.append(
+                    SceneRenderResult(
+                        target.scene_id, "skipped", detail="clip already rendered"
+                    )
+                )
+                continue
+            keyframe = _resolve_keyframe(project_dir, target)
+            if keyframe is None:
+                results.append(
+                    SceneRenderResult(
+                        target.scene_id,
+                        "skipped",
+                        detail="no keyframe on disk — render images first",
+                    )
+                )
+                continue
+            try:
+                path, seed = _render_one_clip(
+                    project_dir, target, keyframe, settings, client, width, height
+                )
+            except _RENDER_ERRORS as exc:
+                results.append(SceneRenderResult(target.scene_id, "failed", detail=str(exc)))
+                continue
+            target.clip_status = "rendered"
+            target.clip_path = f"02_clips/{path.name}"
+            _persist_manifest(project_dir, manifest)
+            results.append(
+                SceneRenderResult(
+                    target.scene_id, "rendered", path=path, detail=f"seed {seed}"
+                )
+            )
+    finally:
+        if owns_client:
+            client.close()
+    return results

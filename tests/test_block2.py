@@ -1,0 +1,860 @@
+"""Unit tests for Bloque 2 (mocked httpx only: no GPU, no real network).
+
+Covers: Bloque 1 manifest backward compatibility, Qwen4 thinking sampling params,
+VRAM handshake (vram), anime reference fetching (refs), dynamic patching of the
+three real ComfyUI workflows, incremental render selection, and end-to-end
+render flows against httpx.MockTransport.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import httpx
+import pytest
+from PIL import Image as PILImage
+from pydantic import ValidationError
+
+from studio import comfy, director, refs, vram
+from studio.config import Settings
+from studio.schemas import ProjectManifest, Scene
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+# Port 9 (discard) never listens: WebSocket attempts fail fast and the polling
+# fallback is exercised through MockTransport instead of a real ComfyUI.
+DEAD_COMFYUI_URL = "http://127.0.0.1:9"
+
+
+def make_settings(**overrides: Any) -> Settings:
+    """Settings that never read the repo .env file."""
+    values: dict[str, Any] = {"_env_file": None}
+    values.update(overrides)
+    return Settings(**values)
+
+
+def make_scene(**overrides: Any) -> dict:
+    """Return a valid scene dict, applying any overrides."""
+    scene: dict = {
+        "scene_id": 1,
+        "duration_sec": 3.0,
+        "narration_text": "",
+        "image_prompt": (
+            "Photorealistic cinematic portrait in the rain, 85mm lens, detailed "
+            "skin texture, dark fantasy live-action film still"
+        ),
+        "negative_prompt": "cartoon, anime, watermark",
+        "motion_prompt": "Slow push-in on the face as rain droplets fall",
+        "camera_movement": "push_in",
+        "sfx_cue": "heavy rain, distant thunder",
+    }
+    scene.update(overrides)
+    return scene
+
+
+def make_manifest(**overrides: Any) -> dict:
+    """Return a valid Bloque 2 manifest dict (4 scenes summing to 15.0s)."""
+    manifest: dict = {
+        "project_id": "test_reel",
+        "title": "Test Reel",
+        "language": "en",
+        "target_duration_sec": 15.0,
+        "hook_text_overlay": "Rain never stopped",
+        "caption": "Dark fantasy short shot in 1989 Shibuya.",
+        "hashtags": ["darkfantasy", "liveaction", "aigc"],
+        "music_mood": "slow dark orchestral, royalty-free",
+        "cta_comment_question": "Would you walk past him?",
+        "characters": ["Ryomen Sukuna"],
+        "scenes": [
+            make_scene(scene_id=1, duration_sec=4.0),
+            make_scene(scene_id=2, duration_sec=4.0),
+            make_scene(scene_id=3, duration_sec=4.0),
+            make_scene(scene_id=4, duration_sec=3.0),
+        ],
+    }
+    manifest.update(overrides)
+    return manifest
+
+
+def bloquel_one_manifest_dict() -> dict:
+    """A manifest dict shaped exactly like a Bloque 1 file: no ``characters``,
+    no ``character_refs``, no ``seed`` anywhere."""
+    data = make_manifest()
+    data.pop("characters", None)
+    for scene in data["scenes"]:
+        scene.pop("character_refs", None)
+        scene.pop("seed", None)
+    return data
+
+
+def png_bytes() -> bytes:
+    buffer = io.BytesIO()
+    PILImage.new("RGB", (8, 8), (140, 20, 20)).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def jpg_bytes() -> bytes:
+    buffer = io.BytesIO()
+    PILImage.new("RGB", (8, 8), (20, 140, 20)).save(buffer, format="JPEG")
+    return buffer.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# Backward compatibility (Bloque 1 manifests)
+# ---------------------------------------------------------------------------
+
+
+def test_bloquel_one_manifest_loads_with_new_field_defaults() -> None:
+    manifest = ProjectManifest.model_validate(bloquel_one_manifest_dict())
+    assert manifest.characters == []
+    assert all(scene.character_refs == [] for scene in manifest.scenes)
+    assert all(scene.seed is None for scene in manifest.scenes)
+
+
+def test_character_refs_are_normalized_and_capped() -> None:
+    scene = Scene.model_validate(make_scene(character_refs=["Ryomen Sukuna", "Satoru Gojo"]))
+    assert scene.character_refs == ["ryomen_sukuna", "satoru_gojo"]
+    with pytest.raises(ValidationError):
+        Scene.model_validate(make_scene(character_refs=["a", "b", "c", "d"]))
+
+
+# ---------------------------------------------------------------------------
+# Director: official Qwen4-35B-A3B sampling parameters
+# ---------------------------------------------------------------------------
+
+
+class _FakeCompletions:
+    def __init__(self, responses: list[str]) -> None:
+        self._responses = responses
+        self._index = 0
+        self.calls: list[dict[str, Any]] = []
+
+    def create(self, **kwargs: Any) -> SimpleNamespace:
+        self.calls.append(kwargs)
+        content = self._responses[min(self._index, len(self._responses) - 1)]
+        self._index += 1
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=content))]
+        )
+
+
+class _FakeOpenAIClient:
+    def __init__(self, responses: list[str]) -> None:
+        self.chat = SimpleNamespace(completions=_FakeCompletions(responses))
+
+
+def test_thinking_true_sends_official_qwen4_params() -> None:
+    client = _FakeOpenAIClient([json.dumps(make_manifest())])
+    director.generate_manifest(
+        "idea", settings=make_settings(), client=client, thinking=True
+    )
+    call = client.chat.completions.calls[0]
+    assert call["temperature"] == 1.0
+    assert call["top_p"] == 0.95
+    assert call["presence_penalty"] == 0.0
+    assert call["extra_body"] == {"top_k": 20}
+
+
+def test_thinking_false_sends_official_qwen4_params() -> None:
+    client = _FakeOpenAIClient([json.dumps(make_manifest())])
+    director.generate_manifest(
+        "idea", settings=make_settings(), client=client, thinking=False
+    )
+    call = client.chat.completions.calls[0]
+    assert call["temperature"] == 0.7
+    assert call["top_p"] == 0.80
+    assert call["presence_penalty"] == 1.5
+    assert call["extra_body"] == {"top_k": 20, "reasoning_effort": "none"}
+
+
+def test_json_correction_retry_forces_no_thinking() -> None:
+    broken = json.dumps(make_manifest(project_id="INVALID SLUG"))
+    fixed = json.dumps(make_manifest())
+    client = _FakeOpenAIClient([broken, fixed])
+    manifest = director.generate_manifest(
+        "idea", settings=make_settings(), client=client, thinking=True
+    )
+    assert manifest.project_id == "test_reel"
+    calls = client.chat.completions.calls
+    assert len(calls) == 2
+    assert calls[0]["temperature"] == 1.0
+    assert calls[1]["temperature"] == 0.7
+    assert calls[1]["extra_body"] == {"top_k": 20, "reasoning_effort": "none"}
+
+
+def test_thinking_defaults_to_settings_llm_thinking() -> None:
+    client = _FakeOpenAIClient([json.dumps(make_manifest())])
+    director.generate_manifest("idea", settings=make_settings(), client=client)
+    assert client.chat.completions.calls[0]["temperature"] == 1.0
+
+    client_off = _FakeOpenAIClient([json.dumps(make_manifest())])
+    director.generate_manifest(
+        "idea", settings=make_settings(llm_thinking=False), client=client_off
+    )
+    assert client_off.chat.completions.calls[0]["temperature"] == 0.7
+
+
+# ---------------------------------------------------------------------------
+# vram: Strata <-> ComfyUI handshake
+# ---------------------------------------------------------------------------
+
+
+def test_unload_strata_posts_expected_request() -> None:
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["method"] = request.method
+        seen["authorization"] = request.headers.get("authorization")
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"status": "ok"})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    settings = make_settings(
+        llm_base_url="http://127.0.0.1:8080/v1", llm_api_key="test-key"
+    )
+    assert vram.unload_strata(settings=settings, client=client) is True
+    assert seen["url"] == "http://127.0.0.1:8080/v1/unload"
+    assert seen["method"] == "POST"
+    assert seen["authorization"] == "Bearer test-key"
+    assert seen["body"] == {}
+
+
+def test_unload_strata_is_silent_failure_when_strata_is_off() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    settings = make_settings()
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    with pytest.warns(UserWarning):
+        assert vram.unload_strata(settings=settings, client=client) is False
+    assert settings.llm_base_url  # settings used, just unreachable
+
+
+def test_unload_strata_handles_base_url_without_v1_suffix() -> None:
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        return httpx.Response(200, json={})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    settings = make_settings(llm_base_url="http://127.0.0.1:8080")
+    assert vram.unload_strata(settings=settings, client=client) is True
+    assert seen["url"] == "http://127.0.0.1:8080/unload"
+
+
+def test_free_comfyui_posts_unload_payload() -> None:
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"status": "success"})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    settings = make_settings(comfyui_url="http://127.0.0.1:8188")
+    assert vram.free_comfyui(settings=settings, client=client) is True
+    assert seen["url"] == "http://127.0.0.1:8188/free"
+    assert seen["body"] == {"unload_models": True, "free_memory": True}
+
+
+def test_check_comfyui_health_ok() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/system_stats"
+        return httpx.Response(200, json={"system": {}, "devices": []})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert vram.check_comfyui_health(settings=make_settings(), client=client) is None
+
+
+def test_check_comfyui_health_raises_clear_runtime_error() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    settings = make_settings(comfyui_url="http://127.0.0.1:8188")
+    with pytest.raises(RuntimeError, match="8188"):
+        vram.check_comfyui_health(settings=settings, client=client)
+
+
+# ---------------------------------------------------------------------------
+# refs: automatic anime reference fetching
+# ---------------------------------------------------------------------------
+
+
+def test_slugify_name() -> None:
+    assert refs.slugify_name("Ryomen Sukuna") == "ryomen_sukuna"
+    assert refs.slugify_name("Satoru Gojo") == "satoru_gojo"
+    assert refs.slugify_name("  Megumi  Fushiguro! ") == "megumi_fushiguro"
+    assert refs.slugify_name("Tiger & Bunny") == "tiger_bunny"
+
+
+def _make_project(tmp_path: Path) -> Path:
+    project = tmp_path / "proj"
+    refs.ensure_refs_dir(project)
+    return project
+
+
+def test_existing_ref_is_never_overwritten(tmp_path) -> None:
+    project = _make_project(tmp_path)
+    existing = project / "00_refs" / "ryomen_sukuna.jpg"
+    existing.write_bytes(b"manual-user-image")
+    attempts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(str(request.url))
+        return httpx.Response(200, json={"data": None})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    results = refs.ensure_character_refs(["Ryomen Sukuna"], project, client=client)
+    assert attempts == []
+    assert existing.read_bytes() == b"manual-user-image"
+    assert results[0].status == "kept"
+    assert results[0].path == existing
+
+
+def test_anilist_is_preferred_source(tmp_path) -> None:
+    project = _make_project(tmp_path)
+    data = jpg_bytes()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "graphql.anilist.co":
+            body = json.loads(request.content)
+            assert body["variables"] == {"name": "Ryomen Sukuna"}
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "Character": {
+                            "image": {
+                                "large": "https://s4.anilist.co/file/char/1/large.jpg"
+                            }
+                        }
+                    }
+                },
+            )
+        return httpx.Response(200, content=data)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    results = refs.ensure_character_refs(["Ryomen Sukuna"], project, client=client)
+    assert results[0].status == "downloaded"
+    assert results[0].source == "anilist"
+    dest = project / "00_refs" / "ryomen_sukuna.jpg"
+    assert dest.is_file()
+    with PILImage.open(dest) as img:
+        img.verify()
+
+
+def test_jikan_fallback_when_anilist_has_no_character(tmp_path) -> None:
+    project = _make_project(tmp_path)
+    data = jpg_bytes()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "graphql.anilist.co":
+            return httpx.Response(200, json={"data": {"Character": None}})
+        if request.url.host == "api.jikan.moe":
+            assert request.url.params.get("q") == "Ryomen Sukuna"
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "images": {
+                                "jpg": {
+                                    "large_image_url": (
+                                        "https://cdn.myanimelist.net/images/characters/1/2.jpg"
+                                    )
+                                }
+                            }
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, content=data)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    results = refs.ensure_character_refs(["Ryomen Sukuna"], project, client=client)
+    assert results[0].status == "downloaded"
+    assert results[0].source == "jikan"
+    assert (project / "00_refs" / "ryomen_sukuna.jpg").is_file()
+
+
+def test_corrupt_download_is_rejected_and_reported(tmp_path) -> None:
+    project = _make_project(tmp_path)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"this-is-not-an-image")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    results = refs.ensure_character_refs(["Ryomen Sukuna"], project, client=client)
+    assert results[0].status == "failed"
+    assert results[0].path is None
+    assert not (project / "00_refs" / "ryomen_sukuna.jpg").exists()
+
+
+# ---------------------------------------------------------------------------
+# comfy: dynamic patching of the three REAL workflow exports
+# ---------------------------------------------------------------------------
+
+
+def test_load_workflow_reads_real_files() -> None:
+    for name in (
+        "qwen_edit_api.json",
+        "wan22_i2v_api.json",
+        "z_image_turbo_api.json",
+    ):
+        workflow = comfy.load_workflow(name)
+        assert workflow
+        assert all("class_type" in node for node in workflow.values())
+
+
+def test_qwen_patch_single_character_uses_existing_load_image() -> None:
+    workflow = comfy.load_workflow("qwen_edit_api.json")
+    patched = comfy.patch_qwen_edit_workflow(
+        workflow,
+        uploaded_images=["sukuna_real.png"],
+        prompt=comfy.CASTING_PROMPT,
+        negative_prompt="",
+        seed=123,
+    )
+    assert comfy.find_nodes_by_class(patched, "LoadImage") == ["41"]
+    assert patched["41"]["inputs"]["image"] == "sukuna_real.png"
+    positive, negative = comfy.qwen_text_encode_nodes(patched)
+    assert (positive, negative) == ("170:151", "170:151" [0:0] + "170:149")
+    assert patched[positive]["inputs"]["prompt"] == comfy.CASTING_PROMPT
+    assert patched[negative]["inputs"]["prompt"] == ""
+    assert "image2" not in patched[positive]["inputs"]
+    assert "image3" not in patched[negative]["inputs"]
+    assert patched["170:169"]["inputs"]["seed"] == 123
+    # the on-disk dict is never mutated
+    assert workflow == comfy.load_workflow("qwen_edit_api.json")
+
+
+def test_qwen_patch_two_characters_clones_load_image_and_wires_image2() -> None:
+    workflow = comfy.load_workflow("qwen_edit_api.json")
+    patched = comfy.patch_qwen_edit_workflow(
+        workflow,
+        uploaded_images=["a.png", "b.png"],
+        prompt="P",
+        negative_prompt="N",
+        seed=7,
+    )
+    load_ids = comfy.find_nodes_by_class(patched, "LoadImage")
+    assert len(load_ids) == 2
+    clones = [node_id for node_id in load_ids if node_id != "41"]
+    assert len(clones) == 1
+    clone_id = clones[0]
+    assert patched[clone_id]["class_type"] == "LoadImage"
+    assert patched[clone_id]["inputs"]["image"] == "b.png"
+    positive, negative = comfy.qwen_text_encode_nodes(patched)
+    assert patched[positive]["inputs"]["image2"] == [clone_id, 0]
+    assert patched[negative]["inputs"]["image2"] == [clone_id, 0]
+    assert patched[positive]["inputs"]["prompt"] == "P"
+    assert patched[negative]["inputs"]["prompt"] == "N"
+
+
+def test_qwen_patch_three_characters_wires_image2_and_image3() -> None:
+    patched = comfy.patch_qwen_edit_workflow(
+        comfy.load_workflow("qwen_edit_api.json"),
+        uploaded_images=["a.png", "b.png", "c.png"],
+        prompt="P",
+    )
+    load_ids = comfy.find_nodes_by_class(patched, "LoadImage")
+    assert len(load_ids) == 3
+    positive, negative = comfy.qwen_text_encode_nodes(patched)
+    assert patched[positive]["inputs"]["image2"][0] != patched[positive]["inputs"]["image3"][0]
+    for key in ("image2", "image3"):
+        assert patched[negative]["inputs"][key][0] == patched[positive]["inputs"][key][0]
+
+
+def test_qwen_patch_rejects_more_than_three_images() -> None:
+    with pytest.raises(ValueError):
+        comfy.patch_qwen_edit_workflow(
+            comfy.load_workflow("qwen_edit_api.json"),
+            uploaded_images=["a.png", "b.png", "c.png", "d.png"],
+            prompt="P",
+        )
+
+
+def test_z_image_patch_sets_prompts_size_and_seed() -> None:
+    workflow = comfy.load_workflow("z_image_turbo_api.json")
+    patched = comfy.patch_z_image_workflow(
+        workflow, prompt="P", negative_prompt="N", width=720, height=1280, seed=42
+    )
+    latent_ids = comfy.find_nodes_by_class(patched, "EmptySD3LatentImage")
+    assert len(latent_ids) == 1
+    assert patched[latent_ids[0]]["inputs"]["width"] == 720
+    assert patched[latent_ids[0]]["inputs"]["height"] == 1280
+    positive, negative = comfy.z_image_text_encode_nodes(patched)
+    assert (positive, negative) == ("67", "71")
+    assert patched[positive]["inputs"]["text"] == "P"
+    assert patched[negative]["inputs"]["text"] == "N"
+    assert patched["70"]["inputs"]["seed"] == 42
+    assert workflow == comfy.load_workflow("z_image_turbo_api.json")
+
+
+def test_wan_patch_sets_image_prompt_size_duration_and_seed() -> None:
+    workflow = comfy.load_workflow("wan22_i2v_api.json")
+    patched = comfy.patch_wan_i2v_workflow(
+        workflow,
+        image="scene_01.png",
+        motion_prompt="Slow push-in through the rain",
+        width=576,
+        height=1024,
+        duration_sec=2.5,
+        seed=99,
+    )
+    assert comfy.find_nodes_by_class(patched, "LoadImage") == ["97"]
+    assert patched["97"]["inputs"]["image"] == "scene_01.png"
+    positive, negative = comfy.wan_prompt_nodes(patched)
+    assert (positive, negative) == ("129:93", "129:89")
+    assert patched[positive]["inputs"]["text"] == "Slow push-in through the rain"
+    # the workflow default (Chinese) negative guard is preserved untouched
+    assert "\u8272\u8c03\u8273\u4e3d" in patched[negative]["inputs"]["text"]
+    i2v_ids = comfy.find_nodes_by_class(patched, "WanImageToVideo")
+    assert len(i2v_ids) == 1
+    assert patched[i2v_ids[0]]["inputs"]["width"] == 576
+    assert patched[i2v_ids[0]]["inputs"]["height"] == 1024
+    duration_ids = comfy.find_nodes_by_title(patched, "Float (Duration)")
+    assert len(duration_ids) == 1
+    assert patched[duration_ids[0]]["inputs"]["value"] == 2.5
+    ks_advanced = comfy.find_nodes_by_class(patched, "KSamplerAdvanced")
+    active = [
+        node_id
+        for node_id in ks_advanced
+        if patched[node_id]["inputs"].get("add_noise") == "enable"
+    ]
+    assert len(active) == 1
+    assert patched[active[0]]["inputs"]["noise_seed"] == 99
+    assert workflow == comfy.load_workflow("wan22_i2v_api.json")
+
+
+# ---------------------------------------------------------------------------
+# comfy: incremental render selection
+# ---------------------------------------------------------------------------
+
+
+def _manifest_with_image_statuses() -> ProjectManifest:
+    scenes = make_manifest()["scenes"]
+    scenes[0]["image_status"] = "rendered"
+    scenes[1]["image_status"] = "approved"
+    scenes[2]["image_status"] = "needs_redo"
+    return ProjectManifest.model_validate(make_manifest(scenes=scenes))
+
+
+def test_incremental_render_skips_finished_scenes() -> None:
+    manifest = _manifest_with_image_statuses()
+    selected = comfy.select_scenes(manifest, status_field="image_status")
+    assert [scene.scene_id for scene in selected] == [3, 4]
+
+
+def test_scene_override_processes_even_rendered_scenes() -> None:
+    manifest = _manifest_with_image_statuses()
+    selected = comfy.select_scenes(manifest, status_field="image_status", scene=1)
+    assert [scene.scene_id for scene in selected] == [1]
+
+
+def test_force_processes_every_scene() -> None:
+    manifest = _manifest_with_image_statuses()
+    selected = comfy.select_scenes(manifest, status_field="image_status", force=True)
+    assert [scene.scene_id for scene in selected] == [1, 2, 3, 4]
+
+
+def test_unknown_scene_number_raises() -> None:
+    manifest = _manifest_with_image_statuses()
+    with pytest.raises(ValueError, match="99"):
+        comfy.select_scenes(manifest, status_field="image_status", scene=99)
+
+
+def test_clip_selection_requires_existing_keyframe(tmp_path) -> None:
+    scenes = make_manifest()["scenes"]
+    scenes[0]["clip_status"] = "pending"
+    scenes[1]["clip_status"] = "needs_redo"
+    scenes[2]["clip_status"] = "rendered"
+    scenes[3]["clip_status"] = "pending"
+    manifest = ProjectManifest.model_validate(make_manifest(scenes=scenes))
+    images = tmp_path / "proj" / "01_images"
+    images.mkdir(parents=True)
+    (images / "scene_02.png").write_bytes(png_bytes())
+    manifest.scenes[1].image_path = "01_images/scene_02.png"
+    manifest.scenes[0].image_path = "01_images/missing.png"
+
+    project = tmp_path / "proj"
+    selected = comfy.select_scenes(
+        manifest,
+        status_field="clip_status",
+        project_dir=project,
+        path_attr="image_path",
+    )
+    assert [scene.scene_id for scene in selected] == [2]
+
+
+def test_scene_asset_filename_zero_pads() -> None:
+    assert comfy.scene_asset_filename(7, "png") == "scene_07.png"
+    assert comfy.scene_asset_filename(12, "mp4") == "scene_12.mp4"
+
+
+# ---------------------------------------------------------------------------
+# comfy: REST helpers (mocked)
+# ---------------------------------------------------------------------------
+
+
+def test_upload_image_returns_server_name(tmp_path) -> None:
+    source = tmp_path / "ref.png"
+    source.write_bytes(png_bytes())
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/upload/image"
+        assert request.headers["content-type"].startswith("multipart/form-data")
+        return httpx.Response(
+            200, json={"name": "stored_1.png", "subfolder": "", "type": "input"}
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    name = comfy.upload_image(client, DEAD_COMFYUI_URL, source)
+    assert name == "stored_1.png"
+
+
+def test_queue_prompt_returns_prompt_id_and_surfaces_rejections() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/prompt"
+        body = json.loads(request.content)
+        assert body["client_id"] == "cid"
+        assert "41" in body["prompt"]
+        return httpx.Response(200, json={"prompt_id": "pid-42"})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    prompt_id = comfy.queue_prompt(
+        client, DEAD_COMFYUI_URL, comfy.load_workflow("qwen_edit_api.json"), "cid"
+    )
+    assert prompt_id == "pid-42"
+
+    def reject(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": {"message": "invalid node"}})
+
+    rejecting = httpx.Client(transport=httpx.MockTransport(reject))
+    with pytest.raises(RuntimeError, match="invalid node"):
+        comfy.queue_prompt(rejecting, DEAD_COMFYUI_URL, {"1": {}}, "cid")
+
+
+def test_extract_output_items_is_key_agnostic() -> None:
+    entry = {
+        "outputs": {
+            "195": {
+                "images": [
+                    {"filename": "a.png", "subfolder": "sub", "type": "output"}
+                ]
+            },
+            "108": {"videos": [{"filename": "b.mp4", "type": "output"}]},
+        }
+    }
+    items = comfy.extract_output_items(entry)
+    assert {"filename": "a.png", "subfolder": "sub", "type": "output"} in items
+    assert {"filename": "b.mp4", "type": "output"} in items
+
+
+def test_ws_url_for_maps_http_schemes() -> None:
+    assert comfy.ws_url_for("http://127.0.0.1:8188") == "ws://127.0.0.1:8188"
+    assert comfy.ws_url_for("https://example.com") == "wss://example.com"
+
+
+def test_download_view_writes_bytes(tmp_path) -> None:
+    data = png_bytes()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/view"
+        assert request.url.params["filename"] == "out.png"
+        return httpx.Response(200, content=data)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    dest = tmp_path / "01_images" / "scene_01.png"
+    result = comfy.download_view(
+        client,
+        DEAD_COMFYUI_URL,
+        {"filename": "out.png", "subfolder": "", "type": "output"},
+        dest,
+    )
+    assert result == dest
+    assert dest.read_bytes() == data
+
+
+# ---------------------------------------------------------------------------
+# comfy: end-to-end stage flows (mocked ComfyUI, polling fallback)
+# ---------------------------------------------------------------------------
+
+
+def make_comfy_mock(
+    *, view_content: bytes, save_key: str = "images", save_node: str = "195"
+) -> tuple[httpx.Client, dict[str, int]]:
+    """MockTransport simulating upload/prompt/history/view; records call counts."""
+    state = {"uploads": 0, "prompts": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/upload/image":
+            state["uploads"] += 1
+            return httpx.Response(
+                200,
+                json={
+                    "name": f"upload_{state['uploads']}.png",
+                    "subfolder": "",
+                    "type": "input",
+                },
+            )
+        if path == "/prompt":
+            state["prompts"] += 1
+            return httpx.Response(200, json={"prompt_id": f"pid-{state['prompts']}"})
+        if path.startswith("/history/"):
+            prompt_id = path.rsplit("/", 1)[-1]
+            return httpx.Response(
+                200,
+                json={
+                    prompt_id: {
+                        "outputs": {
+                            save_node: {
+                                save_key: [
+                                    {
+                                        "filename": "result.bin",
+                                        "subfolder": "",
+                                        "type": "output",
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                },
+            )
+        if path == "/view":
+            return httpx.Response(200, content=view_content)
+        return httpx.Response(404, json={"error": f"unexpected {path}"})
+
+    return httpx.Client(transport=httpx.MockTransport(handler)), state
+
+
+def test_cast_characters_end_to_end_with_mocks(tmp_path) -> None:
+    project = tmp_path / "proj"
+    refs.ensure_refs_dir(project)
+    (project / "00_refs" / "ryomen_sukuna.jpg").write_bytes(jpg_bytes())
+    settings = make_settings(comfyui_url=DEAD_COMFYUI_URL)
+
+    client, state = make_comfy_mock(view_content=png_bytes())
+    results = comfy.cast_characters(
+        project, ["Ryomen Sukuna"], settings=settings, client=client
+    )
+    assert state["uploads"] == 1
+    assert state["prompts"] == 1
+    assert results[0].status == "cast"
+    dest = project / "00_refs" / "ryomen_sukuna_real.png"
+    assert dest.is_file()
+
+    # a second run skips the existing *_real.png without --force
+    client2, state2 = make_comfy_mock(view_content=png_bytes())
+    results2 = comfy.cast_characters(
+        project, ["Ryomen Sukuna"], settings=settings, client=client2
+    )
+    assert state2["prompts"] == 0
+    assert results2[0].status == "skipped"
+
+    # a character without an anime reference fails cleanly without network calls
+    client3, state3 = make_comfy_mock(view_content=png_bytes())
+    results3 = comfy.cast_characters(
+        project, ["Nobody Here"], settings=settings, client=client3
+    )
+    assert state3["prompts"] == 0
+    assert results3[0].status == "failed"
+
+
+def test_render_images_with_character_refs_end_to_end(tmp_path) -> None:
+    project = tmp_path / "proj"
+    (project / "01_images").mkdir(parents=True)
+    refs.ensure_refs_dir(project)
+    (project / "00_refs" / "ryomen_sukuna_real.png").write_bytes(png_bytes())
+    data = make_manifest()
+    data["scenes"][0]["character_refs"] = ["ryomen_sukuna"]
+    manifest = ProjectManifest.model_validate(data)
+    settings = make_settings(comfyui_url=DEAD_COMFYUI_URL)
+
+    client, state = make_comfy_mock(view_content=png_bytes())
+    results = comfy.render_images(
+        project, manifest, settings=settings, client=client, scene=1
+    )
+    assert results[0].status == "rendered"
+    assert state["prompts"] == 1
+    assert (project / "01_images" / "scene_01.png").is_file()
+    assert manifest.scenes[0].image_status == "rendered"
+    assert manifest.scenes[0].image_path == "01_images/scene_01.png"
+    assert isinstance(manifest.scenes[0].seed, int)
+    # manifest.json persisted immediately after the scene
+    on_disk = json.loads((project / "manifest.json").read_text(encoding="utf-8"))
+    assert on_disk["scenes"][0]["image_status"] == "rendered"
+    assert on_disk["scenes"][0]["seed"] is not None
+
+
+def test_render_images_without_refs_uses_z_image_end_to_end(tmp_path) -> None:
+    project = tmp_path / "proj"
+    (project / "01_images").mkdir(parents=True)
+    manifest = ProjectManifest.model_validate(make_manifest())
+    settings = make_settings(comfyui_url=DEAD_COMFYUI_URL)
+
+    client, state = make_comfy_mock(
+        view_content=png_bytes(), save_node="9", save_key="images"
+    )
+    results = comfy.render_images(
+        project, manifest, settings=settings, client=client, scene=2
+    )
+    assert results[0].status == "rendered"
+    assert state["prompts"] == 1
+    assert (project / "01_images" / "scene_02.png").is_file()
+    assert manifest.scenes[1].image_status == "rendered"
+
+
+def test_render_clips_end_to_end_with_mocks(tmp_path) -> None:
+    project = tmp_path / "proj"
+    (project / "01_images").mkdir(parents=True)
+    (project / "02_clips").mkdir(parents=True)
+    (project / "01_images" / "scene_01.png").write_bytes(png_bytes())
+    manifest = ProjectManifest.model_validate(make_manifest())
+    manifest.scenes[0].image_status = "rendered"
+    manifest.scenes[0].image_path = "01_images/scene_01.png"
+    settings = make_settings(comfyui_url=DEAD_COMFYUI_URL)
+
+    client, _state = make_comfy_mock(
+        view_content=b"fake-mp4", save_node="108", save_key="videos"
+    )
+    results = comfy.render_clips(
+        project,
+        manifest,
+        settings=settings,
+        client=client,
+        scene=1,
+        width=576,
+        height=1024,
+    )
+    assert results[0].status == "rendered"
+    dest = project / "02_clips" / "scene_01.mp4"
+    assert dest.is_file()
+    assert dest.read_bytes() == b"fake-mp4"
+    assert manifest.scenes[0].clip_status == "rendered"
+    on_disk = json.loads((project / "manifest.json").read_text(encoding="utf-8"))
+    assert on_disk["scenes"][0]["clip_status"] == "rendered"
+
+
+def test_render_clips_batch_skips_scenes_without_keyframe(tmp_path) -> None:
+    project = tmp_path / "proj"
+    (project / "01_images").mkdir(parents=True)
+    (project / "02_clips").mkdir(parents=True)
+    manifest = ProjectManifest.model_validate(make_manifest())
+    settings = make_settings(comfyui_url=DEAD_COMFYUI_URL)
+
+    client, state = make_comfy_mock(view_content=b"fake-mp4", save_node="108")
+    results = comfy.render_clips(
+        project, manifest, settings=settings, client=client
+    )
+    assert state["prompts"] == 0
+    assert [result.status for result in results] == ["skipped"] * 4
+    assert all("no keyframe" in result.detail for result in results)

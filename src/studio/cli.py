@@ -13,8 +13,10 @@ from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
+from studio import comfy, vram
 from studio.config import get_settings
 from studio.director import DirectorError, generate_manifest, scaffold_project_dir
+from studio.refs import ensure_character_refs
 from studio.schemas import AssetStatus, ProjectManifest
 
 app = typer.Typer(
@@ -28,6 +30,15 @@ _STATUS_STYLES: dict[str, str] = {
     "rendered": "cyan",
     "approved": "green",
     "needs_redo": "red",
+}
+
+_RESULT_STYLES: dict[str, str] = {
+    "cast": "green",
+    "rendered": "green",
+    "downloaded": "green",
+    "skipped": "dim",
+    "kept": "dim",
+    "failed": "red",
 }
 
 
@@ -124,6 +135,13 @@ def new(
         str | None,
         typer.Option("--slug", help="Optional project slug ([a-z0-9_]+)."),
     ] = None,
+    no_think: Annotated[
+        bool,
+        typer.Option(
+            "--no-think",
+            help="Disable Qwen4 thinking mode (faster JSON-only replies).",
+        ),
+    ] = False,
 ) -> None:
     """Generate a new episode project with the Director agent."""
     settings = get_settings()
@@ -136,7 +154,13 @@ def new(
         )
     )
     try:
-        manifest = generate_manifest(idea, language=lang, duration=duration, slug=slug)
+        manifest = generate_manifest(
+            idea,
+            language=lang,
+            duration=duration,
+            slug=slug,
+            thinking=None if not no_think else False,
+        )
     except DirectorError as exc:
         console.print(f"[red]Director failed:[/red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
@@ -194,3 +218,190 @@ def inspect(
             _status_cell(scene.audio_status, scene.audio_path, project_dir),
         )
     console.print(table)
+
+
+def _print_results(title: str, rows: list[tuple[str, str, str]]) -> int:
+    """Print one result table; returns the number of failed rows."""
+    table = Table(title=title)
+    table.add_column("item")
+    table.add_column("status")
+    table.add_column("detail", max_width=64)
+    failures = 0
+    for label, status, detail in rows:
+        style = _RESULT_STYLES.get(status, "white")
+        if status == "failed":
+            failures += 1
+        table.add_row(label, f"[{style}]{status}[/{style}]", escape(detail))
+    console.print(table)
+    return failures
+
+
+def _comfy_preflight(settings) -> None:
+    """Fail fast with an actionable message when ComfyUI is not running."""
+    try:
+        vram.check_comfyui_health(settings=settings)
+    except RuntimeError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(code=1) from exc
+
+
+def _result_rows(results, label_of) -> list[tuple[str, str, str]]:
+    rows: list[tuple[str, str, str]] = []
+    for result in results:
+        detail = result.detail or (str(result.path) if result.path else "")
+        rows.append((label_of(result), result.status, detail))
+    return rows
+
+
+@app.command()
+def refs(
+    project_dir: Annotated[
+        Path,
+        typer.Argument(exists=True, file_okay=False, help="Project directory (with manifest.json)."),
+    ],
+) -> None:
+    """Download anime character references into 00_refs/ (AniList, then Jikan)."""
+    manifest = _load_manifest(project_dir)
+    if not manifest.characters:
+        console.print("[yellow]manifest.characters is empty - nothing to fetch.[/yellow]")
+        raise typer.Exit(code=0)
+    console.print(
+        f"Fetching anime references for {len(manifest.characters)} character(s) "
+        f"into {project_dir / '00_refs'} ..."
+    )
+    results = ensure_character_refs(manifest.characters, project_dir)
+    failures = _print_results(
+        "references", _result_rows(results, lambda r: r.name)
+    )
+    if failures:
+        console.print(f"[red]{failures} reference(s) could not be fetched.[/red]")
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def cast(
+    project_dir: Annotated[
+        Path,
+        typer.Argument(exists=True, file_okay=False, help="Project directory (with manifest.json)."),
+    ],
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Re-cast even if *_real.png already exists."),
+    ] = False,
+    no_unload: Annotated[
+        bool,
+        typer.Option("--no-unload", help="Skip the Strata VRAM unload handshake."),
+    ] = False,
+) -> None:
+    """Stage A: turn anime references into live-action portraits (00_refs/<slug>_real.png)."""
+    manifest = _load_manifest(project_dir)
+    if not manifest.characters:
+        console.print("[red]manifest.characters is empty - nothing to cast.[/red]")
+        raise typer.Exit(code=1)
+    settings = get_settings()
+    _comfy_preflight(settings)
+    if not no_unload:
+        console.print("Unloading Strata from VRAM ...")
+        vram.unload_strata(settings=settings)
+    client = comfy.default_client()
+    try:
+        results = comfy.cast_characters(
+            project_dir, manifest.characters, settings=settings, client=client, force=force
+        )
+    finally:
+        client.close()
+    failures = _print_results("casting", _result_rows(results, lambda r: r.name))
+    console.print("Freeing ComfyUI memory ...")
+    vram.free_comfyui(settings=settings)
+    if failures:
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def render(
+    project_dir: Annotated[
+        Path,
+        typer.Argument(exists=True, file_okay=False, help="Project directory (with manifest.json)."),
+    ],
+    stage: Annotated[
+        Literal["all", "images", "clips"],
+        typer.Option("--stage", help="Which render stage to run."),
+    ] = "all",
+    scene: Annotated[
+        int | None,
+        typer.Option(
+            "--scene",
+            min=1,
+            help="Process only this scene, even if it is already rendered.",
+        ),
+    ] = None,
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Re-render every scene regardless of status."),
+    ] = False,
+    no_unload: Annotated[
+        bool,
+        typer.Option("--no-unload", help="Skip the Strata VRAM unload handshake."),
+    ] = False,
+    width: Annotated[
+        int, typer.Option("--width", min=64, help="Clip width (Wan 2.2 I2V).")
+    ] = comfy.WAN_WIDTH,
+    height: Annotated[
+        int, typer.Option("--height", min=64, help="Clip height (Wan 2.2 I2V).")
+    ] = comfy.WAN_HEIGHT,
+) -> None:
+    """Full pipeline: refs -> cast -> keyframes (images) -> Wan 2.2 clips (clips)."""
+    manifest = _load_manifest(project_dir)
+    settings = get_settings()
+    _comfy_preflight(settings)
+    if not no_unload:
+        console.print("Unloading Strata from VRAM ...")
+        vram.unload_strata(settings=settings)
+    failures = 0
+    client = comfy.default_client()
+    try:
+        if manifest.characters:
+            console.print("Ensuring anime references in 00_refs/ ...")
+            ref_results = ensure_character_refs(manifest.characters, project_dir)
+            failures += _print_results("references", _result_rows(ref_results, lambda r: r.name))
+            console.print("Casting characters missing a live-action portrait ...")
+            cast_results = comfy.cast_characters(
+                project_dir, manifest.characters, settings=settings, client=client
+            )
+            failures += _print_results("casting", _result_rows(cast_results, lambda r: r.name))
+        if stage in ("all", "images"):
+            console.print("Rendering keyframes (stage: images) ...")
+            image_results = comfy.render_images(
+                project_dir,
+                manifest,
+                settings=settings,
+                client=client,
+                scene=scene,
+                force=force,
+            )
+            failures += _print_results(
+                "images", _result_rows(image_results, lambda r: f"scene {r.scene_id:02d}")
+            )
+        if stage in ("all", "clips"):
+            console.print("Rendering Wan 2.2 clips (stage: clips) ...")
+            clip_results = comfy.render_clips(
+                project_dir,
+                manifest,
+                settings=settings,
+                client=client,
+                scene=scene,
+                force=force,
+                width=width,
+                height=height,
+            )
+            failures += _print_results(
+                "clips", _result_rows(clip_results, lambda r: f"scene {r.scene_id:02d}")
+            )
+    finally:
+        client.close()
+    console.print("Freeing ComfyUI memory ...")
+    vram.free_comfyui(settings=settings)
+    if failures:
+        console.print(f"[red]{failures} item(s) failed - see the tables above.[/red]")
+        raise typer.Exit(code=1)
+    console.print("[green]Render complete.[/green]")

@@ -12,6 +12,7 @@ __pycache__/
 *.key
 
 # Assets pesados generados por IA (NO se suben a GitHub)
+projects/*/00_refs/*
 projects/*/01_images/*
 projects/*/02_clips/*
 projects/*/03_audio/*
