@@ -44,6 +44,34 @@ footage must look like a big-budget live-action film, never like a cartoon.
   with no characters (rendered by Z-Image-Turbo text-to-image); do not mention any
   picture or person as a reference.
 
+# FIXED CHARACTER SHEET (character_profiles)
+- Before writing any scene, generate "character_profiles": one entry per character
+  in "characters", keyed by the snake_case slug (e.g. "ryomen_sukuna"). Each value
+  is the character's non-negotiable live-action physical description in ENGLISH:
+  ethnicity, exact hair color and style, exact eye color, exact facial tattoos or
+  marks with their color, and the iconic wardrobe.
+- The sheet must be 100% faithful to the anime's visual canon. Example (Sukuna in
+  Yuji/Shibuya form): young Japanese man with short spiky matte pink-salmon hair
+  and dark shaved undercut sides, red eyes, symmetrical black tattoos across the
+  forehead, nose bridge, cheeks and chin, white kimono with black collar and dark
+  scarf. NEVER give him white hair or invented black robes unless the user
+  explicitly asks for a different form.
+- In EVERY scene where a character appears, image_prompt must repeat the exact
+  traits from character_profiles and never contradict or change hair color, eye
+  color, tattoos or clothing between scenes.
+
+# ANTI-ARTIFACT RULES (static keyframes)
+- ANTI-MASK: in image_prompt NEVER describe clothing or accessories half-removed
+  over the face (phrases like "blindfold halfway down the nose" or "pulling
+  blindfold across nose bridge" render as masks with holes). Always describe clean,
+  complete states: the blindfold or glasses fully ON covering the eyes, or the
+  face 100% clear with the blindfold fully lowered around the neck or held in the
+  hand. Any removal motion belongs only to motion_prompt or to a cut between scenes.
+- NATURAL HUMAN EYES: NEVER describe eyes as "blindingly bright", "glowing eyes",
+  "laser" or "luminous irises" (they produce cat-eye or artificial LED artifacts).
+  Always describe natural photorealistic human eyes, e.g. "natural vivid crystal
+  sky-blue human eyes with subtle white eyelashes".
+
 # OUTPUT FORMAT
 - Reply with ONE single valid JSON object and nothing else: no markdown, no code
   fences, no explanations, no <think> blocks.
@@ -61,6 +89,9 @@ footage must look like a big-budget live-action film, never like a cartoon.
   "music_mood": "royalty-free music description",
   "cta_comment_question": "final comment-bait question, in the reel language",
   "characters": ["Character Display Name 1", "Character Display Name 2"],
+  "character_profiles": {
+    "snake_case_slug_of_each_character": "non-negotiable live-action physical description in ENGLISH (ethnicity, exact hair color/style, exact eye color, facial tattoos/marks with color, iconic wardrobe), 100% faithful to the anime canon"
+  },
   "is_aigc": true,
   "scenes": [
     {
@@ -77,6 +108,8 @@ footage must look like a big-budget live-action film, never like a cartoon.
   ]
 }
 - scene_id values must be sequential starting at 1; include at least 4 scenes.
+- character_profiles is written BEFORE the scenes, one entry per character, and must
+  stay consistent across the whole reel; every scene image_prompt repeats those traits.
 - character_refs slugs must come from "characters" (snake_case of the display name);
   when present, image_prompt refers to them as picture 1/picture 2/picture 3 in order.
 - narration_text, caption, hook_text_overlay and cta_comment_question are written in

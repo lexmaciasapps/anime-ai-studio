@@ -52,15 +52,18 @@ _CLONE_ID_START = 1000
 _RENDER_ERRORS = (httpx.HTTPError, OSError, RuntimeError, ValueError, KeyError)
 
 # Universal live-action casting prompt (EXACT wording; negative prompt stays "").
+# Reinforced after real GPU tests: explicitly forbids erasing facial tattoos or
+# normalizing/dyeing anime hair (never mention "glasses").
 CASTING_PROMPT = (
     "Convert the 2D anime illustration in picture 1 into an ultra-photorealistic "
-    "live-action film photograph. Strictly preserve every exact detail from picture 1 "
-    "without altering or inventing anything: keep the exact hairstyle and hair color, "
-    "exact eye color and shape, exact pale fair skin tone, exact facial expression, "
-    "pose, markings, accessories, and exact clothing and colors. Only replace the 2D "
-    "flat cel-shaded drawing texture with realistic human skin pores, individual real "
-    "hair strands, natural fabric weave, and real glass/metal reflections, shot on "
-    "85mm cinema lens with crisp neutral lighting."
+    "live-action film photograph. Strictly preserve every exact iconic detail from "
+    "picture 1 without removing or normalizing anything: keep the exact hairstyle "
+    "and hair color (even if pink, white, or unnatural), exact eye color, exact "
+    "pale fair skin tone, exact facial expression, pose, EVERY facial tattoo or "
+    "black ink marking exactly in place on the skin, accessories, and exact "
+    "clothing and colors. Only replace the 2D flat cel-shaded drawing style with "
+    "realistic human skin pores, individual real hair strands, and natural fabric "
+    "texture, shot on 85mm cinema lens with crisp neutral lighting."
 )
 
 
@@ -610,13 +613,17 @@ def cast_characters(
     settings: Settings | None = None,
     client: httpx.Client | None = None,
     force: bool = False,
+    character_profiles: dict[str, str] | None = None,
 ) -> list[CastResult]:
     """Turn each character's anime reference into a live-action portrait.
 
     For every character with ``00_refs/<slug>.(jpg|png)`` and no existing
     ``00_refs/<slug>_real.png`` (or ``force=True``), upload the anime reference to
     Qwen Edit with :data:`CASTING_PROMPT` (empty negative prompt) and save the
-    result to ``00_refs/<slug>_real.png``.
+    result to ``00_refs/<slug>_real.png``. When ``character_profiles[slug]`` is
+    non-empty, it is appended as a ``Character fidelity anchor`` so the fixed
+    visual sheet survives the 2D -> live-action translation. The workflow's 25-step
+    non-turbo path is never modified.
     """
     settings = settings or get_settings()
     base_url = settings.comfyui_url
@@ -648,12 +655,18 @@ def cast_characters(
                     )
                 )
                 continue
+            prompt = CASTING_PROMPT
+            profile = (character_profiles or {}).get(slug, "").strip()
+            if profile:
+                prompt = f"{prompt} Character fidelity anchor: {profile}."
             try:
                 uploaded = upload_image(client, base_url, anime_path)
                 workflow = patch_qwen_edit_workflow(
                     load_workflow(QWEN_WORKFLOW),
                     uploaded_images=[uploaded],
-                    prompt=CASTING_PROMPT,
+                    prompt=prompt,
+                    # Negative stays empty: any negative token could push Qwen
+                    # Edit to erase facial tattoos or "normalize" dyed anime hair.
                     negative_prompt="",
                 )
                 prompt_id = queue_prompt(client, base_url, workflow, client_id)
@@ -719,7 +732,10 @@ def _render_one_image(
             load_workflow(QWEN_WORKFLOW),
             uploaded_images=uploaded_images,
             prompt=scene.image_prompt,
-            negative_prompt=scene.negative_prompt,
+            # Empty negative on the character path: a scene negative could push
+            # Qwen Edit to erase tattoos or dye anime hair back to natural colors.
+            # (Z-Image-Turbo environment shots keep scene.negative_prompt.)
+            negative_prompt="",
             seed=seed,
         )
     else:

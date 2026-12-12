@@ -22,11 +22,18 @@ ANILIST_GRAPHQL_URL = "https://graphql.anilist.co"
 JIKAN_CHARACTERS_URL = "https://api.jikan.moe/v4/characters"
 REFS_DIRNAME = "00_refs"
 
-_ANILIST_CHARACTER_QUERY = """\
+# Page-based query: never answers HTTP 404 when there is no exact match.
+_ANILIST_CHARACTERS_QUERY = """\
 query ($name: String) {
-  Character(search: $name) {
-    image {
-      large
+  Page(page: 1, perPage: 5) {
+    characters(search: $name) {
+      name {
+        full
+        native
+      }
+      image {
+        large
+      }
     }
   }
 }
@@ -132,23 +139,57 @@ def _ensure_one(name: str, refs_dir: Path, client: httpx.Client) -> RefResult:
     )
 
 
+def _anilist_search_terms(name: str) -> list[str]:
+    """Search ladder for one character: full name, then last word, then first word.
+
+    ``"Ryomen Sukuna"`` -> ``["Ryomen Sukuna", "Sukuna", "Ryomen"]`` (duplicates
+    removed; single-word names are searched once).
+    """
+    words = name.split()
+    if not words:
+        return []
+    if len(words) == 1:
+        return [words[0]]
+    unique: list[str] = []
+    for term in (name, words[-1], words[0]):
+        if term not in unique:
+            unique.append(term)
+    return unique
+
+
 def _fetch_anilist_image_url(name: str, client: httpx.Client) -> str | None:
-    """AniList GraphQL ``Character(search: $name) { image { large } }``."""
-    response = client.post(
-        ANILIST_GRAPHQL_URL,
-        json={"query": _ANILIST_CHARACTER_QUERY, "variables": {"name": name}},
-    )
-    response.raise_for_status()
-    payload = response.json()
-    character = (payload.get("data") or {}).get("Character") or {}
-    image = character.get("image") or {}
-    url = image.get("large")
-    return url if isinstance(url, str) and url else None
+    """AniList GraphQL ``Page { characters(search: $name) }`` first large image.
+
+    An empty page for the full name automatically retries with the last word
+    (e.g. "Sukuna") and then the first word (e.g. "Ryomen"). Network or timeout
+    errors propagate so the caller falls through cleanly to Jikan.
+    """
+    for term in _anilist_search_terms(name):
+        response = client.post(
+            ANILIST_GRAPHQL_URL,
+            json={"query": _ANILIST_CHARACTERS_QUERY, "variables": {"name": term}},
+        )
+        response.raise_for_status()
+        payload = response.json()
+        page = (payload.get("data") or {}).get("Page") or {}
+        characters = page.get("characters") or []
+        if not isinstance(characters, list):
+            continue
+        for character in characters:
+            if not isinstance(character, dict):
+                continue
+            image = character.get("image") or {}
+            url = image.get("large")
+            if isinstance(url, str) and url:
+                return url
+    return None
 
 
 def _fetch_jikan_image_url(name: str, client: httpx.Client) -> str | None:
     """Jikan API v4 ``/characters?q=<name>`` first result with a large image."""
-    response = client.get(JIKAN_CHARACTERS_URL, params={"q": name})
+    # Explicit 20.0s timeout: Jikan is slow but tolerant; a short timeout here
+    # would abort the fallback chain on otherwise valid responses.
+    response = client.get(JIKAN_CHARACTERS_URL, params={"q": name}, timeout=20.0)
     response.raise_for_status()
     payload = response.json()
     entries = payload.get("data") or []

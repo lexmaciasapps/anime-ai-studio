@@ -306,7 +306,12 @@ def cast(
     client = comfy.default_client()
     try:
         results = comfy.cast_characters(
-            project_dir, manifest.characters, settings=settings, client=client, force=force
+            project_dir,
+            manifest.characters,
+            settings=settings,
+            client=client,
+            force=force,
+            character_profiles=manifest.character_profiles,
         )
     finally:
         client.close()
@@ -366,7 +371,11 @@ def render(
             failures += _print_results("references", _result_rows(ref_results, lambda r: r.name))
             console.print("Casting characters missing a live-action portrait ...")
             cast_results = comfy.cast_characters(
-                project_dir, manifest.characters, settings=settings, client=client
+                project_dir,
+                manifest.characters,
+                settings=settings,
+                client=client,
+                character_profiles=manifest.character_profiles,
             )
             failures += _print_results("casting", _result_rows(cast_results, lambda r: r.name))
         if stage in ("all", "images"):

@@ -19,7 +19,7 @@ import pytest
 from PIL import Image as PILImage
 from pydantic import ValidationError
 
-from studio import comfy, director, refs, vram
+from studio import comfy, director, prompts, refs, vram
 from studio.config import Settings
 from studio.schemas import ProjectManifest, Scene
 
@@ -111,8 +111,49 @@ def jpg_bytes() -> bytes:
 def test_bloquel_one_manifest_loads_with_new_field_defaults() -> None:
     manifest = ProjectManifest.model_validate(bloquel_one_manifest_dict())
     assert manifest.characters == []
+    assert manifest.character_profiles == {}
     assert all(scene.character_refs == [] for scene in manifest.scenes)
     assert all(scene.seed is None for scene in manifest.scenes)
+
+
+def test_character_profiles_load_when_present() -> None:
+    profiles = {
+        "ryomen_sukuna": (
+            "Young Japanese man, short spiky matte pink-salmon hair with dark "
+            "shaved undercut sides, crimson red human eyes, symmetrical black "
+            "facial tattoos across forehead, nose bridge, cheeks and chin, white "
+            "kimono with black collar and dark scarf."
+        ),
+        "satoru_gojo": (
+            "Tall Japanese man, white spiky hair, natural vivid crystal sky-blue "
+            "human eyes with subtle white eyelashes, black uniform with high collar."
+        ),
+    }
+    manifest = ProjectManifest.model_validate(make_manifest(character_profiles=profiles))
+    assert manifest.character_profiles == profiles
+
+
+# ---------------------------------------------------------------------------
+# Director prompt: fixed character sheet + anti-artifact rules
+# ---------------------------------------------------------------------------
+
+
+def test_director_prompt_pins_character_profiles_and_anti_artifact_rules() -> None:
+    text = " ".join(prompts.DIRECTOR_SYSTEM_PROMPT.split())
+    # The fixed visual sheet is part of the output contract, generated before scenes
+    assert '"character_profiles"' in text
+    assert "character_profiles" in text
+    # Canonical-fidelity example (Sukuna Shibuya form) is pinned in the rules
+    assert "pink-salmon" in text
+    # Per-scene fidelity: image_prompt repeats character_profiles traits verbatim
+    assert "never contradict" in text.lower()
+    # Anti-mask rule: half-removed garments over the face are explicitly banned
+    assert "blindfold halfway down the nose" in text
+    assert "pulling blindfold across nose bridge" in text
+    # Natural human eyes rule: LED/glowing artifacts are explicitly banned
+    for banned in ("blindingly bright", "glowing eyes", "laser", "luminous"):
+        assert banned in text, f"prompt must forbid {banned!r} for eyes"
+    assert "natural vivid crystal sky-blue human eyes with subtle white eyelashes" in text
 
 
 def test_character_refs_are_normalized_and_capped() -> None:
@@ -326,14 +367,28 @@ def test_anilist_is_preferred_source(tmp_path) -> None:
         if request.url.host == "graphql.anilist.co":
             body = json.loads(request.content)
             assert body["variables"] == {"name": "Ryomen Sukuna"}
+            # The resilient Page query must be used (never Character(search:),
+            # which can answer HTTP 404 when there is no exact match).
+            query = " ".join(body["query"].split())
+            assert "Page(page: 1, perPage: 5)" in query
+            assert "characters(search: $name)" in query
+            assert "Character(search:" not in query
             return httpx.Response(
                 200,
                 json={
                     "data": {
-                        "Character": {
-                            "image": {
-                                "large": "https://s4.anilist.co/file/char/1/large.jpg"
-                            }
+                        "Page": {
+                            "characters": [
+                                {
+                                    "name": {
+                                        "full": "Ryomen Sukuna",
+                                        "native": "両面 宿儺",
+                                    },
+                                    "image": {
+                                        "large": "https://s4.anilist.co/file/char/1/large.jpg"
+                                    },
+                                }
+                            ]
                         }
                     }
                 },
@@ -350,15 +405,65 @@ def test_anilist_is_preferred_source(tmp_path) -> None:
         img.verify()
 
 
-def test_jikan_fallback_when_anilist_has_no_character(tmp_path) -> None:
+def test_anilist_retries_full_name_then_last_word(tmp_path) -> None:
+    """Empty result for 'Ryomen Sukuna' -> automatic retry with 'Sukuna'."""
     project = _make_project(tmp_path)
     data = jpg_bytes()
+    queries: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.host == "graphql.anilist.co":
-            return httpx.Response(200, json={"data": {"Character": None}})
+            body = json.loads(request.content)
+            term = body["variables"]["name"]
+            queries.append(term)
+            if term == "Ryomen Sukuna":
+                return httpx.Response(200, json={"data": {"Page": {"characters": []}}})
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "Page": {
+                            "characters": [
+                                {
+                                    "image": {
+                                        "large": "https://s4.anilist.co/file/char/2/large.jpg"
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                },
+            )
+        return httpx.Response(200, content=data)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    results = refs.ensure_character_refs(["Ryomen Sukuna"], project, client=client)
+    assert queries == ["Ryomen Sukuna", "Sukuna"]
+    assert results[0].status == "downloaded"
+    assert results[0].source == "anilist"
+
+
+def test_jikan_fallback_when_anilist_has_no_character(tmp_path) -> None:
+    project = _make_project(tmp_path)
+    data = jpg_bytes()
+    anilist_queries: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "graphql.anilist.co":
+            body = json.loads(request.content)
+            anilist_queries.append(body["variables"]["name"])
+            return httpx.Response(200, json={"data": {"Page": {"characters": []}}})
         if request.url.host == "api.jikan.moe":
             assert request.url.params.get("q") == "Ryomen Sukuna"
+            # Jikan carries an explicit 20.0s timeout (never the 10s default).
+            raw_timeout = request.extensions.get("timeout")
+            assert raw_timeout is not None, "Jikan request must set an explicit timeout"
+            read = (
+                raw_timeout.read
+                if isinstance(raw_timeout, httpx.Timeout)
+                else raw_timeout["read"]
+            )
+            assert read == 20.0
             return httpx.Response(
                 200,
                 json={
@@ -379,11 +484,33 @@ def test_jikan_fallback_when_anilist_has_no_character(tmp_path) -> None:
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
     results = refs.ensure_character_refs(["Ryomen Sukuna"], project, client=client)
+    # full name + last-word + first-word fallbacks all came back empty
+    assert anilist_queries == ["Ryomen Sukuna", "Sukuna", "Ryomen"]
     assert results[0].status == "downloaded"
     assert results[0].source == "jikan"
     assert (project / "00_refs" / "ryomen_sukuna.jpg").is_file()
 
 
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_provider_network_failures_degrade_cleanly_without_abort(tmp_path) -> None:
+    """AniList/Jikan network or timeout failures warn and continue; a character
+    only ends as 'failed' when no provider produced a valid image."""
+    project = _make_project(tmp_path)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "graphql.anilist.co":
+            raise httpx.ConnectError("anilist unreachable", request=request)
+        if request.url.host == "api.jikan.moe":
+            raise httpx.ReadTimeout("jikan timed out", request=request)
+        return httpx.Response(200, content=jpg_bytes())
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    results = refs.ensure_character_refs(["Ryomen Sukuna"], project, client=client)
+    assert results[0].status == "failed"
+    assert not (project / "00_refs" / "ryomen_sukuna.jpg").exists()
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
 def test_corrupt_download_is_rejected_and_reported(tmp_path) -> None:
     project = _make_project(tmp_path)
 
@@ -691,8 +818,9 @@ def test_download_view_writes_bytes(tmp_path) -> None:
 def make_comfy_mock(
     *, view_content: bytes, save_key: str = "images", save_node: str = "195"
 ) -> tuple[httpx.Client, dict[str, int]]:
-    """MockTransport simulating upload/prompt/history/view; records call counts."""
-    state = {"uploads": 0, "prompts": 0}
+    """MockTransport simulating upload/prompt/history/view; records call counts
+    and every workflow submitted to /prompt (for step/negative-prompt assertions)."""
+    state: dict[str, Any] = {"uploads": 0, "prompts": 0, "workflows": []}
 
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -708,6 +836,7 @@ def make_comfy_mock(
             )
         if path == "/prompt":
             state["prompts"] += 1
+            state["workflows"].append(json.loads(request.content)["prompt"])
             return httpx.Response(200, json={"prompt_id": f"pid-{state['prompts']}"})
         if path.startswith("/history/"):
             prompt_id = path.rsplit("/", 1)[-1]
@@ -769,6 +898,74 @@ def test_cast_characters_end_to_end_with_mocks(tmp_path) -> None:
     assert results3[0].status == "failed"
 
 
+def test_casting_prompt_forbids_erasures_and_glasses() -> None:
+    """The reinforced universal casting prompt protects tattoos and dyed hair,
+    and never mentions glasses (Bloque 2 contract)."""
+    assert (
+        "EVERY facial tattoo or black ink marking exactly in place on the skin"
+        in comfy.CASTING_PROMPT
+    )
+    assert "(even if pink, white, or unnatural)" in comfy.CASTING_PROMPT
+    assert "without removing or normalizing anything" in comfy.CASTING_PROMPT
+    assert "glasses" not in comfy.CASTING_PROMPT.lower()
+
+
+def test_cast_injects_fidelity_anchor_and_preserves_25_steps(tmp_path) -> None:
+    project = tmp_path / "proj"
+    refs.ensure_refs_dir(project)
+    (project / "00_refs" / "ryomen_sukuna.jpg").write_bytes(jpg_bytes())
+    settings = make_settings(comfyui_url=DEAD_COMFYUI_URL)
+    profile = (
+        "Young Japanese man, short spiky matte pink-salmon hair with dark shaved "
+        "undercut sides, crimson red human eyes, symmetrical black facial tattoos"
+    )
+
+    # Without profiles: the plain reinforced CASTING_PROMPT is used verbatim.
+    client_plain, state_plain = make_comfy_mock(view_content=png_bytes())
+    comfy.cast_characters(
+        project, ["Ryomen Sukuna"], settings=settings, client=client_plain
+    )
+    sent_plain = state_plain["workflows"][0]
+    positive, negative = comfy.qwen_text_encode_nodes(sent_plain)
+    assert sent_plain[positive]["inputs"]["prompt"] == comfy.CASTING_PROMPT
+    assert sent_plain[negative]["inputs"]["prompt"] == ""
+
+    # With a character profile: it is appended as the fidelity anchor.
+    anchor_project = tmp_path / "proj_anchor"
+    refs.ensure_refs_dir(anchor_project)
+    (anchor_project / "00_refs" / "ryomen_sukuna.jpg").write_bytes(jpg_bytes())
+    client_anchor, state_anchor = make_comfy_mock(view_content=png_bytes())
+    results = comfy.cast_characters(
+        anchor_project,
+        ["Ryomen Sukuna"],
+        settings=settings,
+        client=client_anchor,
+        character_profiles={"ryomen_sukuna": profile},
+    )
+    assert results[0].status == "cast"
+    sent = state_anchor["workflows"][0]
+    positive, negative = comfy.qwen_text_encode_nodes(sent)
+    anchor = f" Character fidelity anchor: {profile}."
+    assert sent[positive]["inputs"]["prompt"].endswith(anchor)
+    assert sent[positive]["inputs"]["prompt"].startswith(comfy.CASTING_PROMPT)
+    # Negative prompt stays empty so nothing pushes the model to erase tattoos
+    # or dye anime hair back to natural colors.
+    assert sent[negative]["inputs"]["prompt"] == ""
+
+    # The 25-step non-turbo path is preserved: steps primitives untouched and
+    # the KSampler still receives steps through the workflow's switch node.
+    steps_values = sorted(
+        node["inputs"]["value"]
+        for node in sent.values()
+        if node.get("class_type") == "PrimitiveInt"
+        and (node.get("_meta") or {}).get("title") == "Steps"
+    )
+    assert steps_values == [4, 25]
+    ksamplers = [n for n in sent.values() if n.get("class_type") == "KSampler"]
+    assert len(ksamplers) == 1
+    assert isinstance(ksamplers[0]["inputs"]["steps"], list)
+
+
 def test_render_images_with_character_refs_end_to_end(tmp_path) -> None:
     project = tmp_path / "proj"
     (project / "01_images").mkdir(parents=True)
@@ -787,6 +984,12 @@ def test_render_images_with_character_refs_end_to_end(tmp_path) -> None:
     assert state["prompts"] == 1
     assert (project / "01_images" / "scene_01.png").is_file()
     assert manifest.scenes[0].image_status == "rendered"
+    # The Qwen Edit path forces an empty negative prompt: a non-empty scene
+    # negative could push the model to erase tattoos or dyed anime hair.
+    sent = state["workflows"][0]
+    positive, negative = comfy.qwen_text_encode_nodes(sent)
+    assert sent[negative]["inputs"]["prompt"] == ""
+    assert sent[positive]["inputs"]["prompt"] == manifest.scenes[0].image_prompt
     assert manifest.scenes[0].image_path == "01_images/scene_01.png"
     assert isinstance(manifest.scenes[0].seed, int)
     # manifest.json persisted immediately after the scene
@@ -811,6 +1014,11 @@ def test_render_images_without_refs_uses_z_image_end_to_end(tmp_path) -> None:
     assert state["prompts"] == 1
     assert (project / "01_images" / "scene_02.png").is_file()
     assert manifest.scenes[1].image_status == "rendered"
+    # Z-Image-Turbo (pure environment shot) KEEPS the scene negative prompt.
+    sent = state["workflows"][0]
+    _positive, negative = comfy.z_image_text_encode_nodes(sent)
+    assert sent[negative]["inputs"]["text"] == manifest.scenes[1].negative_prompt
+    assert sent[negative]["inputs"]["text"] != ""
 
 
 def test_render_clips_end_to_end_with_mocks(tmp_path) -> None:

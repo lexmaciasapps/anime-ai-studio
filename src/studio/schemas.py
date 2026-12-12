@@ -145,6 +145,15 @@ class ProjectManifest(BaseModel):
             "character_refs points at these by slug."
         ),
     )
+    character_profiles: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Fixed visual sheet per character: slug -> non-negotiable live-action "
+            "physical description in English (ethnicity, exact hair color/style, "
+            "exact eye color, facial tattoos/marks with color, iconic wardrobe). "
+            "Optional: manifests without this field load unchanged."
+        ),
+    )
     is_aigc: bool = Field(
         default=True,
         description="Must stay true: the content is AI-generated and must be labeled.",
