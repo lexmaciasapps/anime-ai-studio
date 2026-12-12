@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     llm_api_key: str = "local-no-key-needed"
     llm_model: str = "qwen"
     llm_temperature: float = 0.7
+    llm_thinking: bool = True
     comfyui_url: str = "http://127.0.0.1:8188"
     projects_dir: Path = Path("projects")
 

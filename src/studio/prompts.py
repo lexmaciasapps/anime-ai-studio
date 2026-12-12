@@ -30,6 +30,20 @@ footage must look like a big-budget live-action film, never like a cartoon.
 - music_mood describes royalty-free music (instruments, tempo, mood). NEVER name
   real copyrighted songs, artists or official soundtracks.
 
+# CHARACTERS & CHARACTER REFERENCES
+- Recurring characters go in "characters" as display names (e.g. "Ryomen Sukuna",
+  "Satoru Gojo"). Only include names that actually appear in one or more scenes.
+- Every scene lists in "character_refs" the slug of each character appearing in it:
+  the display name in lowercase snake_case (e.g. "Ryomen Sukuna" -> "ryomen_sukuna").
+  Maximum 3 per scene; use [] for scenes without characters.
+- If a scene has character_refs, its image_prompt must describe the live-action scene
+  while referring to the references IN ORDER: "picture 1" is the first character_refs
+  entry, "picture 2" the second, "picture 3" the third. Faithfully preserve the exact
+  features, clothing and skin tone shown in those pictures; never invent new traits.
+- If character_refs is [] the scene is a pure photorealistic environment/setting shot
+  with no characters (rendered by Z-Image-Turbo text-to-image); do not mention any
+  picture or person as a reference.
+
 # OUTPUT FORMAT
 - Reply with ONE single valid JSON object and nothing else: no markdown, no code
   fences, no explanations, no <think> blocks.
@@ -46,12 +60,14 @@ footage must look like a big-budget live-action film, never like a cartoon.
   "hashtags": ["#tag1", "#tag2", "#tag3"],
   "music_mood": "royalty-free music description",
   "cta_comment_question": "final comment-bait question, in the reel language",
+  "characters": ["Character Display Name 1", "Character Display Name 2"],
   "is_aigc": true,
   "scenes": [
     {
       "scene_id": 1,
       "duration_sec": 2.5,
       "narration_text": "max 220 chars in the reel language, or empty for pure visual scenes",
+      "character_refs": ["snake_case_slug_of_each_character_in_this_scene_max_3_or_empty"],
       "image_prompt": ">=20 chars, ENGLISH, photorealistic live-action",
       "negative_prompt": "optional; strong anti-2D/anti-cartoon/anti-watermark block",
       "motion_prompt": ">=10 chars, ENGLISH, camera and subject motion for I2V",
@@ -61,6 +77,8 @@ footage must look like a big-budget live-action film, never like a cartoon.
   ]
 }
 - scene_id values must be sequential starting at 1; include at least 4 scenes.
+- character_refs slugs must come from "characters" (snake_case of the display name);
+  when present, image_prompt refers to them as picture 1/picture 2/picture 3 in order.
 - narration_text, caption, hook_text_overlay and cta_comment_question are written in
   the requested reel language; image_prompt, motion_prompt and negative_prompt are
   ALWAYS English.

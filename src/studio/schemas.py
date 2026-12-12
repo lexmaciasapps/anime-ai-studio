@@ -34,6 +34,16 @@ _MAX_HASHTAGS = 6
 _MIN_SCENES = 4
 _MIN_TOTAL_DURATION = 15.0
 _MAX_TOTAL_DURATION = 95.0
+_MAX_CHARACTER_REFS = 3
+
+
+def slugify_name(name: str) -> str:
+    """Normalize a character name to a lowercase underscore slug.
+
+    ``"Ryomen Sukuna"`` -> ``"ryomen_sukuna"``; ``"  Megumi  Fushiguro! "`` ->
+    ``"megumi_fushiguro"``. Non-alphanumeric runs collapse to a single underscore.
+    """
+    return re.sub(r"[^a-z0-9]+", "_", name.strip().lower()).strip("_")
 
 
 class Scene(BaseModel):
@@ -71,12 +81,39 @@ class Scene(BaseModel):
         min_length=3,
         description="Sound design cue, e.g. 'heavy rain, distant thunder, low bass impact'.",
     )
+    character_refs: list[str] = Field(
+        default_factory=list,
+        max_length=_MAX_CHARACTER_REFS,
+        description=(
+            "Slugs (lowercase/underscore) of the characters appearing in this scene, "
+            "referenced as picture 1/2/3 in image_prompt; at most 3."
+        ),
+    )
+    seed: int | None = Field(
+        default=None,
+        description="Deterministic seed used for this scene's image/clip generation.",
+    )
     image_status: AssetStatus = "pending"
     clip_status: AssetStatus = "pending"
     audio_status: AssetStatus = "pending"
     image_path: str | None = None
     clip_path: str | None = None
     audio_path: str | None = None
+
+    @field_validator("character_refs")
+    @classmethod
+    def _normalize_character_refs(cls, value: list[str]) -> list[str]:
+        normalized: list[str] = []
+        for name in value:
+            slug = slugify_name(name)
+            if slug and slug not in normalized:
+                normalized.append(slug)
+        if len(normalized) > _MAX_CHARACTER_REFS:
+            raise ValueError(
+                f"character_refs accepts at most {_MAX_CHARACTER_REFS} references "
+                "(Qwen Edit multi-reference limit)"
+            )
+        return normalized
 
 
 class ProjectManifest(BaseModel):
@@ -100,6 +137,13 @@ class ProjectManifest(BaseModel):
     )
     cta_comment_question: str = Field(
         description="Final question designed to drive comments."
+    )
+    characters: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Recurring character display names (e.g. 'Ryomen Sukuna'); each scene's "
+            "character_refs points at these by slug."
+        ),
     )
     is_aigc: bool = Field(
         default=True,

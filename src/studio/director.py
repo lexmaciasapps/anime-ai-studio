@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from typing import Any
 
 from openai import OpenAI
 from pydantic import ValidationError
@@ -64,6 +65,29 @@ def _build_user_prompt(idea: str, language: str, duration: int, slug: str | None
     return "\n".join(lines)
 
 
+def _sampling_params(thinking: bool) -> dict[str, Any]:
+    """Official Qwen4-35B-A3B sampling table, keyed by thinking mode.
+
+    ``thinking=True``: ``temperature=1.0``, ``top_p=0.95``, ``presence_penalty=0.0``,
+    ``extra_body={"top_k": 20}``. ``thinking=False``: ``temperature=0.7``,
+    ``top_p=0.80``, ``presence_penalty=1.5``, ``extra_body={"top_k": 20,
+    "reasoning_effort": "none"}``.
+    """
+    if thinking:
+        return {
+            "temperature": 1.0,
+            "top_p": 0.95,
+            "presence_penalty": 0.0,
+            "extra_body": {"top_k": 20},
+        }
+    return {
+        "temperature": 0.7,
+        "top_p": 0.80,
+        "presence_penalty": 1.5,
+        "extra_body": {"top_k": 20, "reasoning_effort": "none"},
+    }
+
+
 def generate_manifest(
     idea: str,
     language: str = "en",
@@ -72,25 +96,31 @@ def generate_manifest(
     *,
     settings: Settings | None = None,
     client: OpenAI | None = None,
+    thinking: bool | None = None,
 ) -> ProjectManifest:
     """Generate a validated :class:`ProjectManifest` from a raw idea.
 
-    On validation failure the exact Pydantic error is fed back to the model and
-    generation is retried up to 2 times before giving up.
+    ``thinking`` selects the official Qwen4 sampling table; when ``None`` it is
+    resolved from ``settings.llm_thinking``. JSON-correction retries always run
+    with thinking disabled. On validation failure the exact Pydantic error is fed
+    back to the model and generation is retried up to 2 times before giving up.
     """
     settings = settings or get_settings()
     client = client or OpenAI(base_url=settings.llm_base_url, api_key=settings.llm_api_key)
+    if thinking is None:
+        thinking = settings.llm_thinking
     messages: list[dict[str, str]] = [
         {"role": "system", "content": DIRECTOR_SYSTEM_PROMPT},
         {"role": "user", "content": _build_user_prompt(idea, language, duration, slug)},
     ]
 
     last_error = ""
-    for _attempt in range(MAX_ATTEMPTS):
+    for attempt in range(MAX_ATTEMPTS):
+        params = _sampling_params(thinking if attempt == 0 else False)
         response = client.chat.completions.create(
             model=settings.llm_model,
             messages=messages,
-            temperature=settings.llm_temperature,
+            **params,
         )
         raw = response.choices[0].message.content or ""
         try:
