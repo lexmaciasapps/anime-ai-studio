@@ -1,0 +1,159 @@
+"""Word-level karaoke subtitles with faster-whisper (Bloque 3).
+
+Transcribes every narrated scene with word timestamps and writes
+``04_subtitles/captions.ass``: a hook overlay for the first 2.8 seconds plus
+2-4 word caption blocks with per-word karaoke highlight. Scene offsets reuse
+the shared effective-duration rule from :mod:`studio.assemble`, so the
+subtitles stay frame-accurate against the assembled video.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from faster_whisper import WhisperModel
+
+from studio.assemble import plan_scenes
+from studio.comfy import load_manifest
+from studio.config import Settings, get_settings
+from studio.schemas import ProjectManifest
+
+SUBTITLES_SUBDIR = "04_subtitles"
+CAPTIONS_FILENAME = "captions.ass"
+#: The hook overlay owns the first seconds of the reel (S6).
+HOOK_DURATION = 2.8
+#: Caption blocks hold between 2 and 4 words (S6).
+MIN_BLOCK_WORDS = 3
+MAX_BLOCK_WORDS = 4
+#: A gap longer than this between words closes the current block early.
+PAUSE_GAP = 0.35
+SCRIPT_INFO = """[Script Info]
+Title: {title}
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+WrapStyle: 0
+"""
+STYLE_FORMAT = (
+    "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, "
+    "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
+    "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding"
+)
+EVENT_FORMAT = (
+    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
+)
+
+
+def render_subtitles(project_dir: Path, *, settings: Settings | None = None) -> Path:
+    """Write ``04_subtitles/captions.ass`` and return its path.
+
+    Whisper runs on the configured device with int8 quantization; scenes without
+    narration contribute no dialogue but still advance the timeline offset by
+    their effective duration.
+    """
+    settings = settings or get_settings()
+    manifest = load_manifest(project_dir)
+    plan = plan_scenes(manifest, project_dir)
+    model = WhisperModel(
+        settings.whisper_model,
+        device=settings.whisper_device,
+        compute_type="int8",
+    )
+    events: list[str] = []
+    offset = 0.0
+    for scene, item in zip(manifest.scenes, plan, strict=True):
+        if item.audio is not None:
+            words = _transcribe_words(model, item.audio, manifest.language)
+            events.extend(_scene_events(words, offset))
+        offset += item.eff_dur
+    captions = project_dir / SUBTITLES_SUBDIR / CAPTIONS_FILENAME
+    captions.parent.mkdir(parents=True, exist_ok=True)
+    captions.write_text(
+        _render_ass(manifest, settings.subtitle_font, events), encoding="utf-8"
+    )
+    return captions
+
+
+def _transcribe_words(model: WhisperModel, wav: Path, language: str) -> list[tuple[float, float, str]]:
+    """Word timestamps (start, end, text) for one scene's narration wav."""
+    segments, _info = model.transcribe(
+        str(wav), word_timestamps=True, language=language
+    )
+    words: list[tuple[float, float, str]] = []
+    for segment in segments:
+        for word in segment.words or []:
+            text = word.word.strip()
+            if text:
+                words.append((float(word.start), float(word.end), text))
+    return words
+
+
+def _block_words(
+    words: list[tuple[float, float, str]],
+) -> list[list[tuple[float, float, str]]]:
+    """Group words into 2-4 word blocks, closing early on pauses (S6)."""
+    blocks: list[list[tuple[float, float, str]]] = []
+    current: list[tuple[float, float, str]] = []
+    for index, word in enumerate(words):
+        current.append(word)
+        if len(current) >= MIN_BLOCK_WORDS:
+            at_max = len(current) >= MAX_BLOCK_WORDS
+            pause = index + 1 < len(words) and words[index + 1][0] - word[1] > PAUSE_GAP
+            if at_max or pause or index + 1 == len(words):
+                blocks.append(current)
+                current = []
+    if current:
+        blocks.append(current)
+    return blocks
+
+
+def _scene_events(words: list[tuple[float, float, str]], offset: float) -> list[str]:
+    """Karaoke Dialogue lines for one scene, shifted by the scene offset."""
+    events: list[str] = []
+    for block in _block_words(words):
+        start = offset + block[0][0]
+        end = offset + block[-1][1]
+        parts: list[str] = []
+        for word_start, word_end, text in block:
+            centis = max(1, round((word_end - word_start) * 100))
+            parts.append(f"{{\\kf{centis}}}{text} ")
+        events.append(
+            f"Dialogue: 0,{_fmt_time(start)},{_fmt_time(end)},Captions,,0,0,0,,"
+            f"{''.join(parts).rstrip()}"
+        )
+    return events
+
+
+def _render_ass(manifest: ProjectManifest, font: str, events: list[str]) -> str:
+    """Full ``captions.ass`` document: header, styles, hook and caption events."""
+    hook = ""
+    if manifest.hook_text_overlay.strip():
+        hook = (
+            f"Dialogue: 0,0:00:00.00,{_fmt_time(HOOK_DURATION)},Hook,,0,0,0,,"
+            f"{{\\fad(200,200)}}{manifest.hook_text_overlay.strip()}\n"
+        )
+    return (
+        SCRIPT_INFO.format(title=manifest.title)
+        + "\n[V4+ Styles]\n"
+        + STYLE_FORMAT
+        + "\n"
+        # Hook: bold, thick black border, top-aligned (S6).
+        + f"Style: Hook,{font},64,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,"
+        "-1,0,0,0,100,100,0,0,1,4,2,8,60,60,360,1\n"
+        # Captions: yellow base with cyan active-word karaoke highlight (S6).
+        + f"Style: Captions,{font},52,&H0000FFFF,&H00FFFF00,&H00000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,1,3,1,2,60,60,480,1\n"
+        + "\n[Events]\n"
+        + EVENT_FORMAT
+        + "\n"
+        + hook
+        + "".join(f"{event}\n" for event in events)
+    )
+
+
+def _fmt_time(seconds: float) -> str:
+    """ASS timestamp ``H:MM:SS.cc``."""
+    hours = int(seconds // 3600)
+    minutes = int(seconds % 3600 // 60)
+    rest = seconds % 60
+    return f"{hours}:{minutes:02d}:{rest:05.2f}"

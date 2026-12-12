@@ -1,0 +1,236 @@
+"""Native MCP server for OpenCode (Bloque 3).
+
+Exposes the studio pipeline as MCP tools so OpenCode can create episodes,
+inspect state, apply creative feedback, render and assemble without shell
+commands. Every tool delegates to the real pipeline functions
+(:mod:`studio.director`, :mod:`studio.comfy`, :mod:`studio.tts`,
+:mod:`studio.subtitles`, :mod:`studio.assemble`); project arguments are always
+resolved inside the configured ``projects/`` directory.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from studio import comfy, vram
+from studio.assemble import render_final
+from studio.comfy import load_manifest
+from studio.config import get_settings
+from studio.director import (
+    generate_manifest,
+    revise_scenes,
+    scaffold_project_dir,
+)
+from studio.refs import ensure_character_refs
+
+try:  # mcp < 2.0
+    from mcp.server.fastmcp import FastMCP as _FastMCPServer
+except ModuleNotFoundError:  # mcp >= 2.0 renamed FastMCP to MCPServer
+    from mcp.server.mcpserver import MCPServer as _FastMCPServer
+
+server = _FastMCPServer("anime-ai-studio")
+
+_RENDER_STAGES = ("all", "images", "clips")
+
+
+def _resolve_project_dir(project: str) -> Path:
+    """Resolve a project slug or path, enforcing the ``projects/`` boundary.
+
+    Accepts both a bare slug (``"my_episode"``) and an absolute or relative
+    path; anything resolving outside the configured projects directory, or
+    without a ``manifest.json``, is rejected.
+    """
+    root = get_settings().projects_dir.resolve()
+    candidate = Path(project)
+    if not candidate.is_absolute():
+        candidate = root / candidate
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(root):
+        msg = f"project must be inside {root}"
+        raise ValueError(msg)
+    if not (resolved / "manifest.json").is_file():
+        msg = f"no manifest.json found in {resolved}"
+        raise ValueError(msg)
+    return resolved
+
+
+def _asset_rows(results: Any) -> list[dict]:
+    """Normalize pipeline result objects to JSON-safe dicts."""
+    rows: list[dict] = []
+    for result in results:
+        rows.append(
+            {
+                "label": getattr(result, "name", None)
+                or f"scene {getattr(result, 'scene_id', 0):02d}",
+                "status": result.status,
+                "detail": result.detail,
+            }
+        )
+    return rows
+
+
+@server.tool()
+def create_episode(
+    idea: str,
+    lang: str = "en",
+    duration: int = 30,
+    slug: str | None = None,
+) -> dict:
+    """Create a new episode project with the Director agent (manifest + scaffold).
+
+    ``idea``: creative brief. ``lang``: "en" or "es". ``duration``: target
+    seconds (15-95). ``slug``: optional project folder slug.
+    """
+    manifest = generate_manifest(idea, language=lang, duration=duration, slug=slug)
+    project_dir = scaffold_project_dir(get_settings().projects_dir, manifest)
+    return {
+        "project_id": manifest.project_id,
+        "project_dir": str(project_dir),
+        "title": manifest.title,
+        "scene_count": len(manifest.scenes),
+    }
+
+
+@server.tool()
+def inspect_episode(project: str) -> dict:
+    """Show a project's summary, per-scene asset statuses and file presence."""
+    project_dir = _resolve_project_dir(project)
+    manifest = load_manifest(project_dir)
+    scenes = [
+        {
+            "scene_id": scene.scene_id,
+            "duration_sec": scene.duration_sec,
+            "narration_text": scene.narration_text,
+            "image_status": scene.image_status,
+            "image_path": scene.image_path,
+            "clip_status": scene.clip_status,
+            "clip_path": scene.clip_path,
+            "audio_status": scene.audio_status,
+            "audio_path": scene.audio_path,
+        }
+        for scene in manifest.scenes
+    ]
+    return {
+        "project_id": manifest.project_id,
+        "title": manifest.title,
+        "language": manifest.language,
+        "final_video_path": manifest.final_video_path,
+        "scene_count": len(manifest.scenes),
+        "scenes": scenes,
+    }
+
+
+@server.tool()
+def revise_scene(project: str, feedback: str, scene: int | None = None) -> dict:
+    """Apply human feedback to an episode with the Director agent.
+
+    ``feedback`` describes what to change; ``scene`` limits the revision to a
+    single scene. Modified scenes are marked ``needs_redo`` (audio only when
+    the narration text changed).
+    """
+    project_dir = _resolve_project_dir(project)
+    manifest = revise_scenes(
+        project_dir,
+        feedback,
+        scene_ids=None if scene is None else [scene],
+    )
+    needs_redo = [
+        item.scene_id
+        for item in manifest.scenes
+        if "needs_redo" in (item.image_status, item.clip_status, item.audio_status)
+    ]
+    return {
+        "project_id": manifest.project_id,
+        "scene_count": len(manifest.scenes),
+        "needs_redo_scenes": needs_redo,
+    }
+
+
+@server.tool()
+def render_episode(
+    project: str,
+    stage: str = "all",
+    force: bool = False,
+    no_unload: bool = False,
+) -> dict:
+    """Render keyframes and clips through ComfyUI (stage: all|images|clips).
+
+    Requires ComfyUI to be running; frees Strata from VRAM first unless
+    ``no_unload`` is set. ``force`` re-renders scenes regardless of status.
+    """
+    if stage not in _RENDER_STAGES:
+        msg = "stage must be one of: all, images, clips"
+        raise ValueError(msg)
+    project_dir = _resolve_project_dir(project)
+    settings = get_settings()
+    manifest = load_manifest(project_dir)
+    vram.check_comfyui_health(settings=settings)
+    if not no_unload:
+        vram.unload_strata(settings=settings)
+    summary: dict[str, list[dict]] = {}
+    client = comfy.default_client()
+    try:
+        if manifest.characters:
+            summary["references"] = _asset_rows(
+                ensure_character_refs(manifest.characters, project_dir)
+            )
+            summary["casting"] = _asset_rows(
+                comfy.cast_characters(
+                    project_dir,
+                    manifest.characters,
+                    settings=settings,
+                    client=client,
+                    character_profiles=manifest.character_profiles,
+                )
+            )
+        if stage in ("all", "images"):
+            summary["images"] = _asset_rows(
+                comfy.render_images(
+                    project_dir,
+                    manifest,
+                    settings=settings,
+                    client=client,
+                    force=force,
+                )
+            )
+        if stage in ("all", "clips"):
+            summary["clips"] = _asset_rows(
+                comfy.render_clips(
+                    project_dir,
+                    manifest,
+                    settings=settings,
+                    client=client,
+                    force=force,
+                )
+            )
+    finally:
+        client.close()
+    vram.free_comfyui(settings=settings)
+    return summary
+
+
+@server.tool()
+def assemble_episode(project: str, music: str | None = None) -> dict:
+    """Assemble the draft reel ``05_output/draft.mp4`` with FFmpeg.
+
+    Uses the clips, narration audio and karaoke subtitles on disk; ``music``
+    optionally overrides the deterministic ``assets/music/`` selection.
+    """
+    project_dir = _resolve_project_dir(project)
+    music_path: Path | None = None
+    if music is not None:
+        music_path = Path(music)
+        if not music_path.is_file():
+            msg = f"music file not found: {music}"
+            raise ValueError(msg)
+    manifest = render_final(project_dir, settings=get_settings(), music=music_path)
+    return {
+        "project_id": manifest.project_id,
+        "final_video_path": manifest.final_video_path,
+    }
+
+
+def main() -> None:
+    """Run the MCP server over stdio (console script: ``studio-mcp``)."""
+    server.run(transport="stdio")

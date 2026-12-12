@@ -14,10 +14,18 @@ from rich.panel import Panel
 from rich.table import Table
 
 from studio import comfy, vram
+from studio.assemble import render_final
 from studio.config import get_settings
-from studio.director import DirectorError, generate_manifest, scaffold_project_dir
+from studio.director import (
+    DirectorError,
+    generate_manifest,
+    revise_scenes,
+    scaffold_project_dir,
+)
 from studio.refs import ensure_character_refs
 from studio.schemas import AssetStatus, ProjectManifest
+from studio.subtitles import render_subtitles
+from studio.tts import render_audio
 
 app = typer.Typer(
     help="anime-ai-studio: local agentic pipeline for 9:16 dark-fantasy reels.",
@@ -414,3 +422,145 @@ def render(
         console.print(f"[red]{failures} item(s) failed - see the tables above.[/red]")
         raise typer.Exit(code=1)
     console.print("[green]Render complete.[/green]")
+
+
+@app.command()
+def revise(
+    project_dir: Annotated[
+        Path,
+        typer.Argument(exists=True, file_okay=False, help="Project directory (with manifest.json)."),
+    ],
+    feedback: Annotated[
+        str,
+        typer.Option("--feedback", help="Human feedback describing what to change."),
+    ],
+    scene: Annotated[
+        int | None,
+        typer.Option("--scene", min=1, help="Revise only this scene (default: all)."),
+    ] = None,
+) -> None:
+    """Apply human feedback with the Director and mark affected assets needs_redo."""
+    try:
+        manifest = revise_scenes(
+            project_dir,
+            feedback,
+            scene_ids=None if scene is None else [scene],
+        )
+    except DirectorError as exc:
+        console.print(f"[red]Director failed:[/red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+    _print_summary(manifest, project_dir)
+    _print_scenes_table(manifest)
+    console.print(
+        "[green]Revision applied.[/green] Modified scenes are marked needs_redo "
+        "(audio only when narration changed)."
+    )
+
+
+@app.command()
+def tts(
+    project_dir: Annotated[
+        Path,
+        typer.Argument(exists=True, file_okay=False, help="Project directory (with manifest.json)."),
+    ],
+    scene: Annotated[
+        int | None,
+        typer.Option("--scene", min=1, help="Synthesize only this scene, even if rendered."),
+    ] = None,
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Re-synthesize every narrated scene."),
+    ] = False,
+    no_unload: Annotated[
+        bool,
+        typer.Option("--no-unload", help="Skip the Strata VRAM unload handshake."),
+    ] = False,
+) -> None:
+    """Synthesize narration with Qwen3-TTS into 03_audio/ (voice design from the manifest)."""
+    settings = get_settings()
+    try:
+        manifest = render_audio(
+            project_dir,
+            settings=settings,
+            scene=scene,
+            force=force,
+            no_unload=no_unload,
+        )
+    except RuntimeError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(code=1) from exc
+    rendered = sum(1 for item in manifest.scenes if item.audio_status == "rendered")
+    console.print(
+        f"[green]TTS complete.[/green] {rendered}/{len(manifest.scenes)} scene(s) rendered."
+    )
+
+
+@app.command()
+def subtitles(
+    project_dir: Annotated[
+        Path,
+        typer.Argument(exists=True, file_okay=False, help="Project directory (with manifest.json)."),
+    ],
+) -> None:
+    """Align narration word-by-word with faster-whisper into 04_subtitles/captions.ass."""
+    settings = get_settings()
+    try:
+        captions = render_subtitles(project_dir, settings=settings)
+    except RuntimeError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(code=1) from exc
+    console.print(f"[green]Subtitles written:[/green] {captions}")
+
+
+@app.command()
+def assemble(
+    project_dir: Annotated[
+        Path,
+        typer.Argument(exists=True, file_okay=False, help="Project directory (with manifest.json)."),
+    ],
+    music: Annotated[
+        Path | None,
+        typer.Option(
+            "--music",
+            exists=True,
+            dir_okay=False,
+            help="Explicit music track (overrides the deterministic assets/music pick).",
+        ),
+    ] = None,
+) -> None:
+    """Assemble the studio draft reel 05_output/draft.mp4 with FFmpeg."""
+    settings = get_settings()
+    try:
+        manifest = render_final(project_dir, settings=settings, music=music)
+    except RuntimeError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(code=1) from exc
+    console.print(
+        f"[green]Draft assembled:[/green] {project_dir / manifest.final_video_path}"
+    )
+
+
+@app.command()
+def build(
+    project_dir: Annotated[
+        Path,
+        typer.Argument(exists=True, file_okay=False, help="Project directory (with manifest.json)."),
+    ],
+    stage_all: Annotated[
+        bool,
+        typer.Option(
+            "--stage-all",
+            help="Force full re-processing of every scene (default: pending work only).",
+        ),
+    ] = False,
+    no_unload: Annotated[
+        bool,
+        typer.Option("--no-unload", help="Skip the Strata VRAM unload handshakes."),
+    ] = False,
+) -> None:
+    """Run everything pending in order: render -> tts -> subtitles -> assemble."""
+    render(project_dir, stage="all", scene=None, force=stage_all, no_unload=no_unload)
+    tts(project_dir, scene=None, force=stage_all, no_unload=no_unload)
+    subtitles(project_dir)
+    assemble(project_dir, music=None)
+    console.print("[green]Build complete.[/green]")

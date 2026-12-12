@@ -699,6 +699,19 @@ def _new_seed() -> int:
     return random.SystemRandom().getrandbits(48)
 
 
+def load_manifest(project_dir: Path) -> ProjectManifest:
+    """Read and validate ``<project_dir>/manifest.json``.
+
+    Counterpart of :func:`persist_manifest`; every pipeline stage that starts
+    from an existing project uses this so the strict Pydantic contract is
+    enforced on load, not just on save.
+    """
+    manifest_path = project_dir / "manifest.json"
+    return ProjectManifest.model_validate(
+        json.loads(manifest_path.read_text(encoding="utf-8"))
+    )
+
+
 def persist_manifest(project_dir: Path, manifest: ProjectManifest) -> None:
     """Serialize ``manifest`` to ``<project_dir>/manifest.json``.
 

@@ -10,7 +10,7 @@ from typing import Any
 from openai import OpenAI
 from pydantic import ValidationError
 
-from studio.comfy import persist_manifest
+from studio.comfy import load_manifest, persist_manifest
 from studio.config import Settings, get_settings
 from studio.prompts import DIRECTOR_SYSTEM_PROMPT
 from studio.schemas import ProjectManifest, Scene
@@ -280,9 +280,7 @@ def revise_scenes(
     """
     settings = settings or get_settings()
     client = client or OpenAI(base_url=settings.llm_base_url, api_key=settings.llm_api_key)
-    manifest = ProjectManifest.model_validate(
-        json.loads((project_dir / "manifest.json").read_text(encoding="utf-8"))
-    )
+    manifest = load_manifest(project_dir)
     messages: list[dict[str, str]] = [
         {"role": "system", "content": DIRECTOR_SYSTEM_PROMPT + _REVISE_SYSTEM_SUFFIX},
         {

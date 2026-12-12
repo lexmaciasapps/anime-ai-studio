@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import ClassVar
 
 import pytest
 
@@ -248,3 +249,745 @@ def test_revise_can_update_character_profiles_globally(tmp_path: Path) -> None:
     assert manifest.character_profiles["ryomen_sukuna"] == (
         "young Japanese man, black spiky hair, red eyes"
     )
+
+
+# ---------------------------------------------------------------------------
+# tts.render_audio() helpers
+# ---------------------------------------------------------------------------
+
+
+def _make_tts_project(tmp_path: Path, **manifest_overrides: object) -> Path:
+    data = _manifest_dict(**manifest_overrides)
+    project_dir = tmp_path / "tts_test"
+    project_dir.mkdir()
+    (project_dir / "03_audio").mkdir()
+    (project_dir / "manifest.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
+    return project_dir
+
+
+def _rewrite_manifest(project_dir: Path, mutate) -> None:
+    manifest_path = project_dir / "manifest.json"
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    mutate(data)
+    manifest_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+class _FakeSF:
+    """Records soundfile writes and snapshots the manifest at write time."""
+
+    def __init__(self, project_dir: Path) -> None:
+        self.project_dir = project_dir
+        self.calls: list[tuple[Path, object, int]] = []
+        self.snapshots: list[dict] = []
+
+    def write(self, path: object, data: object, sample_rate: int) -> None:
+        self.calls.append((Path(str(path)), data, sample_rate))
+        persisted = json.loads(
+            (self.project_dir / "manifest.json").read_text(encoding="utf-8")
+        )
+        self.snapshots.append(persisted)
+
+
+def _make_fake_qwen() -> type:
+    class _FakeQwen3TTS:
+        loads: ClassVar[list[tuple[str, dict, object]]] = []
+
+        def __init__(self, name: str, **kwargs: object) -> None:
+            self.name = name
+            self.kwargs = kwargs
+            self.generate_calls: list[dict] = []
+
+        @classmethod
+        def from_pretrained(cls, name: str, **kwargs: object) -> _FakeQwen3TTS:
+            instance = cls(name, **kwargs)
+            cls.loads.append((name, kwargs, instance))
+            return instance
+
+        def generate_voice_design(self, **kwargs: object) -> tuple[list[object], int]:
+            self.generate_calls.append(kwargs)
+            return ([object()], 24000)
+
+    return _FakeQwen3TTS
+
+
+def _tts_env(monkeypatch: pytest.MonkeyPatch, project_dir: Path, *, tts_device: str = "cuda:0"):
+    from studio import tts
+
+    fake_qwen = _make_fake_qwen()
+    fake_sf = _FakeSF(project_dir)
+    unload: list[dict] = []
+    free: list[dict] = []
+    cache: list[str] = []
+    monkeypatch.setattr(tts, "Qwen3TTSModel", fake_qwen)
+    monkeypatch.setattr(tts, "sf", fake_sf)
+    monkeypatch.setattr(
+        tts,
+        "torch",
+        SimpleNamespace(
+            bfloat16="BF16-SENTINEL",
+            cuda=SimpleNamespace(empty_cache=lambda: cache.append("empty_cache")),
+        ),
+    )
+    monkeypatch.setattr(tts, "unload_strata", lambda **kw: unload.append(kw) or True)
+    monkeypatch.setattr(tts, "free_comfyui", lambda **kw: free.append(kw) or True)
+    settings = Settings(_env_file=None, tts_device=tts_device)
+    return SimpleNamespace(
+        tts=tts,
+        fake_qwen=fake_qwen,
+        fake_sf=fake_sf,
+        unload=unload,
+        free=free,
+        cache=cache,
+        settings=settings,
+    )
+
+
+def _generated_texts(env) -> list[str]:
+    _, _, model = env.fake_qwen.loads[0]
+    return [call["text"] for call in model.generate_calls]
+
+
+def test_tts_cuda_handshake_sdpa_generation_and_persistence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir = _make_tts_project(tmp_path)
+    env = _tts_env(monkeypatch, project_dir)
+    manifest = env.tts.render_audio(project_dir, settings=env.settings)
+
+    assert len(env.unload) == 1
+    assert len(env.free) == 1
+    assert len(env.fake_qwen.loads) == 1
+    name, kwargs, model = env.fake_qwen.loads[0]
+    assert name == "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+    assert kwargs == {
+        "device_map": "cuda:0",
+        "dtype": "BF16-SENTINEL",
+        "attn_implementation": "sdpa",
+    }
+    assert len(model.generate_calls) == 4
+    for index, call in enumerate(model.generate_calls, start=1):
+        assert call == {
+            "text": f"line {index}",
+            "language": "English",
+            "instruct": manifest.voice_instruct,
+        }
+    assert [path.name for path, _, _ in env.fake_sf.calls] == [
+        "scene_01.wav",
+        "scene_02.wav",
+        "scene_03.wav",
+        "scene_04.wav",
+    ]
+    assert all(sample_rate == 24000 for _, _, sample_rate in env.fake_sf.calls)
+    # Per-scene persistence: at scene 2's write, scene 1 is already rendered.
+    snapshot2 = env.fake_sf.snapshots[1]
+    assert snapshot2["scenes"][0]["audio_status"] == "rendered"
+    assert snapshot2["scenes"][1]["audio_status"] == "pending"
+    assert [scene.audio_status for scene in manifest.scenes] == ["rendered"] * 4
+    assert manifest.scenes[0].audio_path == "03_audio/scene_01.wav"
+    persisted = json.loads((project_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert persisted["scenes"][3]["audio_path"] == "03_audio/scene_04.wav"
+    assert env.cache == ["empty_cache"]
+
+
+def test_tts_no_unload_skips_strata_but_still_frees_comfyui(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir = _make_tts_project(tmp_path)
+    env = _tts_env(monkeypatch, project_dir)
+    env.tts.render_audio(project_dir, settings=env.settings, no_unload=True)
+    assert env.unload == []
+    assert len(env.free) == 1
+
+
+def test_tts_cpu_device_skips_handshake_and_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir = _make_tts_project(tmp_path)
+    env = _tts_env(monkeypatch, project_dir, tts_device="cpu")
+    env.tts.render_audio(project_dir, settings=env.settings)
+    assert env.unload == []
+    assert env.free == []
+    assert env.cache == []
+    _, kwargs, _ = env.fake_qwen.loads[0]
+    assert kwargs["device_map"] == "cpu"
+
+
+def test_tts_skips_scenes_without_narration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir = _make_tts_project(tmp_path)
+    _rewrite_manifest(project_dir, lambda data: data["scenes"][1].update(narration_text=""))
+    env = _tts_env(monkeypatch, project_dir)
+    manifest = env.tts.render_audio(project_dir, settings=env.settings)
+    assert _generated_texts(env) == ["line 1", "line 3", "line 4"]
+    assert manifest.scenes[1].audio_status == "pending"
+    assert manifest.scenes[1].audio_path is None
+    assert [path.name for path, _, _ in env.fake_sf.calls] == [
+        "scene_01.wav",
+        "scene_03.wav",
+        "scene_04.wav",
+    ]
+
+
+def test_tts_batch_skips_already_rendered_scenes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir = _make_tts_project(tmp_path)
+    _rewrite_manifest(
+        project_dir,
+        lambda data: data["scenes"][0].update(audio_status="rendered"),
+    )
+    env = _tts_env(monkeypatch, project_dir)
+    manifest = env.tts.render_audio(project_dir, settings=env.settings)
+    assert _generated_texts(env) == ["line 2", "line 3", "line 4"]
+    assert manifest.scenes[0].audio_status == "rendered"
+
+
+def test_tts_scene_override_renders_explicit_scene(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir = _make_tts_project(tmp_path)
+    _rewrite_manifest(
+        project_dir,
+        lambda data: data["scenes"][2].update(audio_status="rendered"),
+    )
+    env = _tts_env(monkeypatch, project_dir)
+    manifest = env.tts.render_audio(project_dir, settings=env.settings, scene=3)
+    assert _generated_texts(env) == ["line 3"]
+    assert manifest.scenes[2].audio_status == "rendered"
+
+
+def test_tts_force_rerenders_every_scene(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir = _make_tts_project(tmp_path)
+    _rewrite_manifest(
+        project_dir,
+        lambda data: [scene.update(audio_status="rendered") for scene in data["scenes"]],
+    )
+    env = _tts_env(monkeypatch, project_dir)
+    env.tts.render_audio(project_dir, settings=env.settings, force=True)
+    assert _generated_texts(env) == ["line 1", "line 2", "line 3", "line 4"]
+
+
+def test_tts_maps_spanish_language(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir = _make_tts_project(tmp_path, language="es")
+    env = _tts_env(monkeypatch, project_dir)
+    env.tts.render_audio(project_dir, settings=env.settings)
+    _, _, model = env.fake_qwen.loads[0]
+    assert {call["language"] for call in model.generate_calls} == {"Spanish"}
+
+
+# ---------------------------------------------------------------------------
+# assemble.render_final()
+# ---------------------------------------------------------------------------
+
+
+def _make_assemble_project(tmp_path: Path) -> Path:
+    """4 scenes: 1 and 2 have narration audio, 3 and 4 are silent (empty text)."""
+    data = _manifest_dict(project_id="assemble_test")
+    for scene_id in range(1, 5):
+        scene = data["scenes"][scene_id - 1]
+        narrated = scene_id in (1, 2)
+        scene["narration_text"] = f"line {scene_id}" if narrated else ""
+        scene["image_status"] = "rendered"
+        scene["clip_status"] = "rendered"
+        scene["image_path"] = f"01_images/scene_{scene_id:02d}.png"
+        scene["clip_path"] = f"02_clips/scene_{scene_id:02d}.mp4"
+        scene["audio_status"] = "rendered" if narrated else "pending"
+        scene["audio_path"] = f"03_audio/scene_{scene_id:02d}.wav" if narrated else None
+    project_dir = tmp_path / "assemble_test"
+    for subdir in ("01_images", "02_clips", "03_audio", "04_subtitles", "05_output"):
+        (project_dir / subdir).mkdir(parents=True)
+    for scene_id in range(1, 5):
+        (project_dir / "02_clips" / f"scene_{scene_id:02d}.mp4").write_bytes(b"clip")
+        if scene_id in (1, 2):
+            (project_dir / "03_audio" / f"scene_{scene_id:02d}.wav").write_bytes(b"wav")
+    (project_dir / "04_subtitles" / "captions.ass").write_text("[Script Info]", encoding="utf-8")
+    (project_dir / "manifest.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
+    return project_dir
+
+
+class _FakeFFmpeg:
+    """Fake subprocess.run: ffprobe durations + ffmpeg command capture."""
+
+    def __init__(self, clip_durations: dict[Path, float], *, fail_nvenc: bool = False) -> None:
+        self.clip_durations = clip_durations
+        self.fail_nvenc = fail_nvenc
+        self.ffmpeg_calls: list[list[str]] = []
+
+    def __call__(self, args, **kwargs):
+        argv = [str(arg) for arg in args]
+        if argv[0] == "ffprobe":
+            path = Path(argv[-1])
+            duration = self.clip_durations.get(path, 5.0)
+            return _FakeCompleted(json.dumps({"format": {"duration": f"{duration:.3f}"}}))
+        if argv[0] == "ffmpeg":
+            self.ffmpeg_calls.append(argv)
+            if self.fail_nvenc and "h264_nvenc" in argv and len(self.ffmpeg_calls) == 1:
+                return _FakeCompleted("", returncode=1, stderr="nvenc unavailable")
+            return _FakeCompleted("")
+        raise AssertionError(f"unexpected subprocess call: {argv[0]}")
+
+
+class _FakeCompleted:
+    def __init__(self, stdout: str, returncode: int = 0, stderr: str = "") -> None:
+        self.stdout = stdout
+        self.returncode = returncode
+        self.stderr = stderr
+
+
+class _FakeSFInfo:
+    """soundfile.info replacement: wav durations by scene."""
+
+    def __init__(self, durations: dict[str, float]) -> None:
+        self.durations = durations
+
+    def __call__(self, path: object) -> SimpleNamespace:
+        name = Path(str(path)).name
+        return SimpleNamespace(duration=self.durations.get(name, 3.0))
+
+
+def _assemble_env(
+    monkeypatch: pytest.MonkeyPatch,
+    project_dir: Path,
+    *,
+    clip_durations: dict[Path, float] | None = None,
+    audio_durations: dict[str, float] | None = None,
+    fail_nvenc: bool = False,
+):
+    from studio import assemble
+
+    ffmpeg = _FakeFFmpeg(clip_durations or {}, fail_nvenc=fail_nvenc)
+    monkeypatch.setattr(assemble.subprocess, "run", ffmpeg)
+    monkeypatch.setattr(
+        assemble, "sf", SimpleNamespace(info=_FakeSFInfo(audio_durations or {}))
+    )
+    return SimpleNamespace(assemble=assemble, ffmpeg=ffmpeg)
+
+
+def test_assemble_core_ffmpeg_chain(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project_dir = _make_assemble_project(tmp_path)
+    env = _assemble_env(
+        monkeypatch,
+        project_dir,
+        audio_durations={"scene_01.wav": 3.0, "scene_02.wav": 4.0},
+    )
+    manifest = env.assemble.render_final(project_dir)
+
+    assert len(env.ffmpeg.ffmpeg_calls) == 1
+    cmd = env.ffmpeg.ffmpeg_calls[0]
+    graph = cmd[cmd.index("-filter_complex") + 1]
+    # Vertical 1080x1920 normalization on every scene.
+    assert "scale=1080:1920:force_original_aspect_ratio=increase" in graph
+    assert "crop=1080:1920" in graph
+    assert "setsar=1" in graph
+    assert "fps=24" in graph
+    # Sequential concat of the 4 scenes.
+    assert "concat=n=4:v=1:a=1" in graph
+    # Music ducking + loudness normalization.
+    assert "sidechaincompress=" in graph
+    assert "loudnorm=I=-14:TP=-1.5:LRA=11" in graph
+    # Subtitles burned in.
+    assert "ass=" in graph
+    # Empty-narration scenes get silent audio.
+    assert "anullsrc=r=48000:cl=mono" in graph
+    # No music assets -> deterministic FFmpeg fallback bed (lavfi inputs).
+    full_cmd = " ".join(cmd)
+    assert "sine=frequency=55" in full_cmd
+    assert "anoisesrc" in full_cmd
+    assert "highpass=f=400" in graph
+    assert "lowpass=f=4000" in graph
+    # NVENC first.
+    assert "h264_nvenc" in cmd
+    assert str(project_dir / "05_output" / "draft.mp4") in cmd
+    # Manifest updated + persisted.
+    assert manifest.final_video_path == "05_output/draft.mp4"
+    persisted = json.loads((project_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert persisted["final_video_path"] == "05_output/draft.mp4"
+
+
+def test_assemble_speed_adjusts_video_when_audio_is_longer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir = _make_assemble_project(tmp_path)
+    # Scene 2: clip 3.0s but audio 4.0s -> effective 4.35s -> setpts ratio 1.45.
+    clip = project_dir / "02_clips" / "scene_02.mp4"
+    env = _assemble_env(
+        monkeypatch,
+        project_dir,
+        clip_durations={clip: 3.0},
+        audio_durations={"scene_01.wav": 3.0, "scene_02.wav": 4.0},
+    )
+    env.assemble.render_final(project_dir)
+    cmd = env.ffmpeg.ffmpeg_calls[0]
+    graph = cmd[cmd.index("-filter_complex") + 1]
+    assert "setpts=1.4500*PTS" in graph
+    # Scene 1 (clip 5.0s >= audio 3.35s) is NOT sped up.
+    assert graph.count("setpts=") == 1
+
+
+def test_assemble_explicit_music_is_looped_and_trimmed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir = _make_assemble_project(tmp_path)
+    music = tmp_path / "custom_bed.mp3"
+    music.write_bytes(b"music")
+    env = _assemble_env(monkeypatch, project_dir)
+    env.assemble.render_final(project_dir, music=music)
+    cmd = env.ffmpeg.ffmpeg_calls[0]
+    assert "-stream_loop" in cmd
+    assert str(music) in cmd
+    graph = cmd[cmd.index("-filter_complex") + 1]
+    assert "atrim=duration=" in graph
+    assert "sine=frequency=55" not in " ".join(cmd)
+
+
+def test_assemble_selects_music_deterministically_from_assets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir = _make_assemble_project(tmp_path)
+    assets = tmp_path / "assets"
+    (assets / "music").mkdir(parents=True)
+    (assets / "music" / "b_track.wav").write_bytes(b"b")
+    (assets / "music" / "a_track.wav").write_bytes(b"a")
+    env = _assemble_env(monkeypatch, project_dir)
+    settings = Settings(_env_file=None, assets_dir=assets)
+    env.assemble.render_final(project_dir, settings=settings)
+    cmd = env.ffmpeg.ffmpeg_calls[0]
+    # Deterministic pick: sorted order wins regardless of filesystem order.
+    assert str(assets / "music" / "a_track.wav") in cmd
+
+
+def test_assemble_falls_back_to_libx264_when_nvenc_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir = _make_assemble_project(tmp_path)
+    env = _assemble_env(monkeypatch, project_dir, fail_nvenc=True)
+    manifest = env.assemble.render_final(project_dir)
+    assert len(env.ffmpeg.ffmpeg_calls) == 2
+    assert "h264_nvenc" in env.ffmpeg.ffmpeg_calls[0]
+    assert "libx264" in env.ffmpeg.ffmpeg_calls[1]
+    assert manifest.final_video_path == "05_output/draft.mp4"
+
+
+def test_assemble_rejects_missing_clip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project_dir = _make_assemble_project(tmp_path)
+    (project_dir / "02_clips" / "scene_03.mp4").unlink()
+    env = _assemble_env(monkeypatch, project_dir)
+    with pytest.raises(RuntimeError, match="scene 3"):
+        env.assemble.render_final(project_dir)
+    assert env.ffmpeg.ffmpeg_calls == []
+
+
+def test_assemble_rejects_missing_audio_for_narrated_scene(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir = _make_assemble_project(tmp_path)
+    (project_dir / "03_audio" / "scene_01.wav").unlink()
+    env = _assemble_env(monkeypatch, project_dir)
+    with pytest.raises(RuntimeError, match="scene 1"):
+        env.assemble.render_final(project_dir)
+    assert env.ffmpeg.ffmpeg_calls == []
+
+
+# ---------------------------------------------------------------------------
+# subtitles.render_subtitles()
+# ---------------------------------------------------------------------------
+
+
+def _subtitles_env(
+    monkeypatch: pytest.MonkeyPatch,
+    project_dir: Path,
+    *,
+    script: dict[str, list[tuple[float, float, str]]],
+    clip_durations: dict[Path, float] | None = None,
+    audio_durations: dict[str, float] | None = None,
+):
+    from studio import assemble, subtitles
+
+    ffmpeg = _FakeFFmpeg(clip_durations or {})
+    monkeypatch.setattr(assemble.subprocess, "run", ffmpeg)
+    monkeypatch.setattr(
+        assemble, "sf", SimpleNamespace(info=_FakeSFInfo(audio_durations or {}))
+    )
+    created: list = []
+
+    class _FakeWhisperModel:
+        def __init__(self, model_name: str, **kwargs: object) -> None:
+            self.model_name = model_name
+            self.kwargs = kwargs
+            self.transcribe_calls: list[tuple[str, dict]] = []
+            created.append(self)
+
+        def transcribe(self, path: object, **kwargs: object):
+            self.transcribe_calls.append((str(path), kwargs))
+            words = script.get(Path(str(path)).name, [])
+            segments = [
+                SimpleNamespace(
+                    words=[
+                        SimpleNamespace(start=start, end=end, word=text)
+                        for start, end, text in words
+                    ]
+                )
+            ]
+            return iter(segments), SimpleNamespace(language="en")
+
+    monkeypatch.setattr(subtitles, "WhisperModel", _FakeWhisperModel)
+    return SimpleNamespace(
+        subtitles=subtitles, assemble=assemble, ffmpeg=ffmpeg, created=created
+    )
+
+
+def _script_two_scenes() -> dict[str, list[tuple[float, float, str]]]:
+    return {
+        "scene_01.wav": [
+            (0.0, 0.4, "line"),
+            (0.5, 0.9, "one"),
+            (1.0, 1.4, "two"),
+        ],
+        "scene_02.wav": [
+            (0.0, 0.4, "alpha"),
+            (0.5, 0.9, "beta"),
+            (1.0, 1.4, "gamma"),
+            (1.5, 1.9, "delta"),
+            (2.4, 2.8, "epsilon"),
+            (2.9, 3.3, "zeta"),
+        ],
+    }
+
+
+def _ass_lines(ass_path: Path, style: str) -> list[str]:
+    return [
+        line
+        for line in ass_path.read_text(encoding="utf-8").splitlines()
+        if line.startswith("Dialogue:") and f",{style}," in line
+    ]
+
+
+def test_subtitles_model_init_and_transcribe_args(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir = _make_assemble_project(tmp_path)
+    env = _subtitles_env(monkeypatch, project_dir, script=_script_two_scenes())
+    env.subtitles.render_subtitles(project_dir, settings=_settings())
+    assert len(env.created) == 1
+    model = env.created[0]
+    assert model.model_name == "small"
+    assert model.kwargs == {"device": "cpu", "compute_type": "int8"}
+    # Only the two narrated scenes are transcribed, with word timestamps.
+    assert len(model.transcribe_calls) == 2
+    for path, kwargs in model.transcribe_calls:
+        assert kwargs == {"word_timestamps": True, "language": "en"}
+        assert path.endswith(".wav")
+
+
+def test_subtitles_ass_resolution_and_styles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir = _make_assemble_project(tmp_path)
+    env = _subtitles_env(monkeypatch, project_dir, script=_script_two_scenes())
+    out = env.subtitles.render_subtitles(project_dir, settings=_settings())
+    assert out == project_dir / "04_subtitles" / "captions.ass"
+    text = out.read_text(encoding="utf-8")
+    assert "PlayResX: 1080" in text
+    assert "PlayResY: 1920" in text
+    # Style fields: 1 Fontname, 7 Bold, 16 Outline, 18 Alignment, 21 MarginV.
+    hook = next(line for line in text.splitlines() if line.startswith("Style: Hook,"))
+    hook_fields = hook.split(",")
+    assert hook_fields[1] == "DejaVu Sans"
+    assert hook_fields[7] == "-1"  # bold
+    assert hook_fields[16] == "4"  # thick black border
+    assert hook_fields[18] == "8"  # top-aligned
+    assert hook_fields[21] == "360"
+    captions = next(line for line in text.splitlines() if line.startswith("Style: Captions,"))
+    captions_fields = captions.split(",")
+    assert captions_fields[18] == "2"  # bottom-aligned
+    assert captions_fields[21] == "480"
+    # Karaoke colors: yellow base, cyan active-word highlight.
+    assert captions_fields[3] == "&H0000FFFF"
+    assert captions_fields[4] == "&H00FFFF00"
+
+
+def test_subtitles_hook_overlay_covers_first_2_8_seconds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir = _make_assemble_project(tmp_path)
+    env = _subtitles_env(monkeypatch, project_dir, script=_script_two_scenes())
+    out = env.subtitles.render_subtitles(project_dir, settings=_settings())
+    hooks = _ass_lines(out, "Hook")
+    assert len(hooks) == 1
+    assert hooks[0].startswith("Dialogue: 0,0:00:00.00,0:00:02.80,Hook,")
+    assert "Who survives Shibuya?" in hooks[0]
+
+
+def test_subtitles_offsets_accumulate_effective_durations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir = _make_assemble_project(tmp_path)
+    # Scene 1: audio 6.0s -> effective max(5.0, 6.0 + 0.35) = 6.35s, so scene 2
+    # starts at 6.35s and its first word (start 0.0) lands at 0:06:06.35.
+    env = _subtitles_env(
+        monkeypatch,
+        project_dir,
+        script=_script_two_scenes(),
+        audio_durations={"scene_01.wav": 6.0, "scene_02.wav": 4.0},
+    )
+    out = env.subtitles.render_subtitles(project_dir, settings=_settings())
+    captions = _ass_lines(out, "Captions")
+    # captions[0] is scene 1 (offset 0); scene 2 starts at 6.35s.
+    assert captions[1].startswith("Dialogue: 0,0:00:06.35,")
+
+
+def test_subtitles_word_blocks_are_2_to_4_with_karaoke(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir = _make_assemble_project(tmp_path)
+    env = _subtitles_env(monkeypatch, project_dir, script=_script_two_scenes())
+    out = env.subtitles.render_subtitles(project_dir, settings=_settings())
+    captions = _ass_lines(out, "Captions")
+    # Scene 1: 3 words -> one block. Scene 2: 6 words -> 4 + 2 blocks.
+    assert len(captions) == 3
+    first_words = captions[0].count("\\kf")
+    assert first_words == 3
+    assert captions[1].count("\\kf") == 4
+    assert captions[2].count("\\kf") == 2
+    # Karaoke timings are centiseconds of each word.
+    assert "{\\kf40}line " in captions[0]
+    # Scene 2 blocks are offset by scene 1's effective duration (5.0s).
+    assert captions[1].startswith("Dialogue: 0,0:00:05.00,0:00:06.90,Captions,")
+    assert captions[2].startswith("Dialogue: 0,0:00:07.40,0:00:08.30,Captions,")
+
+
+def test_subtitles_skips_scenes_without_narration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir = _make_assemble_project(tmp_path)
+    env = _subtitles_env(monkeypatch, project_dir, script=_script_two_scenes())
+    env.subtitles.render_subtitles(project_dir, settings=_settings())
+    model = env.created[0]
+    assert [Path(path).name for path, _ in model.transcribe_calls] == [
+        "scene_01.wav",
+        "scene_02.wav",
+    ]
+
+
+def test_subtitles_missing_narration_audio_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir = _make_assemble_project(tmp_path)
+    (project_dir / "03_audio" / "scene_01.wav").unlink()
+    env = _subtitles_env(monkeypatch, project_dir, script=_script_two_scenes())
+    with pytest.raises(RuntimeError, match="scene 1"):
+        env.subtitles.render_subtitles(project_dir, settings=_settings())
+
+
+# ---------------------------------------------------------------------------
+# CLI: Bloque 3 commands
+# ---------------------------------------------------------------------------
+
+
+def test_cli_registers_block3_commands() -> None:
+    from typer.testing import CliRunner
+
+    from studio.cli import app
+
+    result = CliRunner().invoke(app, ["--help"])
+    assert result.exit_code == 0
+    for command in ("revise", "tts", "subtitles", "assemble", "build"):
+        assert command in result.output
+
+
+def test_build_runs_all_stages_in_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from studio import cli
+
+    calls: list[str] = []
+    monkeypatch.setattr(cli, "render", lambda *args, **kwargs: calls.append("render"))
+    monkeypatch.setattr(cli, "tts", lambda *args, **kwargs: calls.append("tts"))
+    monkeypatch.setattr(cli, "subtitles", lambda *args, **kwargs: calls.append("subtitles"))
+    monkeypatch.setattr(cli, "assemble", lambda *args, **kwargs: calls.append("assemble"))
+    cli.build(tmp_path, stage_all=False, no_unload=False)
+    assert calls == ["render", "tts", "subtitles", "assemble"]
+
+
+def test_build_stage_all_forces_full_reprocess(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from studio import cli
+
+    forces: list[bool] = []
+    monkeypatch.setattr(
+        cli, "render", lambda *args, **kwargs: forces.append(kwargs.get("force", False))
+    )
+    monkeypatch.setattr(cli, "tts", lambda *args, **kwargs: forces.append(kwargs.get("force", False)))
+    monkeypatch.setattr(cli, "subtitles", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cli, "assemble", lambda *args, **kwargs: None)
+    cli.build(tmp_path, stage_all=True, no_unload=False)
+    assert forces == [True, True]
+
+
+# ---------------------------------------------------------------------------
+# mcp_server
+# ---------------------------------------------------------------------------
+
+
+def _mcp_projects_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    from studio import mcp_server
+
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    monkeypatch.setattr(
+        mcp_server, "get_settings", lambda: Settings(_env_file=None, projects_dir=projects)
+    )
+    return projects
+
+
+def test_mcp_server_registers_block3_tools() -> None:
+    import asyncio
+
+    from studio import mcp_server
+
+    tools = asyncio.run(mcp_server.server.list_tools())
+    names = {tool.name for tool in tools}
+    assert {
+        "create_episode",
+        "inspect_episode",
+        "revise_scene",
+        "render_episode",
+        "assemble_episode",
+    } <= names
+
+
+def test_mcp_resolves_project_slugs_inside_projects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    projects = _mcp_projects_env(monkeypatch, tmp_path)
+    from studio import mcp_server
+
+    project = projects / "ep1"
+    project.mkdir()
+    (project / "manifest.json").write_text("{}", encoding="utf-8")
+    assert mcp_server._resolve_project_dir("ep1") == project.resolve()
+    assert mcp_server._resolve_project_dir(str(project)) == project.resolve()
+
+
+def test_mcp_rejects_paths_outside_projects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    projects = _mcp_projects_env(monkeypatch, tmp_path)
+    from studio import mcp_server
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "manifest.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="inside"):
+        mcp_server._resolve_project_dir(str(outside))
+    with pytest.raises(ValueError, match="inside"):
+        mcp_server._resolve_project_dir("../outside")
+    with pytest.raises(ValueError, match="manifest.json"):
+        mcp_server._resolve_project_dir("ghost")
+    assert projects.is_dir()
