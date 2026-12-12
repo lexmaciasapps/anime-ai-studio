@@ -133,23 +133,28 @@ Assumptions (documented design decisions, not user requirements):
 ## Tasks
 
 - T1 (S1) — Dependencies: httpx/websockets/pillow in pyproject.toml + uv sync.
-  Route: inline. Status: done (deps added; sync launched).
+  Route: inline. Status: done (httpx 0.29.0, websockets 17.4, pillow 13.0.0; sync green).
 - T2 (S2) — Qwen4 thinking: config.py (`llm_thinking`), .env.example, director.py
   (`thinking` param + sampling table; correction retries force thinking=False).
-  Route: inline. Status: pending.
+  Route: inline. Status: done (commit 0862488; tests green).
 - T3 (S3) — schemas.py (characters, character_refs max 3 + normalization, seed) + prompts.py
-  (character casting rules, picture N references). Route: inline. Status: pending.
-- T4 (S4) — vram.py. Route: inline. Status: pending.
-- T5 (S5) — refs.py. Route: inline. Status: pending.
+  (character casting rules, picture N references). Route: inline. Status: done
+  (commit 0862488; Bloque-1 backward-compat test green).
+- T4 (S4) — vram.py. Route: inline. Status: done (commit dd058c6; 6 vram tests green).
+- T5 (S5) — refs.py. Route: inline. Status: done (commit dd058c6; 5 refs tests green).
 - T6 (S6) — comfy.py (upload/prompt/history/view + WS with polling fallback; dynamic patching;
   cast_characters/render_images/render_clips; manifest persisted after each asset).
-  Route: inline. Status: pending.
-- T7 (S7) — cli.py (--no-think, refs, cast, render). Route: inline. Status: pending.
-- T8 (S8) — AGENTS.md Bloque 2 section. Route: inline. Status: pending.
+  Route: inline. Status: done (commit dd058c6; patching + end-to-end mock tests green).
+- T7 (S7) — cli.py (--no-think, refs, cast, render). Route: inline. Status: done
+  (commit dd058c6; `studio --help` / `studio render --help` verified).
+- T8 (S8) — AGENTS.md Bloque 2 section. Route: inline. Status: done (commit dd058c6).
 - T9 (S9) — tests/test_block2.py written FIRST as the executable spec (RED observed), then
-  modules implemented until GREEN. Route: inline. Status: pending.
+  modules implemented until GREEN. Route: inline. Status: done (40 tests in commit dd058c6;
+  full suite 50/50 green).
 - T10 — Verification (uv sync / pytest / ruff 100% green), work-unit commits on
-  feat/bloque-2-pipeline, engram mirror, session report. Route: inline. Status: pending.
+  feat/bloque-2-pipeline, engram mirror, session report. Route: inline. Status: done
+  (gates green 2026-12-11; commits 0862488 + dd058c6; RDD assess: medium/under_budget,
+  review not due).
 
 ## Log
 
@@ -162,3 +167,11 @@ Assumptions (documented design decisions, not user requirements):
   continue without stopping until the whole block and verification are complete. PASO 0 done:
   8 files + 3 workflows read; node map recorded in S6. Implementation proceeds inline
   (ODD, no writer trigger: single cohesive unit).
+- L3 (2026-12-11): Bloque 2 COMPLETE. All gates green: `uv sync` OK, `uv run pytest -v` 50/50
+  passed (40 new Block-2 tests + 10 Bloque-1), `uv run ruff check .` clean. Work-unit commits
+  on feat/bloque-2-pipeline: 0862488 (contract layer: thinking params + characters schema) and
+  dd058c6 (pipeline layer: vram/refs/comfy/cli/tests/workflows/docs). Untracked leftovers kept
+  local on purpose: bloque2-promtp.txt (user spec note) and projects/sukuna_rainy_shibuya_1989/
+  (user's test episode). RDD assess on the committed range (base 02b620b): risk=medium,
+  review_due=false (under_budget) — no native review required; boundary stays pending until a
+  high-risk commit or an explicit user request. Push/PR remain the user's decision.
