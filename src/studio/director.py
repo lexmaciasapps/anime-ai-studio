@@ -10,9 +10,10 @@ from typing import Any
 from openai import OpenAI
 from pydantic import ValidationError
 
+from studio.comfy import persist_manifest
 from studio.config import Settings, get_settings
 from studio.prompts import DIRECTOR_SYSTEM_PROMPT
-from studio.schemas import ProjectManifest
+from studio.schemas import ProjectManifest, Scene
 
 #: Maximum LLM attempts: the first generation plus up to 2 self-correction retries.
 MAX_ATTEMPTS = 3
@@ -142,6 +143,186 @@ def generate_manifest(
 
     raise DirectorError(
         f"The Director failed after {MAX_ATTEMPTS} attempts. Last error:\n{last_error}"
+    )
+
+
+_REVISE_SYSTEM_SUFFIX = """
+
+# REVISION MODE (overrides the OUTPUT FORMAT section above)
+You are applying human feedback to an existing episode. Reply with ONE JSON
+object only, in this exact shape:
+{"scenes": [{"scene_id": <int>, ...only the scene fields that must change...}],
+ "character_profiles": {"<profile_key>": "<fully updated profile text>"}}
+Revision rules:
+- Only scene_id values that already exist in the current episode are valid.
+- Include only the fields that change; never restate unchanged fields.
+- Every image_prompt and motion_prompt stays in ENGLISH and must obey every
+  rule above (anti-burial framing, consistent lighting and time of day,
+  intense character and villain presence, accessory coherence).
+- "character_profiles" is optional and global: use it only for appearance
+  changes that affect a character across all scenes.
+"""
+
+
+def _build_revise_user_prompt(
+    manifest: ProjectManifest, feedback: str, scene_ids: list[int] | None
+) -> str:
+    current = {
+        "character_profiles": manifest.character_profiles,
+        "scenes": [scene.model_dump(mode="json") for scene in manifest.scenes],
+    }
+    lines = [
+        "CURRENT EPISODE (JSON):\n" + json.dumps(current, indent=2, ensure_ascii=False),
+        f"FEEDBACK: {feedback}",
+    ]
+    if scene_ids is not None:
+        lines.append(
+            "The human only allowed changes to these scene_id values: "
+            f"{scene_ids}. Any other scene_id is invalid."
+        )
+    lines.append("Reply with the revision JSON object only, per REVISION MODE.")
+    return "\n\n".join(lines)
+
+
+def _parse_revision(
+    payload: Any,
+    manifest: ProjectManifest,
+    scene_ids: list[int] | None,
+) -> tuple[dict[int, dict[str, Any]], dict[str, str]]:
+    """Validate the revision JSON into ``(scene patches, profile updates)``.
+
+    Raises ``ValueError``/``TypeError`` for any structural problem so the
+    attempt loop can feed the exact error back to the model.
+    """
+    if not isinstance(payload, dict):
+        raise TypeError("the revision must be a JSON object")
+    allowed = (
+        set(scene_ids)
+        if scene_ids is not None
+        else {scene.scene_id for scene in manifest.scenes}
+    )
+    entries = payload.get("scenes")
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("'scenes' must be a non-empty list of scene revisions")
+    known_fields = set(Scene.model_fields) - {"scene_id"}
+    patches: dict[int, dict[str, Any]] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise TypeError("each scene revision must be a JSON object")
+        scene_id = entry.get("scene_id")
+        if not isinstance(scene_id, int) or isinstance(scene_id, bool):
+            raise TypeError("each scene revision needs an integer 'scene_id'")
+        if scene_id not in allowed:
+            raise ValueError(f"scene {scene_id} does not exist in this episode")
+        fields = {key: value for key, value in entry.items() if key != "scene_id"}
+        unknown = sorted(set(fields) - known_fields)
+        if unknown:
+            raise ValueError(f"unknown scene fields: {unknown}")
+        if fields:
+            patches[scene_id] = fields
+    profiles_raw = payload.get("character_profiles", {})
+    if not isinstance(profiles_raw, dict):
+        raise TypeError("'character_profiles' must be a JSON object of key -> text")
+    profiles: dict[str, str] = {}
+    for key, value in profiles_raw.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise TypeError("'character_profiles' entries must be strings")
+        profiles[key] = value
+    if not patches and not profiles:
+        raise ValueError("the revision changed nothing")
+    return patches, profiles
+
+
+def _apply_revision(
+    manifest: ProjectManifest,
+    patches: dict[int, dict[str, Any]],
+    profiles: dict[str, str],
+) -> ProjectManifest:
+    """Apply validated patches to a copy and re-validate the whole manifest.
+
+    Modified scenes get ``image_status``/``clip_status`` ``needs_redo``;
+    ``audio_status`` becomes ``needs_redo`` only when ``narration_text`` changed.
+    """
+    revised = manifest.model_copy(deep=True)
+    by_id = {scene.scene_id: scene for scene in revised.scenes}
+    for scene_id, fields in patches.items():
+        scene = by_id[scene_id]
+        narration_changed = (
+            "narration_text" in fields and fields["narration_text"] != scene.narration_text
+        )
+        for key, value in fields.items():
+            setattr(scene, key, value)
+        scene.image_status = "needs_redo"
+        scene.clip_status = "needs_redo"
+        if narration_changed:
+            scene.audio_status = "needs_redo"
+    revised.character_profiles.update(profiles)
+    return ProjectManifest.model_validate(revised.model_dump(mode="json"))
+
+
+def revise_scenes(
+    project_dir: Path,
+    feedback: str,
+    scene_ids: list[int] | None = None,
+    thinking: bool = True,
+    *,
+    settings: Settings | None = None,
+    client: OpenAI | None = None,
+) -> ProjectManifest:
+    """Apply human feedback to an existing episode's scenes and save the manifest.
+
+    Loads ``<project_dir>/manifest.json``, asks the Director for a revision JSON
+    containing only the fields that change, validates it strictly (the full
+    manifest is re-validated through Pydantic), marks modified scenes
+    ``needs_redo`` (``audio_status`` only when ``narration_text`` changed) and
+    persists the result. JSON/validation failures are retried with thinking
+    disabled, up to ``MAX_ATTEMPTS``.
+    """
+    settings = settings or get_settings()
+    client = client or OpenAI(base_url=settings.llm_base_url, api_key=settings.llm_api_key)
+    manifest = ProjectManifest.model_validate(
+        json.loads((project_dir / "manifest.json").read_text(encoding="utf-8"))
+    )
+    messages: list[dict[str, str]] = [
+        {"role": "system", "content": DIRECTOR_SYSTEM_PROMPT + _REVISE_SYSTEM_SUFFIX},
+        {
+            "role": "user",
+            "content": _build_revise_user_prompt(manifest, feedback, scene_ids),
+        },
+    ]
+    last_error = ""
+    for attempt in range(MAX_ATTEMPTS):
+        params = _sampling_params(thinking if attempt == 0 else False)
+        response = client.chat.completions.create(
+            model=settings.llm_model,
+            messages=messages,
+            **params,
+        )
+        raw = response.choices[0].message.content or ""
+        try:
+            payload = json.loads(_extract_json(raw))
+            patches, profiles = _parse_revision(payload, manifest, scene_ids)
+            revised = _apply_revision(manifest, patches, profiles)
+        except (json.JSONDecodeError, ValidationError, ValueError, TypeError) as exc:
+            last_error = str(exc)
+            messages.append({"role": "assistant", "content": raw})
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "Your previous revision JSON failed validation with this exact "
+                        f"error:\n{last_error}\n\n"
+                        "Fix every reported problem and reply again with the corrected "
+                        "JSON object only."
+                    ),
+                }
+            )
+            continue
+        persist_manifest(project_dir, revised)
+        return revised
+    raise DirectorError(
+        f"The Director failed to revise the episode after {MAX_ATTEMPTS} attempts. "
+        f"Last error:\n{last_error}"
     )
 
 

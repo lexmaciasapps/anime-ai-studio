@@ -30,6 +30,14 @@ class Settings(BaseSettings):
     comfyui_url: str = "http://127.0.0.1:8188"
     projects_dir: Path = Path("projects")
 
+    # Bloque 3: local TTS, word-level subtitles and final assembly.
+    tts_model: str = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+    tts_device: str = "cuda:0"
+    whisper_model: str = "small"
+    whisper_device: str = "cpu"
+    assets_dir: Path = Path("assets")
+    subtitle_font: str = "DejaVu Sans"
+
 
 @lru_cache
 def get_settings() -> Settings:

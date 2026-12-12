@@ -699,7 +699,13 @@ def _new_seed() -> int:
     return random.SystemRandom().getrandbits(48)
 
 
-def _persist_manifest(project_dir: Path, manifest: ProjectManifest) -> None:
+def persist_manifest(project_dir: Path, manifest: ProjectManifest) -> None:
+    """Serialize ``manifest`` to ``<project_dir>/manifest.json``.
+
+    The studio-wide persistence format: ``indent=2``, ``ensure_ascii=False``
+    and a trailing newline. Shared by every pipeline stage that mutates the
+    manifest (comfy renders, TTS, assembly, revision, MCP server).
+    """
     manifest_path = project_dir / "manifest.json"
     manifest_path.write_text(
         json.dumps(manifest.model_dump(mode="json"), indent=2, ensure_ascii=False) + "\n",
@@ -800,7 +806,7 @@ def render_images(
                 continue
             target.image_status = "rendered"
             target.image_path = f"01_images/{path.name}"
-            _persist_manifest(project_dir, manifest)
+            persist_manifest(project_dir, manifest)
             results.append(
                 SceneRenderResult(
                     target.scene_id, "rendered", path=path, detail=f"seed {seed}"
@@ -918,7 +924,7 @@ def render_clips(
                 continue
             target.clip_status = "rendered"
             target.clip_path = f"02_clips/{path.name}"
-            _persist_manifest(project_dir, manifest)
+            persist_manifest(project_dir, manifest)
             results.append(
                 SceneRenderResult(
                     target.scene_id, "rendered", path=path, detail=f"seed {seed}"

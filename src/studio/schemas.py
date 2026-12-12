@@ -154,6 +154,23 @@ class ProjectManifest(BaseModel):
             "Optional: manifests without this field load unchanged."
         ),
     )
+    voice_instruct: str = Field(
+        default=(
+            "Deep, calm, authoritative male movie trailer narrator voice, "
+            "dark cinematic cadence, crisp articulation"
+        ),
+        description=(
+            "Voice-design instruction for Qwen3-TTS narration (Bloque 3): timbre, "
+            "cadence and delivery; never names a real voice actor."
+        ),
+    )
+    final_video_path: str | None = Field(
+        default=None,
+        description=(
+            "Project-relative path of the assembled draft video "
+            "(e.g. '05_output/draft.mp4'); None until the first assembly."
+        ),
+    )
     is_aigc: bool = Field(
         default=True,
         description="Must stay true: the content is AI-generated and must be labeled.",

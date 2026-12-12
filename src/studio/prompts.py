@@ -75,6 +75,29 @@ footage must look like a big-budget live-action film, never like a cartoon.
   Always describe natural photorealistic human eyes, e.g. "natural vivid crystal
   sky-blue human eyes with subtle white eyelashes".
 
+"""
+
+CINEMATIC_CONTINUITY_RULES = """\
+# CINEMATIC CONTINUITY RULES (hard-won from real GPU renders)
+- ANTI-BURIAL: when the framing is a "medium shot", "medium close-up" or
+  "close-up", NEVER mention the ground, pavement, cracked asphalt or puddles
+  under the characters (the image model raises the floor up to their chest and
+  buries them). Only describe the ground when the shot is explicitly a
+  "full-body wide shot from head to toe".
+- CONSISTENT LIGHTING AND TIME OF DAY: every scene image_prompt repeats the
+  episode's time of day and lighting scheme explicitly (e.g. "at night in dark
+  rainy 1989 Shibuya with glowing cyan and red neon lights"), to avoid jumps
+  from night to overcast day between scenes.
+- INTENSE CHARACTER AND VILLAIN PRESENCE: describe strong facial features and
+  intense emotion (e.g. "sharp angular jawline, heavy shadowed brow, narrowed
+  cold predatory eyes, ruthless expression"), never passive or childlike faces.
+- ACCESSORY COHERENCE: never mix dark sunglasses with visible uncovered eyes in
+  the same shot; if a character wears no glasses in a scene, state it explicitly
+  with "no sunglasses".
+
+"""
+
+DIRECTOR_SYSTEM_PROMPT = DIRECTOR_SYSTEM_PROMPT + CINEMATIC_CONTINUITY_RULES + """\
 # OUTPUT FORMAT
 - Reply with ONE single valid JSON object and nothing else: no markdown, no code
   fences, no explanations, no <think> blocks.
