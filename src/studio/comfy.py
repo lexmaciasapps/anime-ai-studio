@@ -52,18 +52,19 @@ _CLONE_ID_START = 1000
 _RENDER_ERRORS = (httpx.HTTPError, OSError, RuntimeError, ValueError, KeyError)
 
 # Universal live-action casting prompt (EXACT wording; negative prompt stays "").
-# Reinforced after real GPU tests: explicitly forbids erasing facial tattoos or
-# normalizing/dyeing anime hair (never mention "glasses").
+# 100% neutral after real GPU tests: no trap words (hair colors, tattoos,
+# glasses) the model could paint onto characters that lack them; original marks
+# are preserved "exactly as drawn in picture 1".
 CASTING_PROMPT = (
     "Convert the 2D anime illustration in picture 1 into an ultra-photorealistic "
-    "live-action film photograph. Strictly preserve every exact iconic detail from "
-    "picture 1 without removing or normalizing anything: keep the exact hairstyle "
-    "and hair color (even if pink, white, or unnatural), exact eye color, exact "
-    "pale fair skin tone, exact facial expression, pose, EVERY facial tattoo or "
-    "black ink marking exactly in place on the skin, accessories, and exact "
-    "clothing and colors. Only replace the 2D flat cel-shaded drawing style with "
-    "realistic human skin pores, individual real hair strands, and natural fabric "
-    "texture, shot on 85mm cinema lens with crisp neutral lighting."
+    "live-action film photograph. Strictly preserve every exact visual detail "
+    "shown in picture 1 without adding, altering, or erasing anything: keep the "
+    "exact hairstyle and hair color, exact eye color, exact pale fair skin tone, "
+    "exact facial expression, pose, accessories, clothing, and any original "
+    "facial marks exactly as drawn in picture 1. Only replace the 2D flat "
+    "cel-shaded drawing style with realistic human skin pores, individual real "
+    "hair strands, and natural fabric texture, shot on 85mm cinema lens with "
+    "crisp neutral lighting."
 )
 
 

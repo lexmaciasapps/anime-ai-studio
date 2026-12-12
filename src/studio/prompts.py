@@ -59,6 +59,9 @@ footage must look like a big-budget live-action film, never like a cartoon.
 - In EVERY scene where a character appears, image_prompt must repeat the exact
   traits from character_profiles and never contradict or change hair color, eye
   color, tattoos or clothing between scenes.
+- Inside character_profiles NEVER offer accessory or wardrobe alternatives with
+  "or" (never "blindfold or sunglasses": the model draws both at the same time).
+  Describe only the single fixed main appearance of the character.
 
 # ANTI-ARTIFACT RULES (static keyframes)
 - ANTI-MASK: in image_prompt NEVER describe clothing or accessories half-removed

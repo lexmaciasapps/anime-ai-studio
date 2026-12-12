@@ -150,6 +150,8 @@ def test_director_prompt_pins_character_profiles_and_anti_artifact_rules() -> No
     # Anti-mask rule: half-removed garments over the face are explicitly banned
     assert "blindfold halfway down the nose" in text
     assert "pulling blindfold across nose bridge" in text
+    # No "or" alternatives inside character_profiles (the model draws both at once)
+    assert "blindfold or sunglasses" in text
     # Natural human eyes rule: LED/glowing artifacts are explicitly banned
     for banned in ("blindingly bright", "glowing eyes", "laser", "luminous"):
         assert banned in text, f"prompt must forbid {banned!r} for eyes"
@@ -898,16 +900,24 @@ def test_cast_characters_end_to_end_with_mocks(tmp_path) -> None:
     assert results3[0].status == "failed"
 
 
-def test_casting_prompt_forbids_erasures_and_glasses() -> None:
-    """The reinforced universal casting prompt protects tattoos and dyed hair,
-    and never mentions glasses (Bloque 2 contract)."""
-    assert (
-        "EVERY facial tattoo or black ink marking exactly in place on the skin"
-        in comfy.CASTING_PROMPT
+def test_casting_prompt_is_fully_neutral() -> None:
+    """The universal casting prompt is 100% neutral (verbatim contract): no trap
+    words the model could paint onto characters that lack them (hair colors,
+    tattoos, glasses). Original marks are preserved 'exactly as drawn'."""
+    assert comfy.CASTING_PROMPT == (
+        "Convert the 2D anime illustration in picture 1 into an ultra-photorealistic "
+        "live-action film photograph. Strictly preserve every exact visual detail "
+        "shown in picture 1 without adding, altering, or erasing anything: keep the "
+        "exact hairstyle and hair color, exact eye color, exact pale fair skin tone, "
+        "exact facial expression, pose, accessories, clothing, and any original "
+        "facial marks exactly as drawn in picture 1. Only replace the 2D flat "
+        "cel-shaded drawing style with realistic human skin pores, individual real "
+        "hair strands, and natural fabric texture, shot on 85mm cinema lens with "
+        "crisp neutral lighting."
     )
-    assert "(even if pink, white, or unnatural)" in comfy.CASTING_PROMPT
-    assert "without removing or normalizing anything" in comfy.CASTING_PROMPT
-    assert "glasses" not in comfy.CASTING_PROMPT.lower()
+    lowered = comfy.CASTING_PROMPT.lower()
+    for trap in ("pink", "white", "tattoo", "ink marking", "glasses"):
+        assert trap not in lowered, f"casting prompt must not contain {trap!r}"
 
 
 def test_cast_injects_fidelity_anchor_and_preserves_25_steps(tmp_path) -> None:
