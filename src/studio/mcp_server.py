@@ -1,11 +1,12 @@
-"""Native MCP server for OpenCode (Bloque 3).
+"""Native MCP server for OpenCode (Bloque 3 + Bloque 4).
 
 Exposes the studio pipeline as MCP tools so OpenCode can create episodes,
-inspect state, apply creative feedback, render and assemble without shell
-commands. Every tool delegates to the real pipeline functions
-(:mod:`studio.director`, :mod:`studio.comfy`, :mod:`studio.tts`,
-:mod:`studio.subtitles`, :mod:`studio.assemble`); project arguments are always
-resolved inside the configured ``projects/`` directory.
+inspect state, apply creative feedback, render, assemble and upload TikTok
+drafts without shell commands. Every tool delegates to the real pipeline
+functions (:mod:`studio.director`, :mod:`studio.comfy`, :mod:`studio.tts`,
+:mod:`studio.subtitles`, :mod:`studio.assemble`, :mod:`studio.tiktok`);
+project arguments are always resolved inside the configured ``projects/``
+directory.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from studio import comfy, vram
+from studio import comfy, tiktok, vram
 from studio.assemble import render_final
 from studio.comfy import load_manifest
 from studio.config import get_settings
@@ -206,7 +207,9 @@ def render_episode(
             )
     finally:
         client.close()
-    vram.free_comfyui(settings=settings)
+        # Bloque 4 follow-up: VRAM is freed even when rendering throws halfway
+        # (previously an exception skipped free_comfyui and stranded VRAM).
+        vram.free_comfyui(settings=settings)
     return summary
 
 
@@ -229,6 +232,30 @@ def assemble_episode(project: str, music: str | None = None) -> dict:
         "project_id": manifest.project_id,
         "final_video_path": manifest.final_video_path,
     }
+
+
+@server.tool()
+def upload_draft(project: str, video: str | None = None) -> dict:
+    """Upload the assembled draft to the user's TikTok inbox (draft mode).
+
+    ``project``: project slug or path inside ``projects/``. ``video``: optional
+    path to the .mp4 to upload (must resolve inside ``projects/``); defaults to
+    the manifest's ``final_video_path`` or ``05_output/draft.mp4``. Requires
+    ``studio auth-tiktok`` to have been run. The video lands in the TikTok
+    inbox as a DRAFT — publishing stays a manual decision in the app.
+    """
+    project_dir = _resolve_project_dir(project)
+    video_path: Path | None = None
+    if video is not None:
+        root = get_settings().projects_dir.resolve()
+        candidate = Path(video)
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        video_path = candidate.resolve()
+        if not video_path.is_relative_to(root):
+            msg = f"video must be inside {root}"
+            raise ValueError(msg)
+    return tiktok.upload_draft(project_dir, video_path)
 
 
 def main() -> None:
