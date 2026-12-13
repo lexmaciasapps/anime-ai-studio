@@ -1236,3 +1236,64 @@ def test_cli_assemble_and_build_have_fast_nvenc() -> None:
         result = runner.invoke(cli.app, [command, "--help"])
         assert result.exit_code == 0
         assert "--fast-nvenc" in result.output
+
+
+# ---------------------------------------------------------------------------
+# Casting refresh: a replaced anime reference re-casts without --force (mtime)
+# ---------------------------------------------------------------------------
+
+
+def test_cast_characters_recasts_when_reference_is_newer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Replacing the anime reference ("cambié la foto" / "re-castea") must re-cast the
+    live-action portrait even without --force, because the reference mtime is newer
+    than the existing portrait. cast_characters auto-detects the stale portrait."""
+    import os
+
+    from studio import comfy
+    from studio.schemas import slugify_name
+
+    name = "Ryomen Sukuna"
+    slug = slugify_name(name)
+    project = tmp_path / "proj"
+    refs_dir = project / "00_refs"
+    refs_dir.mkdir(parents=True)
+    real_path = refs_dir / f"{slug}_real.png"
+    ref_path = refs_dir / f"{slug}.jpg"
+    real_path.write_bytes(b"old live-action portrait")
+    ref_path.write_bytes(b"new anime reference")
+    # Anime reference NEWER than the existing portrait -> stale -> must re-cast.
+    os.utime(real_path, (1000, 1000))
+    os.utime(ref_path, (2000, 2000))
+
+    # Isolate the staleness decision: stub every ComfyUI side effect so no network,
+    # workflow file or GPU is touched. download_view is the only writer of the
+    # portrait, so it running at all proves the re-cast happened.
+    monkeypatch.setattr(comfy, "upload_image", lambda client, base_url, path: "up.png")
+    monkeypatch.setattr(comfy, "load_workflow", lambda wf_name: {"1": {"class_type": "X"}})
+    monkeypatch.setattr(comfy, "patch_qwen_edit_workflow", lambda workflow, **kw: workflow)
+    monkeypatch.setattr(comfy, "queue_prompt", lambda c, b, w, cid: "pid-1")
+    monkeypatch.setattr(
+        comfy, "wait_for_completion", lambda c, b, pid, client_id=None: {"outputs": {}}
+    )
+    monkeypatch.setattr(
+        comfy, "extract_output_items", lambda entry: [{"filename": "result.png"}]
+    )
+
+    def fake_download(client, base_url, item, dest: Path) -> Path:
+        dest.write_bytes(b"regenerated live-action portrait")
+        return dest
+
+    monkeypatch.setattr(comfy, "download_view", fake_download)
+
+    settings = Settings(_env_file=None, comfyui_url="http://127.0.0.1:8188")
+    client = httpx.Client(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json={}))
+    )
+    results = comfy.cast_characters(
+        project, [name], settings=settings, client=client, force=False
+    )
+
+    assert results[0].status == "cast", "a stale reference must re-cast without --force"
+    assert real_path.read_bytes() == b"regenerated live-action portrait"

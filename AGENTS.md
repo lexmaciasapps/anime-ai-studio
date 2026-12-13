@@ -55,6 +55,12 @@ agentic pipeline that produces vertical 9:16 "Anime Live-Action / Dark Fantasy" 
 - After editing the manifest, always validate it: `uv run studio validate projects/<slug>`.
 - Never reuse a `project_id` slug for a different episode: `studio new` refuses to
   overwrite an existing project.
+- **Natural-language re-cast intent**: when the user says "cambié la foto", "sustituí la
+  referencia", "re-castea", "vuelve a generar el actor" or "rehacer", assume they want
+  the live-action portrait refreshed: pass `force=True` / `--force` to `studio cast`, or
+  rely on the automatic mtime detection (`cast_characters` re-casts whenever
+  `00_refs/<slug>.(jpg|png)` is newer than the existing `00_refs/<slug>_real.png`, even
+  without `--force`).
 
 ## Bloque 2 pipeline: Casting → Keyframes → Human review → Clips
 

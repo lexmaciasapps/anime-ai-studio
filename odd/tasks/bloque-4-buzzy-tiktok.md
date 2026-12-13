@@ -122,6 +122,15 @@ Test runner: `uv run pytest` (+ `uv run ruff check .`)
   characters) under a `--- Copy & paste description ---` line after the summary table, so
   the user can copy it in one click into the TikTok upload form.
 
+- S16 (follow-up increment) — Natural-language re-cast intent (mtime auto-refresh): when
+  the user says "cambié la foto", "sustituí la referencia", "re-castea", "vuelve a generar
+  el actor" or "rehacer", the live-action portrait must refresh without the user recalling
+  the technical `--force` flag. `cast_characters` now auto-detects a stale portrait:
+  `stale = real_path.is_file() and anime_path is not None and
+  anime_path.stat().st_mtime > real_path.stat().st_mtime`; casting runs when
+  `force or not real_path.is_file() or stale`. AGENTS.md documents the natural-language
+  trigger. Test: a reference newer than the portrait re-casts with `force=False`.
+
 ## Tasks
 
 - T1 — S1+S2: schemas floor 1.2 s + Buzzy pacing prompt. Route: inline. Status: done. Commit: ff18ba0.
@@ -159,6 +168,11 @@ Test runner: `uv run pytest` (+ `uv run ruff check .`)
   (user forbade subagents). Status: done. Commit: 0eeabdc.
   Risk: none — purely additive (new dict key + extra console prints); existing keys,
   MCP upload_draft tool and upload flows untouched.
+
+- T12 — S16: mtime auto-refresh in `cast_characters` + AGENTS.md natural-language rule.
+  Route: inline (user forbade subagents). Status: done. Commit: (this commit).
+  Risk: none — additive skip-condition widening; the existing skip/cast/failed paths and
+  the Bloque 2 casting tests stay green (a fresh portrait is still skipped).
 
 ## Log
 
@@ -375,3 +389,17 @@ fusionar)."
     'description_block' with the exact expected 4-part string); gate after fix:
     `uv run pytest -q` 164/164 passed (assertion inside existing test, no new test fn);
     `uv run ruff check .` all checks passed. Committed on `main`.
+
+- L8 (2026-12-13) — Follow-up increment: natural-language re-cast (user request):
+  - Goal: "cambié la foto" / "re-castea" / "rehacer" should refresh the live-action
+    portrait without the user recalling `--force`. Two complementary mechanisms:
+    (a) automatic mtime detection in `cast_characters`, (b) an AGENTS.md rule mapping
+    those phrases to `force=True` / `--force`.
+  - Fix: `cast_characters` computes `stale` (ref newer than the portrait, guarded for a
+    missing ref) and re-casts on `force or not real_path.is_file() or stale`;
+    `_find_anime_ref` moved above the skip check so its mtime is available. Docstring +
+    AGENTS.md "Working on episodes" updated.
+  - Test-first: RED observed (status 'skipped' != 'cast'); gate after fix:
+    `uv run pytest -q` 165/165 passed (164 + 1 new); `uv run ruff check .` all passed.
+    Committed on `main`. Test lives in `tests/test_block4.py` per user instruction (comfy
+    is already imported/mocked there), though casting is a Bloque 2 concern.

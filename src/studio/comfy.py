@@ -619,10 +619,11 @@ def cast_characters(
     """Turn each character's anime reference into a live-action portrait.
 
     For every character with ``00_refs/<slug>.(jpg|png)`` and no existing
-    ``00_refs/<slug>_real.png`` (or ``force=True``), upload the anime reference to
-    Qwen Edit with :data:`CASTING_PROMPT` (empty negative prompt) and save the
-    result to ``00_refs/<slug>_real.png``. When ``character_profiles[slug]`` is
-    non-empty, it is appended as a ``Character fidelity anchor`` so the fixed
+    ``00_refs/<slug>_real.png`` (or ``force=True``, or the anime reference is newer
+    than the portrait — a swapped-in photo auto-refreshes), upload the anime
+    reference to Qwen Edit with :data:`CASTING_PROMPT` (empty negative prompt) and
+    save the result to ``00_refs/<slug>_real.png``. When ``character_profiles[slug]``
+    is non-empty, it is appended as a ``Character fidelity anchor`` so the fixed
     visual sheet survives the 2D -> live-action translation. The workflow's 25-step
     non-turbo path is never modified.
     """
@@ -636,14 +637,23 @@ def cast_characters(
         for name in characters:
             slug = slugify_name(name)
             real_path = project_dir / "00_refs" / f"{slug}_real.png"
-            if real_path.is_file() and not force:
+            anime_path = _find_anime_ref(project_dir, slug)
+            # Auto-refresh: when the anime reference is newer than the existing
+            # live-action portrait, the user swapped the photo ("cambié la foto",
+            # "re-castea"), so re-cast even without --force. Casting runs when
+            # ``force or not real_path.is_file() or stale``.
+            stale = (
+                real_path.is_file()
+                and anime_path is not None
+                and anime_path.stat().st_mtime > real_path.stat().st_mtime
+            )
+            if real_path.is_file() and not force and not stale:
                 results.append(
                     CastResult(
                         name, "skipped", path=real_path, detail="live-action ref exists"
                     )
                 )
                 continue
-            anime_path = _find_anime_ref(project_dir, slug)
             if anime_path is None:
                 results.append(
                     CastResult(
