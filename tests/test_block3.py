@@ -603,8 +603,13 @@ def test_assemble_core_ffmpeg_chain(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert "anoisesrc" in full_cmd
     assert "highpass=f=400" in graph
     assert "lowpass=f=4000" in graph
-    # NVENC first.
-    assert "h264_nvenc" in cmd
+    # Bloque 4: libx264 HQ is the default encode (Ryzen 9950X3D); NVENC only
+    # with --fast-nvenc.
+    assert "libx264" in cmd
+    assert cmd[cmd.index("-preset") + 1] == "slow"
+    assert cmd[cmd.index("-crf") + 1] == "16"
+    assert "yuv420p" in cmd
+    assert "h264_nvenc" not in cmd
     assert str(project_dir / "05_output" / "draft.mp4") in cmd
     # Manifest updated + persisted.
     assert manifest.final_video_path == "05_output/draft.mp4"
@@ -645,7 +650,11 @@ def test_assemble_explicit_music_is_looped_and_trimmed(
     assert str(music) in cmd
     graph = cmd[cmd.index("-filter_complex") + 1]
     assert "atrim=duration=" in graph
-    assert "sine=frequency=55" not in " ".join(cmd)
+    # The fallback bed (55 Hz drone + filtered rain) is replaced by the explicit
+    # track. Bloque 4 SFX impacts also use a 55 Hz sine, so the rain chain is
+    # the unambiguous marker of the fallback bed.
+    assert "highpass=f=400" not in graph
+    assert "lowpass=f=4000" not in graph
 
 
 def test_assemble_selects_music_deterministically_from_assets(
@@ -664,16 +673,26 @@ def test_assemble_selects_music_deterministically_from_assets(
     assert str(assets / "music" / "a_track.wav") in cmd
 
 
-def test_assemble_falls_back_to_libx264_when_nvenc_fails(
+def test_assemble_fast_nvenc_flag_falls_back_to_libx264(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     project_dir = _make_assemble_project(tmp_path)
     env = _assemble_env(monkeypatch, project_dir, fail_nvenc=True)
-    manifest = env.assemble.render_final(project_dir)
+    manifest = env.assemble.render_final(project_dir, fast_nvenc=True)
     assert len(env.ffmpeg.ffmpeg_calls) == 2
     assert "h264_nvenc" in env.ffmpeg.ffmpeg_calls[0]
     assert "libx264" in env.ffmpeg.ffmpeg_calls[1]
     assert manifest.final_video_path == "05_output/draft.mp4"
+
+
+def test_assemble_fast_nvenc_flag_uses_nvenc_when_available(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir = _make_assemble_project(tmp_path)
+    env = _assemble_env(monkeypatch, project_dir)
+    env.assemble.render_final(project_dir, fast_nvenc=True)
+    assert len(env.ffmpeg.ffmpeg_calls) == 1
+    assert "h264_nvenc" in env.ffmpeg.ffmpeg_calls[0]
 
 
 def test_assemble_rejects_missing_clip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -963,7 +982,9 @@ def test_assemble_graph_splits_concat_audio_for_ducking(
     # [ca] feeds the sidechain detector and the mix: split it exactly once.
     assert "[ca]asplit=2[ca_sc][ca_mix]" in graph
     assert "[ca_sc][msc]sidechaincompress=" in graph
-    assert "[ca_mix][ducked]amix=inputs=2:duration=first:normalize=0[mixed]" in graph
+    # Bloque 4: the SFX bed rides on top of the ducked mix (scenes 3-4 are
+    # voice-less, so they always contribute an impact hit).
+    assert "[ca_mix][ducked][sfxbed]amix=inputs=3:duration=first:normalize=0[mixed]" in graph
     # [ca] is defined once (concat output) and consumed once (asplit input);
     # any extra occurrence would be a second consumer, which ffmpeg rejects.
     assert graph.count("[ca]") == 2

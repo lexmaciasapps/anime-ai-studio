@@ -1,4 +1,4 @@
-"""Studio-style FFmpeg final assembly (Bloque 3).
+"""Studio-style FFmpeg final assembly (Bloque 3 + Bloque 4).
 
 Builds ``05_output/draft.mp4`` from the rendered keyframe clips and the TTS
 narration: every scene is normalized to 1080x1920@24, timed with the shared
@@ -6,7 +6,11 @@ effective-duration rule (``max(clip_dur, audio_dur + 0.35)`` — narration alway
 gets its full length plus a small tail, and slower clips are speed-adjusted),
 concatenated in scene order, mixed with a music bed (ducked under the narration
 via ``sidechaincompress``), loudness-normalized for social platforms, and the
-karaoke subtitles are burned in. NVENC is preferred with a libx264 fallback.
+karaoke subtitles are burned in. Bloque 4 adds clean Buzzy-AI cuts with a
+whoosh on every scene boundary and a sub-bass impact on impact/climax or
+voice-less scenes (total duration is untouched, so ``captions.ass`` stays
+frame-accurate). libx264 HQ (slow/CRF 16) is the default encode for the Ryzen
+9950X3D; ``fast_nvenc`` opts into h264_nvenc with a libx264 fallback.
 """
 
 from __future__ import annotations
@@ -20,7 +24,7 @@ import soundfile as sf
 
 from studio.comfy import load_manifest, persist_manifest
 from studio.config import Settings, get_settings
-from studio.schemas import ProjectManifest
+from studio.schemas import ProjectManifest, Scene
 
 VIDEO_WIDTH = 1080
 VIDEO_HEIGHT = 1920
@@ -28,12 +32,45 @@ VIDEO_FPS = 24
 AUDIO_SAMPLE_RATE = 48000
 #: Extra silence appended after each narration so the last word never clips (S7).
 TAIL_PAD = 0.35
+#: Clips at or below this duration are corrupt/zero-length and rejected (Bloque 4,
+#: follow-up R3-unguarded-ratio-division).
+MIN_CLIP_DURATION = 0.05
 OUTPUT_SUBDIR = "05_output"
 DRAFT_FILENAME = "draft.mp4"
 CAPTIONS_SUBDIR = "04_subtitles"
 CAPTIONS_FILENAME = "captions.ass"
 MUSIC_SUBDIR = "music"
 MUSIC_EXTENSIONS = {".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac"}
+SFX_SUBDIR = "sfx"
+SFX_EXTENSIONS = {".wav", ".mp3"}
+#: The cut whoosh starts this many seconds BEFORE each scene boundary so the
+#: sweep lands on the cut itself without shifting any timeline (Bloque 4).
+CUT_WHOOSH_LEAD = 0.18
+#: Per-event trims; the final loudnorm pass still targets -14 LUFS.
+WHOOSH_VOLUME = 0.5
+IMPACT_VOLUME = 0.9
+#: sfx_cue/motion_prompt keywords that mark a scene as an impact/climax beat.
+_IMPACT_KEYWORDS = (
+    "impact",
+    "climax",
+    "clímax",
+    "hit",
+    "slam",
+    "boom",
+    "explos",
+    "punch",
+    "crash",
+    "smash",
+)
+#: FFmpeg-generated SFX (used when assets/sfx/ has no whoosh.*/impact.* file).
+GENERATED_WHOOSH = (
+    f"anoisesrc=color=pink:sample_rate={AUDIO_SAMPLE_RATE}:duration=0.42,"
+    "highpass=f=250,lowpass=f=6500,afade=t=in:st=0:d=0.16,afade=t=out:st=0.2:d=0.22"
+)
+GENERATED_IMPACT = (
+    f"sine=frequency=55:sample_rate={AUDIO_SAMPLE_RATE}:duration=0.6,"
+    "volume='exp(-6*t)':eval=frame"
+)
 
 
 @dataclass(frozen=True)
@@ -44,6 +81,8 @@ class _ScenePlan:
     audio: Path | None
     clip_dur: float
     eff_dur: float
+    #: Bloque 4: impact/climax keyword in sfx_cue/motion_prompt, or no narration.
+    impact: bool = False
 
 
 def render_final(
@@ -51,22 +90,26 @@ def render_final(
     *,
     settings: Settings | None = None,
     music: Path | None = None,
+    fast_nvenc: bool = False,
 ) -> ProjectManifest:
     """Assemble the draft reel and record ``final_video_path`` in the manifest.
 
     ``music`` overrides asset selection; without it, the first track (sorted) in
     ``assets/music/`` is used deterministically. When no music is available, an
     FFmpeg-synthesized bed (55 Hz sub-bass drone + filtered rain) is generated
-    instead so the reel is never silent.
+    instead so the reel is never silent. ``fast_nvenc`` trades the default
+    libx264 HQ encode for h264_nvenc (libx264 fallback on failure).
     """
     settings = settings or get_settings()
     manifest = load_manifest(project_dir)
     plan = plan_scenes(manifest, project_dir)
     total = sum(item.eff_dur for item in plan)
-    inputs, graph, video_out = _build_graph(plan, total, project_dir, _resolve_music(settings, music))
+    inputs, graph, video_out = _build_graph(
+        plan, total, project_dir, _resolve_music(settings, music), settings
+    )
     output = project_dir / OUTPUT_SUBDIR / DRAFT_FILENAME
     output.parent.mkdir(parents=True, exist_ok=True)
-    _encode(graph, inputs, video_out, output)
+    _encode(graph, inputs, video_out, output, fast_nvenc=fast_nvenc)
     manifest.final_video_path = f"{OUTPUT_SUBDIR}/{DRAFT_FILENAME}"
     persist_manifest(project_dir, manifest)
     return manifest
@@ -85,6 +128,15 @@ def plan_scenes(manifest: ProjectManifest, project_dir: Path) -> list[_ScenePlan
             msg = f"missing clip for scene {scene.scene_id}: {clip} (run studio render --stage clips)"
             raise RuntimeError(msg)
         clip_dur = _probe_duration(clip)
+        # Bloque 4 (R3-unguarded-ratio-division): a corrupt or zero-length clip
+        # would poison the setpts ratio division and the whole filtergraph.
+        if clip_dur <= MIN_CLIP_DURATION:
+            msg = (
+                f"clip for scene {scene.scene_id} is corrupt or has zero duration "
+                f"({clip_dur:.3f}s): {clip} "
+                f"(re-render it: studio render projects/<slug> --stage clips --scene {scene.scene_id} --force)"
+            )
+            raise RuntimeError(msg)
         if scene.audio_path is not None:
             audio = project_dir / scene.audio_path
             if not audio.is_file():
@@ -92,7 +144,15 @@ def plan_scenes(manifest: ProjectManifest, project_dir: Path) -> list[_ScenePlan
                 raise RuntimeError(msg)
             audio_dur = _audio_duration(audio)
             eff_dur = max(clip_dur, audio_dur + TAIL_PAD)
-            plan.append(_ScenePlan(clip=clip, audio=audio, clip_dur=clip_dur, eff_dur=eff_dur))
+            plan.append(
+                _ScenePlan(
+                    clip=clip,
+                    audio=audio,
+                    clip_dur=clip_dur,
+                    eff_dur=eff_dur,
+                    impact=_scene_is_impact(scene),
+                )
+            )
         elif scene.narration_text.strip():
             msg = (
                 f"scene {scene.scene_id} has narration text but no audio file "
@@ -101,9 +161,22 @@ def plan_scenes(manifest: ProjectManifest, project_dir: Path) -> list[_ScenePlan
             raise RuntimeError(msg)
         else:
             plan.append(
-                _ScenePlan(clip=clip, audio=None, clip_dur=clip_dur, eff_dur=max(clip_dur, TAIL_PAD))
+                _ScenePlan(
+                    clip=clip,
+                    audio=None,
+                    clip_dur=clip_dur,
+                    eff_dur=max(clip_dur, TAIL_PAD),
+                    # Voice-less scenes are pure visual/SFX beats: always hit.
+                    impact=True,
+                )
             )
     return plan
+
+
+def _scene_is_impact(scene: Scene) -> bool:
+    """True when sfx_cue/motion_prompt mark the scene as an impact/climax beat."""
+    text = f"{scene.sfx_cue} {scene.motion_prompt}".lower()
+    return any(keyword in text for keyword in _IMPACT_KEYWORDS)
 
 
 def _probe_duration(path: Path) -> float:
@@ -160,6 +233,7 @@ def _build_graph(
     total: float,
     project_dir: Path,
     music: Path | None,
+    settings: Settings,
 ) -> tuple[list[str], str, str]:
     """Build the ffmpeg input list, the filter_complex graph and the video output label (S7)."""
     inputs: list[str] = []
@@ -209,13 +283,21 @@ def _build_graph(
     )
     filters.append(f"{segments}concat=n={count}:v=1:a=1[cv][ca]")
     idx = _append_music_branch(inputs, filters, idx, total, music)
+    idx, sfx_label = _append_sfx_branch(inputs, filters, idx, plan, settings, total)
     # The concatenated audio feeds both the sidechain detector and the final
     # mix, so it must be split once: ffmpeg aborts on a label consumed twice.
     filters.append("[ca]asplit=2[ca_sc][ca_mix]")
     filters.append(
         "[ca_sc][msc]sidechaincompress=threshold=0.05:ratio=8:attack=20:release=400[ducked]"
     )
-    filters.append("[ca_mix][ducked]amix=inputs=2:duration=first:normalize=0[mixed]")
+    if sfx_label is not None:
+        # SFX ride on top of the ducked bed (Bloque 4); loudnorm still targets
+        # -14 LUFS on the final mix, so nothing clips or exceeds the budget.
+        filters.append(
+            f"[ca_mix][ducked][{sfx_label}]amix=inputs=3:duration=first:normalize=0[mixed]"
+        )
+    else:
+        filters.append("[ca_mix][ducked]amix=inputs=2:duration=first:normalize=0[mixed]")
     filters.append("[mixed]loudnorm=I=-14:TP=-1.5:LRA=11[mixout]")
     captions = project_dir / CAPTIONS_SUBDIR / CAPTIONS_FILENAME
     video_out = "[cv]"
@@ -259,6 +341,86 @@ def _append_music_branch(
     return idx
 
 
+def _sfx_events(plan: list[_ScenePlan]) -> list[tuple[str, float]]:
+    """(kind, start-seconds) for every sound-design hit (Bloque 4).
+
+    A whoosh is placed on every scene boundary (starting ``CUT_WHOOSH_LEAD``
+    before it so the sweep lands on the cut) and a sub-bass impact on every
+    impact/climax or voice-less scene. The cuts stay clean: no overlap is
+    introduced, so the total duration — and therefore every ``captions.ass``
+    offset — is untouched.
+    """
+    events: list[tuple[str, float]] = []
+    offset = 0.0
+    for index, item in enumerate(plan):
+        if index > 0:
+            events.append(("whoosh", max(0.0, offset - CUT_WHOOSH_LEAD)))
+        if item.impact:
+            events.append(("impact", offset))
+        offset += item.eff_dur
+    return events
+
+
+def _resolve_sfx_file(settings: Settings, kind: str) -> Path | None:
+    """First sorted ``assets/sfx/<kind>*.{wav,mp3}`` file, or None to generate."""
+    sfx_dir = settings.assets_dir / SFX_SUBDIR
+    if not sfx_dir.is_dir():
+        return None
+    tracks = sorted(
+        path
+        for path in sfx_dir.iterdir()
+        if path.is_file()
+        and path.suffix.lower() in SFX_EXTENSIONS
+        and path.stem.lower().startswith(kind)
+    )
+    return tracks[0] if tracks else None
+
+
+def _append_sfx_branch(
+    inputs: list[str],
+    filters: list[str],
+    idx: int,
+    plan: list[_ScenePlan],
+    settings: Settings,
+    total: float,
+) -> tuple[int, str | None]:
+    """Add the SFX inputs/branch and return ``(next_idx, sfxbed-label-or-None)``."""
+    events = _sfx_events(plan)
+    if not events:
+        return idx, None
+    custom = {
+        "whoosh": _resolve_sfx_file(settings, "whoosh"),
+        "impact": _resolve_sfx_file(settings, "impact"),
+    }
+    labels: list[str] = []
+    for kind, start in events:
+        source_path = custom[kind]
+        if source_path is not None:
+            inputs += ["-i", str(source_path)]
+        elif kind == "whoosh":
+            inputs += ["-f", "lavfi", "-i", GENERATED_WHOOSH]
+        else:
+            inputs += ["-f", "lavfi", "-i", GENERATED_IMPACT]
+        source_idx = idx
+        idx += 1
+        volume = WHOOSH_VOLUME if kind == "whoosh" else IMPACT_VOLUME
+        delay_ms = max(0, round(start * 1000))
+        label = f"sfx{len(labels)}"
+        filters.append(
+            f"[{source_idx}:a]aresample={AUDIO_SAMPLE_RATE},"
+            f"aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=mono,"
+            f"volume={volume},adelay={delay_ms}:all=1[{label}]"
+        )
+        labels.append(label)
+    mixed = "".join(f"[{label}]" for label in labels)
+    filters.append(
+        f"{mixed}amix=inputs={len(labels)}:duration=longest:normalize=0,"
+        f"atrim=duration={total:.3f},"
+        f"aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=mono[sfxbed]"
+    )
+    return idx, "sfxbed"
+
+
 def _escape_filter_path(path: Path) -> str:
     """Escape a path for use inside an ffmpeg filter argument."""
     text = str(path)
@@ -268,11 +430,17 @@ def _escape_filter_path(path: Path) -> str:
     return text
 
 
-def _encode(graph: str, inputs: list[str], video_out: str, output: Path) -> None:
-    """Run ffmpeg with NVENC, falling back to libx264 on failure."""
-    attempts = (
-        ["-c:v", "h264_nvenc", "-preset", "p5", "-b:v", "8M"],
-        ["-c:v", "libx264", "-preset", "medium", "-crf", "20"],
+def _encode(
+    graph: str, inputs: list[str], video_out: str, output: Path, *, fast_nvenc: bool = False
+) -> None:
+    """Run ffmpeg: libx264 HQ default (Ryzen 9950X3D), h264_nvenc on --fast-nvenc."""
+    # Bloque 4: maximum sharpness against TikTok's compression on the 16-core
+    # 9950X3D; h264_nvenc stays available for speed via --fast-nvenc.
+    hq = ["-c:v", "libx264", "-preset", "slow", "-crf", "16", "-pix_fmt", "yuv420p"]
+    attempts: tuple[list[str], ...] = (
+        (["-c:v", "h264_nvenc", "-preset", "p5", "-b:v", "8M", "-pix_fmt", "yuv420p"], hq)
+        if fast_nvenc
+        else (hq,)
     )
     result: subprocess.CompletedProcess[str] | None = None
     for codec in attempts:
