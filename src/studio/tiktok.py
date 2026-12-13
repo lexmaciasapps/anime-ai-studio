@@ -112,7 +112,7 @@ def authenticate_tiktok(
     done = threading.Event()
 
     class _CallbackHandler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
+        def do_GET(self) -> None:
             params = parse_qs(urlparse(self.path).query)
             result.update({key: values[0] for key, values in params.items()})
             body = (

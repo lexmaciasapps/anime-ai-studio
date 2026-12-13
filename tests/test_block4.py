@@ -1,0 +1,888 @@
+"""Bloque 4 tests: Buzzy pacing, cut SFX, TikTok draft upload, CLI/MCP wiring.
+
+Everything is mocked (httpx MockTransport, fake ffmpeg subprocess, local OAuth
+callback on a free port); no GPU, network or model downloads are required.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import socket
+import threading
+import time
+import webbrowser
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from pydantic import ValidationError
+from typer.testing import CliRunner
+
+from studio import prompts
+from studio.config import Settings
+from studio.schemas import ProjectManifest, Scene
+from studio.subtitles import _absorb_orphan_tail, _block_words, _render_ass, _scene_events
+
+
+def _normalized_prompt() -> str:
+    return " ".join(prompts.DIRECTOR_SYSTEM_PROMPT.split())
+
+
+# ---------------------------------------------------------------------------
+# S1 — schema: Buzzy scene-duration floor
+# ---------------------------------------------------------------------------
+
+
+def _scene_kwargs(**overrides: object) -> dict:
+    base: dict[str, object] = {
+        "scene_id": 1,
+        "duration_sec": 2.0,
+        "image_prompt": "photorealistic dark rainy street at night, cinematic 85mm",
+        "motion_prompt": "slow push in through the rain",
+        "camera_movement": "static",
+        "sfx_cue": "heavy rain, distant thunder",
+    }
+    base.update(overrides)
+    return base
+
+
+def test_duration_1_2_accepted() -> None:
+    scene = Scene(**_scene_kwargs(duration_sec=1.2))
+    assert scene.duration_sec == 1.2
+
+
+def test_duration_below_floor_rejected() -> None:
+    with pytest.raises(ValidationError):
+        Scene(**_scene_kwargs(duration_sec=1.1))
+
+
+def test_duration_ceiling_kept() -> None:
+    Scene(**_scene_kwargs(duration_sec=6.0))
+    with pytest.raises(ValidationError):
+        Scene(**_scene_kwargs(duration_sec=6.1))
+
+
+# ---------------------------------------------------------------------------
+# S2 — Director prompt: Buzzy AI retention rules
+# ---------------------------------------------------------------------------
+
+
+def test_buzzy_scene_count_rule() -> None:
+    text = _normalized_prompt()
+    assert "10 AND 14 dynamic scenes of 1.5 to 2.8 seconds" in text
+
+
+def test_buzzy_word_cap_and_visual_scenes() -> None:
+    text = _normalized_prompt()
+    assert "AT MOST 7 TO 10 WORDS per scene that has voice" in text
+    assert "1-2 key scenes of pure visual/SFX impact with no voice" in text
+
+
+def test_mouth_closed_rule() -> None:
+    text = _normalized_prompt()
+    assert "mouth closed, no talking, subtle natural breathing and eye movement only" in text
+
+
+# ---------------------------------------------------------------------------
+# S3 — subtitles: orphan-block fix and Bloque 4 styles
+# ---------------------------------------------------------------------------
+
+
+def _word(index: int) -> tuple[float, float, str]:
+    return (float(index), float(index) + 0.3, f"w{index}")
+
+
+def test_orphan_tail_rebalanced_4_1_to_3_2() -> None:
+    blocks = [[_word(1), _word(2), _word(3), _word(4)], [_word(5)]]
+    result = _absorb_orphan_tail(blocks)
+    assert [len(block) for block in result] == [3, 2]
+    flat = [word[2] for block in result for word in block]
+    assert flat == ["w1", "w2", "w3", "w4", "w5"]
+
+
+def test_orphan_tail_merged_when_prev_fits() -> None:
+    blocks = [[_word(1), _word(2), _word(3)], [_word(4)]]
+    result = _absorb_orphan_tail(blocks)
+    assert len(result) == 1
+    assert len(result[0]) == 4
+
+
+def test_block_words_closes_on_pause_without_orphans() -> None:
+    words = [
+        (0.0, 0.3, "a"),
+        (0.4, 0.7, "b"),
+        (0.8, 1.1, "c"),
+        (2.0, 2.3, "d"),  # 0.9s gap > PAUSE_GAP closes the block early.
+    ]
+    blocks = _block_words(words)
+    assert len(blocks) == 1
+    assert len(blocks[0]) == 4
+
+
+def test_rendered_events_never_single_word() -> None:
+    words = [
+        (0.0, 0.3, "one"),
+        (0.4, 0.7, "two"),
+        (0.8, 1.1, "three"),
+        (1.2, 1.5, "four"),
+        (1.6, 1.9, "five"),
+    ]
+    events = _scene_events(words, offset=0.0)
+    assert len(events) >= 2
+    for event in events:
+        assert event.count("{\\kf") >= 2
+
+
+def _manifest_dict() -> dict:
+    scenes = []
+    for scene_id in range(1, 5):
+        narrated = scene_id in (1, 2)
+        scenes.append(
+            {
+                "scene_id": scene_id,
+                "duration_sec": 4.0,
+                "narration_text": f"line {scene_id}" if narrated else "",
+                "image_prompt": f"photorealistic dark rainy shibuya scene {scene_id} at night",
+                "motion_prompt": "slow push in through the rain",
+                "camera_movement": "static",
+                "sfx_cue": "heavy rain, distant thunder",
+                "image_status": "rendered",
+                "clip_status": "rendered",
+                "audio_status": "rendered" if narrated else "pending",
+                "image_path": f"01_images/scene_{scene_id:02d}.png",
+                "clip_path": f"02_clips/scene_{scene_id:02d}.mp4",
+                "audio_path": f"03_audio/scene_{scene_id:02d}.wav" if narrated else None,
+            }
+        )
+    return {
+        "project_id": "block4_test",
+        "title": "Block 4 Test Reel",
+        "language": "en",
+        "target_duration_sec": 16.0,
+        "hook_text_overlay": "Who survives Shibuya?",
+        "caption": "A dark fantasy reel for the Block 4 suite.",
+        "hashtags": ["#anime", "#darkfantasy", "#shibuya"],
+        "music_mood": "dark ambient cinematic",
+        "cta_comment_question": "Who would win?",
+        "characters": [],
+        "character_profiles": {},
+        "is_aigc": True,
+        "scenes": scenes,
+    }
+
+
+def test_ass_styles_bloque4() -> None:
+    manifest = ProjectManifest.model_validate(_manifest_dict())
+    ass = _render_ass(manifest, "TestFont", [])
+    hook = next(line for line in ass.splitlines() if line.startswith("Style: Hook"))
+    fields = hook.split(",")
+    assert fields[2] == "64"  # Fontsize
+    assert fields[7] == "-1"  # Bold
+    assert fields[16] == "4"  # Outline
+    assert fields[17] == "0"  # Shadow
+    assert fields[21] == "210"  # MarginV
+    captions = next(line for line in ass.splitlines() if line.startswith("Style: Captions"))
+    cfields = captions.split(",")
+    assert cfields[2] == "76"  # Fontsize
+    assert cfields[7] == "-1"  # Bold
+    assert cfields[16] == "4"  # Outline
+    assert cfields[17] == "0"  # Shadow
+
+
+# ---------------------------------------------------------------------------
+# Assemble fixtures (fake ffmpeg/ffprobe/soundfile)
+# ---------------------------------------------------------------------------
+
+
+def _make_project(tmp_path: Path, *, scene_cues: dict[int, str] | None = None) -> Path:
+    data = _manifest_dict()
+    for scene in data["scenes"]:
+        cue = (scene_cues or {}).get(scene["scene_id"])
+        if cue:
+            scene["sfx_cue"] = cue
+    project_dir = tmp_path / "block4_proj"
+    for subdir in ("01_images", "02_clips", "03_audio", "04_subtitles", "05_output"):
+        (project_dir / subdir).mkdir(parents=True)
+    for scene in data["scenes"]:
+        (project_dir / scene["clip_path"]).write_bytes(b"clip")
+        if scene["audio_path"]:
+            (project_dir / scene["audio_path"]).write_bytes(b"wav")
+    (project_dir / "04_subtitles" / "captions.ass").write_text("[Script Info]\n", encoding="utf-8")
+    (project_dir / "manifest.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
+    return project_dir
+
+
+class _FakeCompleted:
+    def __init__(self, stdout: str = "", returncode: int = 0, stderr: str = "") -> None:
+        self.stdout = stdout
+        self.returncode = returncode
+        self.stderr = stderr
+
+
+class _FakeFFmpeg:
+    """Fake subprocess.run: ffprobe durations + ffmpeg command capture."""
+
+    def __init__(
+        self, clip_durations: dict[Path, float] | None = None, *, fail_nvenc: bool = False
+    ) -> None:
+        self.clip_durations = clip_durations or {}
+        self.fail_nvenc = fail_nvenc
+        self.ffmpeg_calls: list[list[str]] = []
+
+    def __call__(self, args, **kwargs):
+        argv = [str(arg) for arg in args]
+        if argv[0] == "ffprobe":
+            duration = self.clip_durations.get(Path(argv[-1]), 5.0)
+            return _FakeCompleted(json.dumps({"format": {"duration": f"{duration:.3f}"}}))
+        if argv[0] == "ffmpeg":
+            self.ffmpeg_calls.append(argv)
+            if self.fail_nvenc and "h264_nvenc" in argv and len(self.ffmpeg_calls) == 1:
+                return _FakeCompleted("", returncode=1, stderr="nvenc unavailable")
+            return _FakeCompleted("")
+        raise AssertionError(f"unexpected subprocess call: {argv[0]}")
+
+
+class _FakeSFInfo:
+    def __init__(self, durations: dict[str, float]) -> None:
+        self.durations = durations
+
+    def __call__(self, path: object) -> SimpleNamespace:
+        name = Path(str(path)).name
+        return SimpleNamespace(duration=self.durations.get(name, 3.0))
+
+
+def _assemble_env(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    clip_durations: dict[Path, float] | None = None,
+    audio_durations: dict[str, float] | None = None,
+    fail_nvenc: bool = False,
+):
+    from studio import assemble
+
+    ffmpeg = _FakeFFmpeg(clip_durations, fail_nvenc=fail_nvenc)
+    monkeypatch.setattr(assemble.subprocess, "run", ffmpeg)
+    monkeypatch.setattr(
+        assemble, "sf", SimpleNamespace(info=_FakeSFInfo(audio_durations or {}))
+    )
+    return SimpleNamespace(assemble=assemble, ffmpeg=ffmpeg)
+
+
+def _graph_of(env) -> str:
+    cmd = env.ffmpeg.ffmpeg_calls[0]
+    return cmd[cmd.index("-filter_complex") + 1]
+
+
+def _sfx_label_count(graph: str) -> int:
+    # Each SFX event creates one [sfxN] label (referenced twice: creation + amix input).
+    return len(set(re.findall(r"\[(sfx\d+)\]", graph)))
+
+
+_AUDIO_TWO = {"scene_01.wav": 3.0, "scene_02.wav": 4.0}
+
+
+# ---------------------------------------------------------------------------
+# S4 — corrupt/zero-length clip guard
+# ---------------------------------------------------------------------------
+
+
+def test_corrupt_clip_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project_dir = _make_project(tmp_path)
+    clip = project_dir / "02_clips" / "scene_01.mp4"
+    env = _assemble_env(monkeypatch, clip_durations={clip: 0.01})
+    with pytest.raises(RuntimeError, match="corrupt or has zero duration"):
+        env.assemble.render_final(project_dir)
+
+
+def test_missing_clip_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project_dir = _make_project(tmp_path)
+    (project_dir / "02_clips" / "scene_02.mp4").unlink()
+    env = _assemble_env(monkeypatch)
+    with pytest.raises(RuntimeError, match="missing clip for scene 2"):
+        env.assemble.render_final(project_dir)
+
+
+# ---------------------------------------------------------------------------
+# S5 — cut SFX: whoosh per boundary, impacts, custom files, exact sync
+# ---------------------------------------------------------------------------
+
+
+def test_whoosh_on_every_boundary_with_lead(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project_dir = _make_project(tmp_path)
+    env = _assemble_env(monkeypatch, audio_durations=_AUDIO_TWO)
+    env.assemble.render_final(project_dir)
+    graph = _graph_of(env)
+    # 4 scenes of 5.0s -> boundaries at 5/10/15s; whoosh leads by 0.18s.
+    assert "adelay=4820:all=1" in graph
+    assert "adelay=9820:all=1" in graph
+    assert "adelay=14820:all=1" in graph
+    # 3 whoosh + 2 impacts (scenes 3-4 are voice-less) = 5 SFX events.
+    assert _sfx_label_count(graph) == 5
+
+
+def test_impact_on_voiceless_scenes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project_dir = _make_project(tmp_path)
+    env = _assemble_env(monkeypatch, audio_durations=_AUDIO_TWO)
+    env.assemble.render_final(project_dir)
+    graph = _graph_of(env)
+    assert "adelay=10000:all=1" in graph
+    assert "adelay=15000:all=1" in graph
+
+
+def test_impact_keyword_scene_adds_hit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project_dir = _make_project(tmp_path, scene_cues={1: "massive impact boom"})
+    env = _assemble_env(monkeypatch, audio_durations=_AUDIO_TWO)
+    env.assemble.render_final(project_dir)
+    graph = _graph_of(env)
+    assert "adelay=0:all=1" in graph
+    assert _sfx_label_count(graph) == 6  # 3 whoosh + 3 impacts
+
+
+def test_custom_sfx_files_override_generated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project_dir = _make_project(tmp_path)
+    assets = tmp_path / "assets"
+    (assets / "sfx").mkdir(parents=True)
+    (assets / "sfx" / "whoosh_fresh.wav").write_bytes(b"w")
+    (assets / "sfx" / "impact_deep.mp3").write_bytes(b"i")
+    settings = Settings(_env_file=None, assets_dir=assets)
+    env = _assemble_env(monkeypatch, audio_durations=_AUDIO_TWO)
+    env.assemble.render_final(project_dir, settings=settings)
+    full_cmd = " ".join(env.ffmpeg.ffmpeg_calls[0])
+    assert "whoosh_fresh.wav" in full_cmd
+    assert "impact_deep.mp3" in full_cmd
+    # The generated SFX sources (0.42s whoosh noise / 0.6s sub-bass) are gone.
+    assert "duration=0.42" not in full_cmd
+    assert "duration=0.6," not in full_cmd
+
+
+def test_clean_cuts_preserve_duration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project_dir = _make_project(tmp_path)
+    env = _assemble_env(monkeypatch, audio_durations=_AUDIO_TWO)
+    env.assemble.render_final(project_dir)
+    graph = _graph_of(env)
+    # Clean cuts: no xfade overlap anywhere, so captions.ass stays frame-accurate.
+    assert "xfade" not in graph
+    # SFX bed rides on top of the ducked mix without changing its length.
+    assert "[ca_mix][ducked][sfxbed]amix=inputs=3:duration=first:normalize=0[mixed]" in graph
+    # The SFX bed is trimmed to the exact total duration (4 scenes x 5.0s).
+    assert "atrim=duration=20.000" in graph
+
+
+# ---------------------------------------------------------------------------
+# S6 — encoding: libx264 HQ default, --fast-nvenc opt-in with fallback
+# ---------------------------------------------------------------------------
+
+
+def test_default_encode_libx264_hq(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project_dir = _make_project(tmp_path)
+    env = _assemble_env(monkeypatch)
+    env.assemble.render_final(project_dir)
+    cmd = env.ffmpeg.ffmpeg_calls[0]
+    assert "libx264" in cmd
+    assert cmd[cmd.index("-preset") + 1] == "slow"
+    assert cmd[cmd.index("-crf") + 1] == "16"
+    assert "yuv420p" in cmd
+    assert "h264_nvenc" not in cmd
+
+
+def test_fast_nvenc_uses_nvenc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project_dir = _make_project(tmp_path)
+    env = _assemble_env(monkeypatch)
+    env.assemble.render_final(project_dir, fast_nvenc=True)
+    assert len(env.ffmpeg.ffmpeg_calls) == 1
+    assert "h264_nvenc" in env.ffmpeg.ffmpeg_calls[0]
+
+
+def test_fast_nvenc_falls_back_to_libx264(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir = _make_project(tmp_path)
+    env = _assemble_env(monkeypatch, fail_nvenc=True)
+    env.assemble.render_final(project_dir, fast_nvenc=True)
+    assert len(env.ffmpeg.ffmpeg_calls) == 2
+    assert "h264_nvenc" in env.ffmpeg.ffmpeg_calls[0]
+    assert "libx264" in env.ffmpeg.ffmpeg_calls[1]
+
+
+# ---------------------------------------------------------------------------
+# S7 — MCP server: upload_draft tool + VRAM freed on render failure
+# ---------------------------------------------------------------------------
+
+
+def test_mcp_registers_upload_draft() -> None:
+    from studio import mcp_server
+
+    tools = asyncio.run(mcp_server.server.list_tools())
+    names = {tool.name for tool in tools}
+    assert "upload_draft" in names
+    assert "render_episode" in names
+
+
+def _mcp_projects(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    from studio import mcp_server
+
+    projects = tmp_path / "projects"
+    project = projects / "ep1"
+    project.mkdir(parents=True)
+    (project / "manifest.json").write_text(json.dumps(_manifest_dict()), encoding="utf-8")
+    monkeypatch.setattr(
+        mcp_server, "get_settings", lambda: Settings(_env_file=None, projects_dir=projects)
+    )
+    return projects
+
+
+def test_mcp_upload_draft_rejects_video_outside_projects(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from studio import mcp_server
+
+    _mcp_projects(monkeypatch, tmp_path)
+    outside = tmp_path / "outside.mp4"
+    outside.write_bytes(b"x")
+    with pytest.raises(ValueError, match="inside"):
+        mcp_server.upload_draft("ep1", video=str(outside))
+
+
+def test_mcp_render_episode_frees_vram_on_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from studio import comfy, mcp_server, vram
+
+    _mcp_projects(monkeypatch, tmp_path)
+    freed: list[dict] = []
+    closed: list[bool] = []
+    monkeypatch.setattr(vram, "check_comfyui_health", lambda **kw: None)
+    monkeypatch.setattr(vram, "unload_strata", lambda **kw: None)
+    monkeypatch.setattr(vram, "free_comfyui", lambda **kw: freed.append(kw))
+    monkeypatch.setattr(
+        comfy, "default_client", lambda: SimpleNamespace(close=lambda: closed.append(True))
+    )
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("render exploded")
+
+    monkeypatch.setattr(comfy, "render_images", boom)
+    with pytest.raises(RuntimeError, match="render exploded"):
+        mcp_server.render_episode("ep1", stage="images")
+    assert closed == [True]
+    assert len(freed) == 1
+
+
+# ---------------------------------------------------------------------------
+# S8 — TikTok Content Posting API v2 (draft mode)
+# ---------------------------------------------------------------------------
+
+MB = 1024 * 1024
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def test_build_auth_url_scope_and_params() -> None:
+    from studio import tiktok
+
+    settings = Settings(
+        _env_file=None,
+        tiktok_client_key="key123",
+        tiktok_redirect_uri="http://127.0.0.1:8765/callback",
+    )
+    url = tiktok.build_auth_url(settings, state="st1")
+    assert url.startswith(tiktok.AUTH_URL)
+    assert "client_key=key123" in url
+    assert "scope=video.upload" in url
+    assert "response_type=code" in url
+    assert "state=st1" in url
+    assert "redirect_uri=" in url
+
+
+def test_build_auth_url_requires_client_key() -> None:
+    from studio import tiktok
+
+    settings = Settings(_env_file=None, tiktok_client_key="")
+    with pytest.raises(tiktok.TikTokAuthError, match="TIKTOK_CLIENT_KEY"):
+        tiktok.build_auth_url(settings)
+
+
+def test_chunk_plan_rules() -> None:
+    from studio import tiktok
+
+    assert tiktok.chunk_plan(1 * MB) == (1 * MB, 1)
+    assert tiktok.chunk_plan(64 * MB) == (64 * MB, 1)
+    assert tiktok.chunk_plan(65 * MB) == (10 * MB, 7)
+    assert tiktok.chunk_plan(25 * MB) == (25 * MB, 1)
+
+
+def _tiktok_project(tmp_path: Path, *, video_bytes: bytes = b"x" * 200):
+    project = tmp_path / "proj"
+    (project / "05_output").mkdir(parents=True)
+    (project / "05_output" / "draft.mp4").write_bytes(video_bytes)
+    (project / "manifest.json").write_text(json.dumps(_manifest_dict()), encoding="utf-8")
+    token_file = tmp_path / "tok.json"
+    token_file.write_text(
+        json.dumps(
+            {"access_token": "acc", "refresh_token": "ref", "expires_at": time.time() + 3600}
+        ),
+        encoding="utf-8",
+    )
+    settings = Settings(
+        _env_file=None,
+        tiktok_client_key="k",
+        tiktok_client_secret="s",
+        tiktok_token_file=token_file,
+    )
+    return project, settings, token_file
+
+
+def test_upload_draft_single_chunk_flow(tmp_path: Path) -> None:
+    from studio import tiktok
+
+    project, settings, _token_file = _tiktok_project(tmp_path)
+    calls: list[tuple[str, str]] = []
+    init_bodies: list[dict] = []
+    put_ranges: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        calls.append((request.method, url))
+        if "inbox/video/init" in url:
+            init_bodies.append(json.loads(request.content))
+            return httpx.Response(
+                200,
+                json={
+                    "data": {"publish_id": "pub_1", "upload_url": "https://up.example/x"},
+                    "error": None,
+                },
+            )
+        if "status/fetch" in url:
+            return httpx.Response(200, json={"data": {"status": "SEND_TO_USER_INBOX"}, "error": None})
+        if request.method == "PUT":
+            put_ranges.append(request.headers["Content-Range"])
+            assert request.headers["Content-Type"] == "video/mp4"
+            return httpx.Response(200)
+        raise AssertionError(f"unexpected {request.method} {url}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    result = tiktok.upload_draft(project, settings=settings, client=client, poll_interval=0.01)
+
+    assert result["publish_id"] == "pub_1"
+    assert result["status"] == "SEND_TO_USER_INBOX"
+    assert result["title"] == "Block 4 Test Reel"
+    assert result["caption"] == "A dark fantasy reel for the Block 4 suite."
+    assert result["hashtags"] == "#anime #darkfantasy #shibuya"
+    assert result["cta_comment_question"] == "Who would win?"
+    assert result["aigc_reminder"]
+    source_info = init_bodies[0]["source_info"]
+    assert source_info["source"] == "FILE_UPLOAD"
+    assert source_info["video_size"] == 200
+    assert source_info["chunk_size"] == 200
+    assert source_info["total_chunk_count"] == 1
+    assert put_ranges == ["bytes 0-199/200"]
+    assert ("POST", tiktok.INIT_URL) in calls
+    assert any("status/fetch" in url for _, url in calls)
+
+
+def test_upload_chunks_multi_chunk_content_range(tmp_path: Path) -> None:
+    from studio import tiktok
+
+    video = tmp_path / "v.bin"
+    video.write_bytes(b"0123456789ABCDEF")  # 16 bytes -> 2 chunks of 10.
+    ranges: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        ranges.append(request.headers["Content-Range"])
+        assert request.headers["Content-Type"] == "video/mp4"
+        return httpx.Response(200)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    tiktok._upload_chunks(client, "https://up.example/x", video, 16, 10, 2)
+    assert ranges == ["bytes 0-9/16", "bytes 10-15/16"]
+
+
+def test_upload_draft_poll_timeout(tmp_path: Path) -> None:
+    from studio import tiktok
+
+    project, settings, _token_file = _tiktok_project(tmp_path)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "inbox/video/init" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {"publish_id": "pub_1", "upload_url": "https://up.example/x"},
+                    "error": None,
+                },
+            )
+        if "status/fetch" in url:
+            return httpx.Response(
+                200, json={"data": {"status": "PUBLISH_CHECKING"}, "error": None}
+            )
+        if request.method == "PUT":
+            return httpx.Response(200)
+        raise AssertionError(f"unexpected {request.method} {url}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    with pytest.raises(tiktok.TikTokAPIError) as exc_info:
+        tiktok.upload_draft(
+            project, settings=settings, client=client, poll_timeout=0.05, poll_interval=0.01
+        )
+    assert exc_info.value.code == "poll_timeout"
+
+
+def test_upload_draft_api_error_raises(tmp_path: Path) -> None:
+    from studio import tiktok
+
+    project, settings, _token_file = _tiktok_project(tmp_path)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "data": None,
+                "error": {"code": "access_token_invalid", "message": "token expired"},
+            },
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    with pytest.raises(tiktok.TikTokAPIError) as exc_info:
+        tiktok.upload_draft(project, settings=settings, client=client)
+    assert exc_info.value.code == "access_token_invalid"
+
+
+def test_upload_draft_empty_video_rejected(tmp_path: Path) -> None:
+    from studio import tiktok
+
+    project, settings, _token_file = _tiktok_project(tmp_path, video_bytes=b"")
+
+    def handler(request: httpx.Request) -> httpx.Response:  # pragma: no cover
+        raise AssertionError("no request expected for an empty video")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    with pytest.raises(tiktok.TikTokAPIError, match="empty"):
+        tiktok.upload_draft(project, settings=settings, client=client)
+
+
+def test_refresh_when_expired_persists_new_tokens(tmp_path: Path) -> None:
+    from studio import tiktok
+
+    token_file = tmp_path / "tok.json"
+    token_file.write_text(
+        json.dumps({"access_token": "old", "refresh_token": "ref", "expires_at": time.time() - 10}),
+        encoding="utf-8",
+    )
+    settings = Settings(
+        _env_file=None,
+        tiktok_client_key="k",
+        tiktok_client_secret="s",
+        tiktok_token_file=token_file,
+    )
+    bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(
+            dict(part.split("=", 1) for part in request.content.decode().split("&"))
+        )
+        return httpx.Response(
+            200,
+            json={
+                "data": {"access_token": "new", "refresh_token": "newref", "expires_in": 86400},
+                "error": None,
+            },
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    record = tiktok.refresh_access_token_if_needed(settings, client=client)
+    assert record["access_token"] == "new"
+    assert bodies[0]["grant_type"] == "refresh_token"
+    assert bodies[0]["refresh_token"] == "ref"
+    saved = json.loads(token_file.read_text(encoding="utf-8"))
+    assert saved["access_token"] == "new"
+    assert saved["refresh_token"] == "newref"
+
+
+def test_refresh_skipped_when_valid(tmp_path: Path) -> None:
+    from studio import tiktok
+
+    token_file = tmp_path / "tok.json"
+    token_file.write_text(
+        json.dumps({"access_token": "valid", "refresh_token": "ref", "expires_at": time.time() + 3600}),
+        encoding="utf-8",
+    )
+    settings = Settings(
+        _env_file=None,
+        tiktok_client_key="k",
+        tiktok_client_secret="s",
+        tiktok_token_file=token_file,
+    )
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:  # pragma: no cover
+        calls.append(request)
+        return httpx.Response(200, json={"data": {}, "error": None})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    record = tiktok.refresh_access_token_if_needed(settings, client=client)
+    assert record["access_token"] == "valid"
+    assert calls == []
+
+
+def test_refresh_without_token_file_raises(tmp_path: Path) -> None:
+    from studio import tiktok
+
+    settings = Settings(
+        _env_file=None,
+        tiktok_client_key="k",
+        tiktok_client_secret="s",
+        tiktok_token_file=tmp_path / "missing.json",
+    )
+    with pytest.raises(tiktok.TikTokAuthError, match="auth-tiktok"):
+        tiktok.refresh_access_token_if_needed(settings)
+
+
+def test_corrupt_token_file_raises(tmp_path: Path) -> None:
+    from studio import tiktok
+
+    token_file = tmp_path / "tok.json"
+    token_file.write_text("not-json{{{", encoding="utf-8")
+    settings = Settings(
+        _env_file=None,
+        tiktok_client_key="k",
+        tiktok_client_secret="s",
+        tiktok_token_file=token_file,
+    )
+    with pytest.raises(tiktok.TikTokAuthError, match="corrupt"):
+        tiktok.refresh_access_token_if_needed(settings)
+
+
+def _run_auth_flow(
+    tmp_path: Path,
+    *,
+    callback_query: str,
+    exchange_status: int = 200,
+) -> tuple[Settings, Path, list[dict]]:
+    """Start the real local OAuth server, hit the callback, exchange the code."""
+    from studio import tiktok
+
+    port = _free_port()
+    token_file = tmp_path / "tok.json"
+    settings = Settings(
+        _env_file=None,
+        tiktok_client_key="key123",
+        tiktok_client_secret="sec",
+        tiktok_redirect_uri=f"http://127.0.0.1:{port}/callback",
+        tiktok_token_file=token_file,
+    )
+    exchanged: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        exchanged.append(
+            dict(part.split("=", 1) for part in request.content.decode().split("&"))
+        )
+        if exchange_status >= 400:
+            return httpx.Response(
+                200,
+                json={"data": None, "error": {"code": "invalid_grant", "message": "bad code"}},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "access_token": "A",
+                    "refresh_token": "R",
+                    "expires_in": 86400,
+                    "open_id": "oid",
+                    "scope": "video.upload",
+                },
+                "error": None,
+            },
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+
+    def hit() -> None:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            try:
+                httpx.get(f"http://127.0.0.1:{port}/callback?{callback_query}", timeout=2.0)
+                return
+            except httpx.HTTPError:
+                time.sleep(0.05)
+
+    threading.Thread(target=hit, daemon=True).start()
+    record = tiktok.authenticate_tiktok(settings, client=client, open_browser=False, timeout=10)
+    assert record is not None
+    return settings, token_file, exchanged
+
+
+def test_authenticate_stores_tokens_owner_only(tmp_path: Path) -> None:
+    _settings, token_file, exchanged = _run_auth_flow(tmp_path, callback_query="code=CODE123")
+    assert exchanged[0]["grant_type"] == "authorization_code"
+    assert exchanged[0]["code"] == "CODE123"
+    assert exchanged[0]["client_key"] == "key123"
+    saved = json.loads(token_file.read_text(encoding="utf-8"))
+    assert saved["access_token"] == "A"
+    assert saved["refresh_token"] == "R"
+    assert token_file.stat().st_mode & 0o777 == 0o600
+
+
+def test_authenticate_state_mismatch_rejected(tmp_path: Path) -> None:
+    from studio import tiktok
+
+    with pytest.raises(tiktok.TikTokAuthError, match="state mismatch"):
+        _run_auth_flow(tmp_path, callback_query="code=CODE123&state=WRONG")
+
+
+def test_authenticate_error_callback_rejected(tmp_path: Path) -> None:
+    from studio import tiktok
+
+    with pytest.raises(tiktok.TikTokAuthError, match="access_denied"):
+        _run_auth_flow(tmp_path, callback_query="error=access_denied")
+
+
+def test_authenticate_opens_browser(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from studio import tiktok
+
+    opened: list[str] = []
+    monkeypatch.setattr(webbrowser, "open", lambda url: opened.append(url) or True)
+    port = _free_port()
+    settings = Settings(
+        _env_file=None,
+        tiktok_client_key="key123",
+        tiktok_client_secret="sec",
+        tiktok_redirect_uri=f"http://127.0.0.1:{port}/callback",
+        tiktok_token_file=tmp_path / "tok.json",
+    )
+    # No callback arrives: the flow times out, but the browser must have opened.
+    with pytest.raises(tiktok.TikTokAuthError, match="callback"):
+        tiktok.authenticate_tiktok(settings, open_browser=True, timeout=0.3)
+    assert opened and "video.upload" in opened[0]
+
+
+# ---------------------------------------------------------------------------
+# S9 — CLI: auth-tiktok / upload commands and --fast-nvenc flags
+# ---------------------------------------------------------------------------
+
+
+def test_cli_registers_bloque4_commands() -> None:
+    from studio import cli
+
+    result = CliRunner().invoke(cli.app, ["--help"])
+    assert result.exit_code == 0
+    assert "auth-tiktok" in result.output
+    assert "upload" in result.output
+
+
+def test_cli_assemble_and_build_have_fast_nvenc() -> None:
+    from studio import cli
+
+    runner = CliRunner()
+    for command in ("assemble", "build"):
+        result = runner.invoke(cli.app, [command, "--help"])
+        assert result.exit_code == 0
+        assert "--fast-nvenc" in result.output

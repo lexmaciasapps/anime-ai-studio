@@ -74,21 +74,21 @@ Test runner: `uv run pytest` (+ `uv run ruff check .`)
 
 ## Tasks
 
-- T1 — S1+S2: schemas floor 1.2 s + Buzzy pacing prompt. Route: inline. Status: done. Commit: (pending).
+- T1 — S1+S2: schemas floor 1.2 s + Buzzy pacing prompt. Route: inline. Status: done. Commit: ff18ba0.
   Risk: none (constraint loosened only; old manifests stay valid; prompt strings additive).
-- T2 — S3: subtitles styles + orphan absorption. Route: inline. Status: done. Commit: (pending).
+- T2 — S3: subtitles styles + orphan absorption. Route: inline. Status: done. Commit: 47c3562.
   Risk: none (visual style + pure grouping function, fully unit-tested).
 - T3 — S4+S5+S6: clip guard, cut SFX with exact sync, x264 HQ default + fast_nvenc. Route: inline.
-  Status: done. Commit: (pending). Risk: none (shared assembly path, but covered by focused + real-ffmpeg tests).
-- T4 — S7+S8: TikTok config/secrets + `tiktok.py`. Route: inline. Status: done. Commit: (pending).
+  Status: done. Commit: fea4244. Risk: none (shared assembly path, but covered by focused + real-ffmpeg tests).
+- T4 — S7+S8: TikTok config/secrets + `tiktok.py`. Route: inline. Status: done. Commit: 2bd4dd6.
   Risk: item 2 (OAuth credentials + token file handling). Verification trigger fired -> independent audit at
   feature end; DEVIATION: user explicitly forbade subagents ("NO delegues a subagentes"), so the audit runs
   inline with fresh eyes (typed errors, token file chmod 0600 + gitignored, no token in logs/outputs).
-- T5 — S9: MCP `finally` fix + `upload_draft` tool. Route: inline. Status: done. Commit: (pending).
+- T5 — S9: MCP `finally` fix + `upload_draft` tool. Route: inline. Status: done. Commit: 18c2aea.
   Risk: none (error-path hardening + additive tool).
-- T6 — S10: CLI commands + AGENTS.md. Route: inline. Status: done. Commit: (pending). Risk: none (additive).
+- T6 — S10: CLI commands + AGENTS.md. Route: inline. Status: done. Commit: 7fff9c2. Risk: none (additive).
 - T7 — S11: `tests/test_block4.py` + test_block3 updates + full green (pytest + ruff). Route: inline.
-  Status: done. Commit: (pending). Risk: none.
+  Status: done. Commit: (this commit). Risk: none.
 
 ## Log
 
@@ -220,3 +220,25 @@ fusionar)."
   - SFX generated inline as lavfi sources (no extra ffmpeg processes, no cache files); `assets/sfx/`
     whoosh/impact files override them.
   - Feature doc mirrored to engram topic `odd/bloque-4-buzzy-tiktok/tasks` (capture_prompt=false).
+
+- L3 (2026-12-13) — T7 verification evidence:
+  - `tests/test_block4.py`: 42 tests, self-contained fixtures (no test_block3 imports). Coverage: S1 floor
+    1.2 ok / 1.1 rejected / ceiling kept; S2 prompt needles (10-14 scenes 1.5-2.8 s, 7-10 words, mouth-closed
+    clause); S3 orphan merge + 4+1->3+2 rebalance, no single-word events, Hook `,64,...,-1,...,210` /
+    Captions `,76,...,-1` style fields; S4 corrupt (0.01 s) + missing clip -> RuntimeError; S5 whoosh leads
+    4820/9820/14820 ms, impacts at 10000/15000 ms, keyword scene +1 impact, custom `assets/sfx` files in cmd
+    (generated lavfi gone), no `xfade`, `[ca_mix][ducked][sfxbed]amix=inputs=3`, `atrim=duration=20.000`;
+    S6 libx264 slow/crf16/yuv420p default, fast_nvenc opt-in, nvenc-fail fallback to libx264; S7 MCP
+    `upload_draft` registered, outside-`projects/` video rejected, `render_episode` frees VRAM + closes client
+    on failure (monkeypatched `comfy.render_images` raising); S8 auth URL scope/params, missing-key error,
+    chunk plan (<=64 MB single, >64 MB 10 MB), full init -> PUT (Content-Range `bytes 0-199/200`) ->
+    status/fetch sequence, poll timeout, API error code, empty video, refresh expired/valid/missing/corrupt,
+    real local OAuth server on a freed port (store + 0600, state mismatch, error callback, browser open);
+    S9 CLI `auth-tiktok`/`upload` registered, `--fast-nvenc` on assemble/build.
+  - Fixture gotcha: `ProjectManifest` requires 3-6 hashtags (fixture uses 3).
+  - SFX label counting: each event emits one `[sfxN]` label referenced twice (creation + amix input), so the
+    test counts unique labels, not raw regex matches.
+  - Full gate: `uv sync` OK; `uv run pytest -v` 147/147 passed; `uv run ruff check .` all checks passed
+    (3 fixes: unused `noqa: N802` in tiktok.py `do_GET`, unused var + unused import in test_block4.py).
+  - Bloque 4 complete: commits ba4942b (base) -> ff18ba0 -> 47c3562 -> fea4244 -> 2bd4dd6 -> 18c2aea ->
+    7fff9c2 -> (T7). Branch `feat/block4-buzzy-tiktok`, merge-ready; push/PR remain a user decision.
