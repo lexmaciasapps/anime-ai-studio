@@ -38,6 +38,13 @@ class Settings(BaseSettings):
     assets_dir: Path = Path("assets")
     subtitle_font: str = "DejaVu Sans"
 
+    # Bloque 4: TikTok Content Posting API v2 (draft upload to the user inbox).
+    # NEVER commit the token file; `.gitignore` covers `.tiktok_token.json`.
+    tiktok_client_key: str = ""
+    tiktok_client_secret: str = ""
+    tiktok_redirect_uri: str = "http://127.0.0.1:8765/callback"
+    tiktok_token_file: Path = Path(".tiktok_token.json")
+
 
 @lru_cache
 def get_settings() -> Settings:
