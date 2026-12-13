@@ -112,7 +112,11 @@ def _transcribe_words(model: WhisperModel, wav: Path, language: str) -> list[tup
 def _block_words(
     words: list[tuple[float, float, str]],
 ) -> list[list[tuple[float, float, str]]]:
-    """Group words into 2-4 word blocks, closing early on pauses (S6)."""
+    """Group words into 2-4 word blocks, closing early on pauses (S6).
+
+    A trailing lone word is absorbed into the previous block (R3 follow-up:
+    no single-word karaoke blocks when the words can be grouped).
+    """
     blocks: list[list[tuple[float, float, str]]] = []
     current: list[tuple[float, float, str]] = []
     for index, word in enumerate(words):
@@ -125,6 +129,27 @@ def _block_words(
                 current = []
     if current:
         blocks.append(current)
+    return _absorb_orphan_tail(blocks)
+
+
+def _absorb_orphan_tail(
+    blocks: list[list[tuple[float, float, str]]],
+) -> list[list[tuple[float, float, str]]]:
+    """Fix ``R3-block-words-can-emit-single-word-blocks``.
+
+    When the last block holds a single word, merge it into the previous block
+    if that still fits ``MAX_BLOCK_WORDS``; otherwise rebalance the tail
+    (4+1 -> 3+2) so no lonely 1-word karaoke block is ever emitted when the
+    words can be grouped.
+    """
+    if len(blocks) >= 2 and len(blocks[-1]) == 1:
+        prev = blocks[-2]
+        if len(prev) < MAX_BLOCK_WORDS:
+            blocks[-2] = [*prev, *blocks[-1]]
+            blocks.pop()
+        else:
+            blocks[-2] = prev[:-1]
+            blocks[-1] = [*prev[-1:], *blocks[-1]]
     return blocks
 
 
@@ -158,12 +183,14 @@ def _render_ass(manifest: ProjectManifest, font: str, events: list[str]) -> str:
         + "\n[V4+ Styles]\n"
         + STYLE_FORMAT
         + "\n"
-        # Hook: bold, thick black border, top-aligned (S6).
+        # Hook: bold, thick black border, no shadow, MarginV=210 so it sits
+        # above the character's face/hair without covering the head (Bloque 4).
         + f"Style: Hook,{font},64,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,"
-        "-1,0,0,0,100,100,0,0,1,4,2,8,60,60,360,1\n"
-        # Captions: yellow base with cyan active-word karaoke highlight (S6).
-        + f"Style: Captions,{font},52,&H0000FFFF,&H00FFFF00,&H00000000,&H80000000,"
-        "0,0,0,0,100,100,0,0,1,3,1,2,60,60,480,1\n"
+        "-1,0,0,0,100,100,0,0,1,4,0,8,60,60,210,1\n"
+        # Captions: yellow base with cyan active-word karaoke highlight, bold
+        # with a thick border for Buzzy-AI impact (Bloque 4).
+        + f"Style: Captions,{font},76,&H0000FFFF,&H00FFFF00,&H00000000,&H80000000,"
+        "-1,0,0,0,100,100,0,0,1,4,0,2,60,60,480,1\n"
         + "\n[Events]\n"
         + EVENT_FORMAT
         + "\n"

@@ -815,7 +815,7 @@ def test_subtitles_ass_resolution_and_styles(
     assert hook_fields[7] == "-1"  # bold
     assert hook_fields[16] == "4"  # thick black border
     assert hook_fields[18] == "8"  # top-aligned
-    assert hook_fields[21] == "360"
+    assert hook_fields[21] == "210"  # Bloque 4: above the face, not covering the head
     captions = next(line for line in text.splitlines() if line.startswith("Style: Captions,"))
     captions_fields = captions.split(",")
     assert captions_fields[18] == "2"  # bottom-aligned
