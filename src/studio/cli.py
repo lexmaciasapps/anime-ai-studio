@@ -13,7 +13,7 @@ from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
-from studio import comfy, vram
+from studio import comfy, tiktok, vram
 from studio.assemble import render_final
 from studio.config import get_settings
 from studio.director import (
@@ -527,11 +527,18 @@ def assemble(
             help="Explicit music track (overrides the deterministic assets/music pick).",
         ),
     ] = None,
+    fast_nvenc: Annotated[
+        bool,
+        typer.Option(
+            "--fast-nvenc",
+            help="Encode with h264_nvenc (GPU) instead of the default libx264 HQ CPU encode.",
+        ),
+    ] = False,
 ) -> None:
     """Assemble the studio draft reel 05_output/draft.mp4 with FFmpeg."""
     settings = get_settings()
     try:
-        manifest = render_final(project_dir, settings=settings, music=music)
+        manifest = render_final(project_dir, settings=settings, music=music, fast_nvenc=fast_nvenc)
     except RuntimeError as exc:
         console.print(f"[red]{escape(str(exc))}[/red]")
         raise typer.Exit(code=1) from exc
@@ -557,10 +564,81 @@ def build(
         bool,
         typer.Option("--no-unload", help="Skip the Strata VRAM unload handshakes."),
     ] = False,
+    fast_nvenc: Annotated[
+        bool,
+        typer.Option(
+            "--fast-nvenc",
+            help="Encode the final assembly with h264_nvenc (GPU) instead of libx264 HQ CPU.",
+        ),
+    ] = False,
 ) -> None:
     """Run everything pending in order: render -> tts -> subtitles -> assemble."""
     render(project_dir, stage="all", scene=None, force=stage_all, no_unload=no_unload)
     tts(project_dir, scene=None, force=stage_all, no_unload=no_unload)
     subtitles(project_dir)
-    assemble(project_dir, music=None)
+    assemble(project_dir, music=None, fast_nvenc=fast_nvenc)
     console.print("[green]Build complete.[/green]")
+
+
+@app.command("auth-tiktok")
+def auth_tiktok() -> None:
+    """Authorize TikTok via OAuth2 and store the local token (draft mode)."""
+    settings = get_settings()
+    try:
+        record = tiktok.authenticate_tiktok(settings)
+    except tiktok.TikTokError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(code=1) from exc
+    console.print(
+        Panel(
+            "[green]TikTok authorized.[/green]\n"
+            f"Token stored in [bold]{escape(str(settings.tiktok_token_file))}[/bold] "
+            "(gitignored, owner-only permissions).\n"
+            f"Scope: {escape(str(record.get('scope', tiktok.SCOPE)))}\n"
+            "Next: [bold]studio upload projects/<slug>[/bold] to push a draft to your inbox.",
+            title="TikTok auth",
+            border_style="green",
+        )
+    )
+
+
+@app.command("upload")
+def upload(
+    project_dir: Annotated[
+        Path,
+        typer.Argument(exists=True, file_okay=False, help="Project directory (with manifest.json)."),
+    ],
+    video: Annotated[
+        Path | None,
+        typer.Option(
+            "--video",
+            exists=True,
+            dir_okay=False,
+            help="Explicit .mp4 to upload (defaults to the manifest draft).",
+        ),
+    ] = None,
+) -> None:
+    """Upload the draft reel to the TikTok inbox (draft mode; publish manually)."""
+    settings = get_settings()
+    try:
+        result = tiktok.upload_draft(project_dir, video, settings=settings)
+    except tiktok.TikTokAuthError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        console.print("[yellow]Tip: run [bold]studio auth-tiktok[/bold] first.[/yellow]")
+        raise typer.Exit(code=1) from exc
+    except tiktok.TikTokError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(code=1) from exc
+    except RuntimeError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(code=1) from exc
+    table = Table(title="TikTok draft uploaded (NOT published)", show_header=False)
+    table.add_row("Publish ID", str(result["publish_id"]))
+    table.add_row("Status", str(result["status"]))
+    table.add_row("Video", str(result["video_path"]))
+    table.add_row("Title", str(result["title"]))
+    table.add_row("Caption", str(result["caption"]))
+    table.add_row("Hashtags", str(result["hashtags"]))
+    table.add_row("CTA question", str(result["cta_comment_question"]))
+    console.print(table)
+    console.print(f"[yellow]{escape(str(result['aigc_reminder']))}[/yellow]")

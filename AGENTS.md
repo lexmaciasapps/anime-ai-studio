@@ -32,6 +32,7 @@ agentic pipeline that produces vertical 9:16 "Anime Live-Action / Dark Fantasy" 
 │   ├── tts.py             # Local narration synthesis (Qwen3-TTS voice design)
 │   ├── subtitles.py       # Word-level karaoke subtitles (faster-whisper -> .ass)
 │   ├── assemble.py        # Studio-style FFmpeg assembly (ducking + loudnorm + NVENC)
+│   ├── tiktok.py          # TikTok Content Posting API v2 draft upload (Bloque 4)
 │   ├── mcp_server.py      # Native MCP server for OpenCode (`studio-mcp`)
 │   └── cli.py             # Typer + Rich CLI (`studio`)
 ├── assets/music/          # Optional royalty-free music beds (gitignored)
@@ -99,24 +100,54 @@ FFmpeg for the final mix):
    every narration word-by-word into `04_subtitles/captions.ass`: a hook overlay for
    the first 2.8 s plus 2–4 word karaoke blocks (yellow base, cyan active word).
    Offsets reuse the assembly effective-duration rule, so they stay frame-accurate.
-4. **Assembly** (`studio assemble projects/<slug> [--music PATH]`): FFmpeg normalizes
+4. **Assembly** (`studio assemble projects/<slug> [--music PATH] [--fast-nvenc]`): FFmpeg normalizes
    every clip to 1080×1920@24, extends scenes whose audio runs long (`setpts`),
    concatenates in order, mixes a music bed (`assets/music/` deterministic pick, or
    `--music`, or a generated 55 Hz drone + filtered rain fallback) with auto-ducking
    (`sidechaincompress`), normalizes loudness (`loudnorm=I=-14:TP=-1.5:LRA=11`),
-   burns the subtitles and exports `05_output/draft.mp4` (NVENC, libx264 fallback).
+   burns the subtitles and exports `05_output/draft.mp4`. The default encode is
+   libx264 HQ (`-preset slow -crf 16 -pix_fmt yuv420p`, Ryzen 9950X3D);
+   `--fast-nvenc` switches to h264_nvenc with a libx264 fallback.
    `manifest.final_video_path` is updated.
 
 `studio build projects/<slug>` runs everything pending in order
 (render → tts → subtitles → assemble); `--stage-all` forces full re-processing.
+
+## Bloque 4: Buzzy pacing, cut SFX and TikTok draft upload
+
+Final-block upgrades on top of Bloque 3 (all local except the TikTok upload):
+
+1. **Buzzy pacing** (Director prompt + schema): 25–30 s reels become 10–14 scenes
+   of 1.5–2.8 s (`duration_sec` min lowered to 1.2); narration is capped at 7–10
+   words per voiced scene with 1–2 pure visual/SFX scenes. Voice-over scenes must
+   carry `"mouth closed, no talking, subtle natural breathing and eye movement only"`
+   in `motion_prompt` so Wan 2.2 never lip-syncs fake speech.
+2. **Subtitle reposition**: hook overlay at MarginV=210, karaoke Captions at
+   Fontsize=76 bold with thick border; orphan 1-word tails are absorbed or
+   rebalanced so no single-word blocks appear.
+3. **Cut SFX** (assembly): clean cuts (no overlap → total duration untouched →
+   `captions.ass` stays frame-accurate) with a whoosh on every scene boundary and
+   a sub-bass impact on impact/climax or voice-less scenes. Drop `whoosh.*` /
+   `impact.*` files into `assets/sfx/` to override the FFmpeg-generated ones;
+   everything is mixed below the -14 LUFS loudnorm target.
+4. **Encode**: libx264 HQ default (`-preset slow -crf 16`); `--fast-nvenc`
+   (assemble/build) opts into h264_nvenc with libx264 fallback. Corrupt or
+   zero-length clips are rejected with a clear error before the filtergraph runs.
+5. **TikTok draft upload** (official Content Posting API v2, `video.upload`):
+   `studio auth-tiktok` runs the OAuth2 flow with a local server on
+   `127.0.0.1:8765` and stores tokens in `.tiktok_token.json` (gitignored, 0600);
+   `studio upload projects/<slug> [--video PATH]` pushes the draft to your TikTok
+   inbox (single chunk ≤ 64 MB, otherwise 10 MB chunks) and prints the paste-ready
+   caption/hashtags. The video lands as a DRAFT — publishing is always a manual
+   decision in the app, and the AIGC label must stay enabled (`is_aigc: true`).
 
 ## MCP server (OpenCode integration)
 
 `opencode.json` registers the local MCP server `anime-studio` (`uv run studio-mcp`).
 When the user asks to create an episode, fix scenes, or rebuild the video, prefer its
 tools over shell commands: `create_episode`, `inspect_episode`, `revise_scene`,
-`render_episode`, `assemble_episode`. All project arguments are validated inside
-`projects/`.
+`render_episode`, `assemble_episode`, `upload_draft`. All project arguments are
+validated inside `projects/`.
 
 ## Security rules (non-negotiable)
 
@@ -144,8 +175,10 @@ uv run studio render projects/<slug> [--stage all|images|clips] [--scene N] \
 uv run studio revise projects/<slug> --feedback "..." [--scene N]  # Director feedback loop
 uv run studio tts projects/<slug> [--scene N] [--force] [--no-unload]  # Qwen3-TTS narration
 uv run studio subtitles projects/<slug>                      # Word-level .ass subtitles
-uv run studio assemble projects/<slug> [--music PATH]        # FFmpeg draft.mp4
-uv run studio build projects/<slug> [--stage-all]            # render -> tts -> subtitles -> assemble
+uv run studio assemble projects/<slug> [--music PATH] [--fast-nvenc]  # FFmpeg draft.mp4
+uv run studio build projects/<slug> [--stage-all] [--fast-nvenc]      # render -> tts -> subtitles -> assemble
+uv run studio auth-tiktok                           # OAuth2 authorize (local server, token stored gitignored)
+uv run studio upload projects/<slug> [--video PATH] # Push draft to TikTok inbox (publish manually)
 uv run studio-mcp                           # Native MCP server for OpenCode (stdio)
 uv run pytest -v                               # Unit tests
 uv run ruff check .                            # Linter
@@ -160,3 +193,10 @@ Bloque 3 configuration (`.env.example`): `TTS_MODEL` (default
 `Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign`), `TTS_DEVICE` (`cuda:0`), `WHISPER_MODEL`
 (`small`), `WHISPER_DEVICE` (`cpu` with int8 — avoids cuDNN conflicts), `ASSETS_DIR`
 (`assets`, where `assets/music/` beds live) and `SUBTITLE_FONT` (`DejaVu Sans`).
+
+Bloque 4 configuration (`.env.example`): `TIKTOK_CLIENT_KEY` / `TIKTOK_CLIENT_SECRET`
+(app approved for the Content Posting API with the `video.upload` scope),
+`TIKTOK_REDIRECT_URI` (local OAuth2 callback, default `http://127.0.0.1:8765/callback`)
+and `TIKTOK_TOKEN_FILE` (default `.tiktok_token.json`, gitignored, stored with 0600
+permissions). Optional custom sound effects: `assets/sfx/whoosh.*` and
+`assets/sfx/impact.*` (`.wav`/`.mp3`) override the FFmpeg-generated cut SFX.
