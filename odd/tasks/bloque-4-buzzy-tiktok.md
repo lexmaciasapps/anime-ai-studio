@@ -144,7 +144,7 @@ Test runner: `uv run pytest` (+ `uv run ruff check .`)
   dict-error paths unchanged (existing S8/S10/S12 tests stay green).
 
 - T10 — S14: `_decode` accepts real "ok"/"success" codes. Route: inline (user forbade
-  subagents). Status: done. Commit: (this commit).
+  subagents). Status: done. Commit: 2b316ba.
   Risk: item 2 (upload/error handling) — success-set widening only; real error codes,
   flat OAuth errors (S13) and HTTP >= 400 failures keep raising (regression tests).
 
