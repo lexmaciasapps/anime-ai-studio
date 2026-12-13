@@ -72,6 +72,23 @@ Test runner: `uv run pytest` (+ `uv run ruff check .`)
   `tests/test_block3.py` assertions that Bloque 4 intentionally changes (hook MarginV 360->210, NVENC-first
   default, nvenc fallback) are updated in the same commits.
 
+- S12 (follow-up increment) — TikTok Web mode OAuth: `tiktok_use_pkce: bool = False`
+  (`TIKTOK_USE_PKCE`) in config + `.env.example`; helper
+  `extract_code_from_redirect(redirect_input: str, expected_state: str | None = None) -> str`
+  accepting the full browser URL (e.g.
+  `https://github.com/lexmaciasapps/anime-ai-studio?code=abc&state=xyz`), a bare query
+  string or a bare code, verifying `state` when present, raising on `error=` or state
+  mismatch; optional PKCE (hex SHA-256 `hashlib.sha256(...).hexdigest()` challenge,
+  default `False` for the Web platform); `authenticate_tiktok()` branches on the redirect
+  URI scheme — `127.0.0.1`/`localhost` keeps the local callback server, `https://` opens
+  the browser, prints the URL and uses a `prompt_redirect_fn` callback (CLI passes
+  `typer.prompt`) so the user pastes the final redirect URL; code extracted with
+  `extract_code_from_redirect(...)` and exchanged normally at `POST /v2/oauth/token/`,
+  saving `.tiktok_token.json`. Tests: extract helper (full URL, bare code/query, state
+  mismatch, TikTok error, missing code), https manual mode without an HTTP server
+  (tokens stored 0600, no verifier by default), PKCE on (challenge == hex SHA-256 of the
+  verifier sent in the exchange), state mismatch via prompt, https without prompt_fn.
+
 ## Tasks
 
 - T1 — S1+S2: schemas floor 1.2 s + Buzzy pacing prompt. Route: inline. Status: done. Commit: ff18ba0.
@@ -89,6 +106,11 @@ Test runner: `uv run pytest` (+ `uv run ruff check .`)
 - T6 — S10: CLI commands + AGENTS.md. Route: inline. Status: done. Commit: 7fff9c2. Risk: none (additive).
 - T7 — S11: `tests/test_block4.py` + test_block3 updates + full green (pytest + ruff). Route: inline.
   Status: done. Commit: (this commit). Risk: none.
+
+- T8 — S12: TikTok Web mode (https redirect + paste flow + optional PKCE). Route: inline
+  (user forbade subagents/parallel reviews). Status: done. Commit: (this commit).
+  Risk: item 2 (OAuth flow). Verification: inline fresh-eyes audit + 10 new tests;
+  localhost flow unchanged (existing S8 auth tests still green).
 
 ## Log
 
@@ -242,3 +264,25 @@ fusionar)."
     (3 fixes: unused `noqa: N802` in tiktok.py `do_GET`, unused var + unused import in test_block4.py).
   - Bloque 4 complete: commits ba4942b (base) -> ff18ba0 -> 47c3562 -> fea4244 -> 2bd4dd6 -> 18c2aea ->
     7fff9c2 -> (T7). Branch `feat/block4-buzzy-tiktok`, merge-ready; push/PR remain a user decision.
+
+- L4 (2026-12-13) — Follow-up increment: TikTok Web mode OAuth (user request, recorded
+  from the conversation; verbatim spec preserved in session history):
+  - Ask: support TikTok OAuth in Web mode with a real `https://` redirect URL (e.g.
+    `https://github.com/lexmaciasapps/anime-ai-studio`) since TikTok Sandbox rejects
+    `localhost`/`127.0.0.1`, with optional PKCE and a manual paste-the-redirect-URL flow,
+    committed on `main`.
+  - Verified via TikTok Login Kit docs: PKCE challenge is `hex(SHA-256(code_verifier))`
+    with `code_challenge_method=S256` — TikTok deviates from RFC 7636 base64url, so the
+    user's `hashlib.sha256(...).hexdigest()` spec is correct.
+  - Implemented: `tiktok_use_pkce` setting; `extract_code_from_redirect()`; PKCE S256 in
+    `build_auth_url`/`_exchange_code`; `authenticate_tiktok()` split into `_authorize_local_server`
+    (unchanged behavior) and `_authorize_manual` (https branch, `prompt_redirect_fn`);
+    CLI `auth-tiktok` passes a `typer.prompt` callback for `https://` URIs; AGENTS.md +
+    `.env.example` documented.
+  - Test-first: RED observed (`AttributeError: module 'studio.tiktok' has no attribute
+    'extract_code_from_redirect'`); two test-side fixes (URL-encoded form parsing via
+    `parse_qs`; empty-input error message match).
+  - Gate: `uv run pytest -q` 157/157 passed (147 + 10 new S12 tests); `uv run ruff check .`
+    all checks passed; `studio auth-tiktok --help` renders the new docstring.
+  - Branch state: `main` already contained Bloque 4 (`cfe40f3`); this increment commits
+    directly on `main` as requested. Push remains a user decision.

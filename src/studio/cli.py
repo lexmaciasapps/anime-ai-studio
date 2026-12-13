@@ -582,10 +582,21 @@ def build(
 
 @app.command("auth-tiktok")
 def auth_tiktok() -> None:
-    """Authorize TikTok via OAuth2 and store the local token (draft mode)."""
+    """Authorize TikTok via OAuth2 and store the local token (draft mode).
+
+    With a local (127.0.0.1/localhost) redirect URI a temporary HTTP server
+    catches the callback automatically. With an https:// redirect URI (Web
+    platform, where TikTok Sandbox rejects localhost) the browser opens and you
+    paste the final redirect URL back into the terminal.
+    """
     settings = get_settings()
+
+    def prompt_redirect(_expected_state: str) -> str:
+        return typer.prompt("Paste the full redirect URL from your browser")
+
+    prompt_fn = prompt_redirect if settings.tiktok_redirect_uri.startswith("https://") else None
     try:
-        record = tiktok.authenticate_tiktok(settings)
+        record = tiktok.authenticate_tiktok(settings, prompt_redirect_fn=prompt_fn)
     except tiktok.TikTokError as exc:
         console.print(f"[red]{escape(str(exc))}[/red]")
         raise typer.Exit(code=1) from exc

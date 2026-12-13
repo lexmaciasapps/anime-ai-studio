@@ -1,12 +1,14 @@
 """Bloque 4 tests: Buzzy pacing, cut SFX, TikTok draft upload, CLI/MCP wiring.
 
 Everything is mocked (httpx MockTransport, fake ffmpeg subprocess, local OAuth
-callback on a free port); no GPU, network or model downloads are required.
+callback on a free port, https manual-paste Web mode); no GPU, network or model
+downloads are required.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 import socket
@@ -15,6 +17,7 @@ import time
 import webbrowser
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import parse_qs
 
 import httpx
 import pytest
@@ -862,6 +865,183 @@ def test_authenticate_opens_browser(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     with pytest.raises(tiktok.TikTokAuthError, match="callback"):
         tiktok.authenticate_tiktok(settings, open_browser=True, timeout=0.3)
     assert opened and "video.upload" in opened[0]
+
+
+# ---------------------------------------------------------------------------
+# S10 — TikTok Web mode: https redirect, manual paste flow, optional PKCE
+# ---------------------------------------------------------------------------
+
+WEB_REDIRECT_URI = "https://github.com/lexmaciasapps/anime-ai-studio"
+
+
+def _ok_token_exchange_handler(exchanged: list[dict]):
+    """MockTransport handler that records the token exchange and returns tokens."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        params = {key: values[0] for key, values in parse_qs(request.content.decode()).items()}
+        exchanged.append(params)
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "access_token": "A",
+                    "refresh_token": "R",
+                    "expires_in": 86400,
+                    "open_id": "oid",
+                    "scope": "video.upload",
+                },
+                "error": None,
+            },
+        )
+
+    return handler
+
+
+def _https_settings(tmp_path: Path, **overrides: object) -> Settings:
+    return Settings(
+        _env_file=None,
+        tiktok_client_key="key123",
+        tiktok_client_secret="sec",
+        tiktok_redirect_uri=WEB_REDIRECT_URI,
+        tiktok_token_file=tmp_path / "tok.json",
+        **overrides,
+    )
+
+
+def test_extract_code_from_full_redirect_url() -> None:
+    from studio import tiktok
+
+    pasted = f"{WEB_REDIRECT_URI}?code=abc&state=xyz"
+    assert tiktok.extract_code_from_redirect(pasted) == "abc"
+    assert tiktok.extract_code_from_redirect(pasted, expected_state="xyz") == "abc"
+
+
+def test_extract_code_bare_code_and_query_string() -> None:
+    from studio import tiktok
+
+    assert tiktok.extract_code_from_redirect("abc123") == "abc123"
+    assert tiktok.extract_code_from_redirect("  abc123  ") == "abc123"
+    assert tiktok.extract_code_from_redirect("code=abc123&state=st") == "abc123"
+
+
+def test_extract_code_state_mismatch_raises() -> None:
+    from studio import tiktok
+
+    pasted = f"{WEB_REDIRECT_URI}?code=abc&state=WRONG"
+    with pytest.raises(tiktok.TikTokAuthError, match="state mismatch"):
+        tiktok.extract_code_from_redirect(pasted, expected_state="xyz")
+
+
+def test_extract_code_tiktok_error_raises() -> None:
+    from studio import tiktok
+
+    pasted = f"{WEB_REDIRECT_URI}?error=access_denied&state=xyz"
+    with pytest.raises(tiktok.TikTokAuthError, match="access_denied"):
+        tiktok.extract_code_from_redirect(pasted, expected_state="xyz")
+
+
+def test_extract_code_without_code_raises() -> None:
+    from studio import tiktok
+
+    with pytest.raises(tiktok.TikTokAuthError, match="authorization code"):
+        tiktok.extract_code_from_redirect(WEB_REDIRECT_URI)
+    with pytest.raises(tiktok.TikTokAuthError, match="empty redirect input"):
+        tiktok.extract_code_from_redirect("")
+
+
+def test_build_auth_url_pkce_challenge_optional() -> None:
+    from studio import tiktok
+
+    settings = Settings(_env_file=None, tiktok_client_key="key123")
+    plain = tiktok.build_auth_url(settings, state="st1")
+    assert "code_challenge" not in plain
+    pkce = tiktok.build_auth_url(
+        settings, state="st1", code_challenge="abc123", code_challenge_method="S256"
+    )
+    assert "code_challenge=abc123" in pkce
+    assert "code_challenge_method=S256" in pkce
+
+
+def test_authenticate_https_manual_mode_stores_tokens(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """https:// redirect: browser opens, user pastes the redirect URL, no local server."""
+    from studio import tiktok
+
+    opened: list[str] = []
+    monkeypatch.setattr(webbrowser, "open", lambda url: opened.append(url) or True)
+    exchanged: list[dict] = []
+    settings = _https_settings(tmp_path)
+    client = httpx.Client(transport=httpx.MockTransport(_ok_token_exchange_handler(exchanged)))
+
+    record = tiktok.authenticate_tiktok(
+        settings,
+        client=client,
+        open_browser=True,
+        prompt_redirect_fn=lambda state: f"{WEB_REDIRECT_URI}?code=CODEWEB&state={state}",
+    )
+
+    assert record["access_token"] == "A"
+    assert record["refresh_token"] == "R"
+    assert exchanged[0]["code"] == "CODEWEB"
+    assert exchanged[0]["redirect_uri"] == WEB_REDIRECT_URI
+    assert exchanged[0]["grant_type"] == "authorization_code"
+    assert "code_verifier" not in exchanged[0]  # PKCE is off by default
+    assert opened and "client_key=key123" in opened[0]
+    assert "code_challenge" not in opened[0]
+    saved = json.loads(settings.tiktok_token_file.read_text(encoding="utf-8"))
+    assert saved["access_token"] == "A"
+    assert settings.tiktok_token_file.stat().st_mode & 0o777 == 0o600
+
+
+def test_authenticate_https_pkce_sends_challenge_and_verifier(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from studio import tiktok
+
+    opened: list[str] = []
+    monkeypatch.setattr(webbrowser, "open", lambda url: opened.append(url) or True)
+    exchanged: list[dict] = []
+    settings = _https_settings(tmp_path, tiktok_use_pkce=True)
+    client = httpx.Client(transport=httpx.MockTransport(_ok_token_exchange_handler(exchanged)))
+
+    tiktok.authenticate_tiktok(
+        settings,
+        client=client,
+        open_browser=True,
+        prompt_redirect_fn=lambda state: f"{WEB_REDIRECT_URI}?code=CODEPKCE&state={state}",
+    )
+
+    verifier = exchanged[0].get("code_verifier")
+    assert verifier, "PKCE enabled: the token exchange must carry code_verifier"
+    # TikTok Login Kit deviates from RFC 7636: the challenge is the raw hex
+    # SHA-256 digest of the verifier, not base64url.
+    assert f"code_challenge={hashlib.sha256(verifier.encode('utf-8')).hexdigest()}" in opened[0]
+    assert "code_challenge_method=S256" in opened[0]
+    assert exchanged[0]["code"] == "CODEPKCE"
+
+
+def test_authenticate_https_state_mismatch_via_prompt_raises(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from studio import tiktok
+
+    monkeypatch.setattr(webbrowser, "open", lambda url: True)
+    settings = _https_settings(tmp_path)
+    with pytest.raises(tiktok.TikTokAuthError, match="state mismatch"):
+        tiktok.authenticate_tiktok(
+            settings,
+            open_browser=False,
+            prompt_redirect_fn=lambda state: f"{WEB_REDIRECT_URI}?code=CODEWEB&state=WRONG",
+        )
+
+
+def test_authenticate_https_without_prompt_fn_raises(tmp_path: Path) -> None:
+    from studio import tiktok
+
+    settings = _https_settings(tmp_path)
+    with pytest.raises(tiktok.TikTokAuthError, match="https"):
+        tiktok.authenticate_tiktok(settings, open_browser=False)
 
 
 # ---------------------------------------------------------------------------

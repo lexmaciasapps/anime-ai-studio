@@ -136,6 +136,10 @@ Final-block upgrades on top of Bloque 3 (all local except the TikTok upload):
 5. **TikTok draft upload** (official Content Posting API v2, `video.upload`):
    `studio auth-tiktok` runs the OAuth2 flow with a local server on
    `127.0.0.1:8765` and stores tokens in `.tiktok_token.json` (gitignored, 0600);
+   with an `https://` `TIKTOK_REDIRECT_URI` (Web platform, where TikTok Sandbox
+   rejects localhost) it opens the browser and asks you to paste the final
+   redirect URL back; `TIKTOK_USE_PKCE=true` adds an optional PKCE S256
+   challenge (TikTok uses hex SHA-256, not RFC 7636 base64url).
    `studio upload projects/<slug> [--video PATH]` pushes the draft to your TikTok
    inbox (single chunk ≤ 64 MB, otherwise 10 MB chunks) and prints the paste-ready
    caption/hashtags. The video lands as a DRAFT — publishing is always a manual
@@ -196,7 +200,9 @@ Bloque 3 configuration (`.env.example`): `TTS_MODEL` (default
 
 Bloque 4 configuration (`.env.example`): `TIKTOK_CLIENT_KEY` / `TIKTOK_CLIENT_SECRET`
 (app approved for the Content Posting API with the `video.upload` scope),
-`TIKTOK_REDIRECT_URI` (local OAuth2 callback, default `http://127.0.0.1:8765/callback`)
-and `TIKTOK_TOKEN_FILE` (default `.tiktok_token.json`, gitignored, stored with 0600
-permissions). Optional custom sound effects: `assets/sfx/whoosh.*` and
+`TIKTOK_REDIRECT_URI` (local OAuth2 callback, default `http://127.0.0.1:8765/callback`;
+an `https://` URI switches `auth-tiktok` to Web mode with a paste-the-redirect-URL flow),
+`TIKTOK_TOKEN_FILE` (default `.tiktok_token.json`, gitignored, stored with 0600
+permissions) and `TIKTOK_USE_PKCE` (default `false`; optional PKCE S256).
+Optional custom sound effects: `assets/sfx/whoosh.*` and
 `assets/sfx/impact.*` (`.wav`/`.mp3`) override the FFmpeg-generated cut SFX.

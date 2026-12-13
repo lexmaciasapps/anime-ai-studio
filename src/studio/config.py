@@ -44,6 +44,9 @@ class Settings(BaseSettings):
     tiktok_client_secret: str = ""
     tiktok_redirect_uri: str = "http://127.0.0.1:8765/callback"
     tiktok_token_file: Path = Path(".tiktok_token.json")
+    # Optional PKCE for the OAuth2 exchange. Keep False for the Web platform
+    # (TikTok Sandbox rejects localhost redirects there); see .env.example.
+    tiktok_use_pkce: bool = False
 
 
 @lru_cache

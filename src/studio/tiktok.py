@@ -22,12 +22,14 @@ Only ``httpx`` is required; every network call accepts an injectable
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import secrets
 import threading
 import time
 import webbrowser
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -76,7 +78,13 @@ class TikTokAPIError(TikTokError):
         self.code = code
 
 
-def build_auth_url(settings: Settings | None = None, *, state: str | None = None) -> str:
+def build_auth_url(
+    settings: Settings | None = None,
+    *,
+    state: str | None = None,
+    code_challenge: str | None = None,
+    code_challenge_method: str | None = None,
+) -> str:
     """OAuth2 authorization URL with the ``video.upload`` scope."""
     settings = settings or get_settings()
     if not settings.tiktok_client_key:
@@ -89,7 +97,47 @@ def build_auth_url(settings: Settings | None = None, *, state: str | None = None
         "redirect_uri": settings.tiktok_redirect_uri,
         "state": state or secrets.token_urlsafe(16),
     }
+    if code_challenge:
+        params["code_challenge"] = code_challenge
+        params["code_challenge_method"] = code_challenge_method or "S256"
     return f"{AUTH_URL}?{urlencode(params)}"
+
+
+def extract_code_from_redirect(redirect_input: str, expected_state: str | None = None) -> str:
+    """Extract the OAuth ``code`` from a pasted browser redirect URL.
+
+    Accepts the full URL the browser landed on (e.g.
+    ``https://github.com/lexmaciasapps/anime-ai-studio?code=abc&state=xyz``), a
+    bare query string (``code=abc&state=xyz``) or just the code itself. An
+    ``error`` parameter returned by TikTok is raised as :class:`TikTokAuthError`,
+    and when the redirect carries a ``state`` and ``expected_state`` is given it
+    must match (CSRF guard).
+    """
+    raw = redirect_input.strip()
+    if not raw:
+        raise TikTokAuthError(
+            "empty redirect input; paste the full URL your browser landed on"
+        )
+    query = urlparse(raw).query
+    if not query and "://" not in raw and ("=" in raw or "?" in raw):
+        query = raw.lstrip("?")
+    if query:
+        params = {key: values[0] for key, values in parse_qs(query).items()}
+    elif "://" not in raw and "=" not in raw:
+        params = {"code": raw}  # bare authorization code
+    else:
+        params = {}
+    if params.get("error"):
+        raise TikTokAuthError(f"TikTok authorization failed: {params['error']}")
+    code = params.get("code")
+    if not code:
+        raise TikTokAuthError(
+            "no authorization code in the pasted redirect; paste the full browser URL"
+        )
+    state = params.get("state")
+    if expected_state and state and state != expected_state:
+        raise TikTokAuthError("TikTok redirect state mismatch (possible CSRF)")
+    return code
 
 
 def authenticate_tiktok(
@@ -98,16 +146,82 @@ def authenticate_tiktok(
     client: httpx.Client | None = None,
     open_browser: bool = True,
     timeout: float = 300.0,
+    prompt_redirect_fn: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
-    """Run the local OAuth2 flow and persist the tokens; returns the token record.
+    """Run the OAuth2 flow and persist the tokens; returns the token record.
 
-    Starts a temporary HTTP server on the configured redirect URI, opens the
-    browser (unless ``open_browser=False``), waits for the ``code`` callback and
-    exchanges it at the token endpoint.
+    Local redirect URIs (``127.0.0.1``/``localhost``) start a temporary HTTP
+    server, open the browser (unless ``open_browser=False``), wait for the
+    ``code`` callback and exchange it at the token endpoint. ``https://``
+    redirect URIs (Web platform, where TikTok Sandbox rejects localhost) instead
+    open the browser, print the authorize URL and call ``prompt_redirect_fn``
+    (passed the expected state) so the user can paste the final redirect URL
+    back; the code is extracted from it and exchanged normally.
+
+    When ``settings.tiktok_use_pkce`` is true the flow also sends a PKCE S256
+    challenge (TikTok Login Kit uses ``hex(SHA-256(verifier))``, not the RFC
+    7636 base64url encoding).
     """
     settings = settings or get_settings()
     state = secrets.token_urlsafe(16)
-    auth_url = build_auth_url(settings, state=state)
+    verifier = secrets.token_urlsafe(48) if settings.tiktok_use_pkce else None
+    challenge = (
+        hashlib.sha256(verifier.encode("utf-8")).hexdigest() if verifier else None
+    )
+    auth_url = build_auth_url(
+        settings,
+        state=state,
+        code_challenge=challenge,
+        code_challenge_method="S256" if challenge else None,
+    )
+
+    if urlparse(settings.tiktok_redirect_uri).scheme == "https":
+        code = _authorize_manual(
+            auth_url,
+            state,
+            open_browser=open_browser,
+            prompt_redirect_fn=prompt_redirect_fn,
+        )
+    else:
+        code = _authorize_local_server(settings, auth_url, state, open_browser, timeout)
+
+    owned = client is None
+    client = client or httpx.Client(timeout=HTTP_TIMEOUT)
+    try:
+        record = _exchange_code(client, settings, code, code_verifier=verifier)
+    finally:
+        if owned:
+            client.close()
+    _save_tokens(settings, record)
+    return record
+
+
+def _authorize_manual(
+    auth_url: str,
+    state: str,
+    *,
+    open_browser: bool,
+    prompt_redirect_fn: Callable[[str], str] | None,
+) -> str:
+    """Web-platform flow: open the browser and let the user paste the redirect URL."""
+    if prompt_redirect_fn is None:
+        msg = (
+            "the configured TIKTOK_REDIRECT_URI is https:// (Web platform mode): "
+            "run `studio auth-tiktok` in a terminal so you can paste the final "
+            "redirect URL back"
+        )
+        raise TikTokAuthError(msg)
+    if open_browser:
+        webbrowser.open(auth_url)
+    print(f"\nOpen this URL in your browser to authorize:\n\n{auth_url}\n")
+    pasted = prompt_redirect_fn(state)
+    return extract_code_from_redirect(pasted, expected_state=state)
+
+
+def _authorize_local_server(
+    settings: Settings, auth_url: str, state: str, open_browser: bool, timeout: float
+) -> str:
+    """Loopback flow: catch the OAuth callback on a local HTTP server."""
     result: dict[str, str] = {}
     done = threading.Event()
 
@@ -153,16 +267,7 @@ def authenticate_tiktok(
         raise TikTokAuthError("TikTok callback did not include an authorization code")
     if result.get("state") and result["state"] != state:
         raise TikTokAuthError("TikTok callback state mismatch (possible CSRF)")
-
-    owned = client is None
-    client = client or httpx.Client(timeout=HTTP_TIMEOUT)
-    try:
-        record = _exchange_code(client, settings, code)
-    finally:
-        if owned:
-            client.close()
-    _save_tokens(settings, record)
-    return record
+    return code
 
 
 def refresh_access_token_if_needed(
@@ -301,7 +406,9 @@ def _split_redirect_uri(redirect_uri: str) -> tuple[str, int]:
     return host, port
 
 
-def _exchange_code(client: httpx.Client, settings: Settings, code: str) -> dict[str, Any]:
+def _exchange_code(
+    client: httpx.Client, settings: Settings, code: str, *, code_verifier: str | None = None
+) -> dict[str, Any]:
     data = {
         "client_key": settings.tiktok_client_key,
         "client_secret": settings.tiktok_client_secret,
@@ -309,6 +416,8 @@ def _exchange_code(client: httpx.Client, settings: Settings, code: str) -> dict[
         "grant_type": "authorization_code",
         "redirect_uri": settings.tiktok_redirect_uri,
     }
+    if code_verifier:
+        data["code_verifier"] = code_verifier
     return _token_payload_to_record(_post_form(client, TOKEN_URL, data))
 
 
