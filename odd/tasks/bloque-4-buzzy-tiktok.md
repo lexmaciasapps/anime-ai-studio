@@ -108,7 +108,7 @@ Test runner: `uv run pytest` (+ `uv run ruff check .`)
   Status: done. Commit: (this commit). Risk: none.
 
 - T8 — S12: TikTok Web mode (https redirect + paste flow + optional PKCE). Route: inline
-  (user forbade subagents/parallel reviews). Status: done. Commit: (this commit).
+  (user forbade subagents/parallel reviews). Status: done. Commit: 393b5e1.
   Risk: item 2 (OAuth flow). Verification: inline fresh-eyes audit + 10 new tests;
   localhost flow unchanged (existing S8 auth tests still green).
 
