@@ -156,7 +156,7 @@ Test runner: `uv run pytest` (+ `uv run ruff check .`)
   flat OAuth errors (S13) and HTTP >= 400 failures keep raising (regression tests).
 
 - T11 — S15: `description_block` in upload_draft + plain-text CLI print. Route: inline
-  (user forbade subagents). Status: done. Commit: (this commit).
+  (user forbade subagents). Status: done. Commit: 0eeabdc.
   Risk: none — purely additive (new dict key + extra console prints); existing keys,
   MCP upload_draft tool and upload flows untouched.
 
