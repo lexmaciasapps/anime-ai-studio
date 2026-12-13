@@ -170,7 +170,7 @@ Test runner: `uv run pytest` (+ `uv run ruff check .`)
   MCP upload_draft tool and upload flows untouched.
 
 - T12 — S16: mtime auto-refresh in `cast_characters` + AGENTS.md natural-language rule.
-  Route: inline (user forbade subagents). Status: done. Commit: (this commit).
+  Route: inline (user forbade subagents). Status: done. Commit: 7555163.
   Risk: none — additive skip-condition widening; the existing skip/cast/failed paths and
   the Bloque 2 casting tests stay green (a fresh portrait is still skipped).
 
