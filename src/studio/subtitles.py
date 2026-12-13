@@ -11,7 +11,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
+import soundfile as sf
+import torch
 from faster_whisper import WhisperModel
+from torchaudio.functional import resample
 
 from studio.assemble import plan_scenes
 from studio.comfy import load_manifest
@@ -27,6 +31,8 @@ MIN_BLOCK_WORDS = 3
 MAX_BLOCK_WORDS = 4
 #: A gap longer than this between words closes the current block early.
 PAUSE_GAP = 0.35
+#: faster-whisper consumes 16 kHz mono float32 waveforms directly.
+WHISPER_SAMPLE_RATE = 16000
 SCRIPT_INFO = """[Script Info]
 Title: {title}
 ScriptType: v4.00+
@@ -74,10 +80,25 @@ def render_subtitles(project_dir: Path, *, settings: Settings | None = None) -> 
     return captions
 
 
+def _load_audio_16k_mono(wav: Path) -> np.ndarray:
+    """Decode a narration wav into mono 16 kHz float32 samples.
+
+    faster-whisper's built-in decoder runs through PyAV, which raises
+    ``TypeError`` on ``av.open(..., metadata_errors=...)`` with the installed
+    PyAV build. Decoding with soundfile and resampling with torchaudio avoids
+    that path entirely: the model receives a ready ``np.ndarray``.
+    """
+    audio, sample_rate = sf.read(str(wav), dtype="float32", always_2d=True)
+    mono = np.mean(audio, axis=1, dtype=np.float32)
+    if sample_rate != WHISPER_SAMPLE_RATE:
+        mono = np.asarray(resample(torch.from_numpy(mono), sample_rate, WHISPER_SAMPLE_RATE))
+    return mono
+
+
 def _transcribe_words(model: WhisperModel, wav: Path, language: str) -> list[tuple[float, float, str]]:
     """Word timestamps (start, end, text) for one scene's narration wav."""
     segments, _info = model.transcribe(
-        str(wav), word_timestamps=True, language=language
+        _load_audio_16k_mono(wav), word_timestamps=True, language=language
     )
     words: list[tuple[float, float, str]] = []
     for segment in segments:

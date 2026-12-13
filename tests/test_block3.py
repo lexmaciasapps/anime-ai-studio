@@ -7,10 +7,13 @@ model downloads are required.
 from __future__ import annotations
 
 import json
+import re
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
 
+import numpy as np
 import pytest
 
 from studio import prompts
@@ -714,17 +717,26 @@ def _subtitles_env(
         assemble, "sf", SimpleNamespace(info=_FakeSFInfo(audio_durations or {}))
     )
     created: list = []
+    loaded: list[Path] = []
+
+    def _fake_load_audio(wav: Path) -> np.ndarray:
+        # The fixture wavs are placeholder bytes, so the real soundfile decode
+        # is replaced here; the loader call itself is what the tests assert on.
+        loaded.append(wav)
+        return np.zeros(16000, dtype=np.float32)
+
+    monkeypatch.setattr(subtitles, "_load_audio_16k_mono", _fake_load_audio)
 
     class _FakeWhisperModel:
         def __init__(self, model_name: str, **kwargs: object) -> None:
             self.model_name = model_name
             self.kwargs = kwargs
-            self.transcribe_calls: list[tuple[str, dict]] = []
+            self.transcribe_calls: list[tuple[object, dict]] = []
             created.append(self)
 
-        def transcribe(self, path: object, **kwargs: object):
-            self.transcribe_calls.append((str(path), kwargs))
-            words = script.get(Path(str(path)).name, [])
+        def transcribe(self, audio: object, **kwargs: object):
+            self.transcribe_calls.append((audio, kwargs))
+            words = script.get(loaded[-1].name, [])
             segments = [
                 SimpleNamespace(
                     words=[
@@ -737,7 +749,7 @@ def _subtitles_env(
 
     monkeypatch.setattr(subtitles, "WhisperModel", _FakeWhisperModel)
     return SimpleNamespace(
-        subtitles=subtitles, assemble=assemble, ffmpeg=ffmpeg, created=created
+        subtitles=subtitles, assemble=assemble, ffmpeg=ffmpeg, created=created, loaded=loaded
     )
 
 
@@ -779,9 +791,11 @@ def test_subtitles_model_init_and_transcribe_args(
     assert model.kwargs == {"device": "cpu", "compute_type": "int8"}
     # Only the two narrated scenes are transcribed, with word timestamps.
     assert len(model.transcribe_calls) == 2
-    for path, kwargs in model.transcribe_calls:
+    for audio, kwargs in model.transcribe_calls:
         assert kwargs == {"word_timestamps": True, "language": "en"}
-        assert path.endswith(".wav")
+        # BUG 1: the model receives decoded samples, never a path string.
+        assert isinstance(audio, np.ndarray)
+    assert [wav.name for wav in env.loaded] == ["scene_01.wav", "scene_02.wav"]
 
 
 def test_subtitles_ass_resolution_and_styles(
@@ -867,11 +881,7 @@ def test_subtitles_skips_scenes_without_narration(
     project_dir = _make_assemble_project(tmp_path)
     env = _subtitles_env(monkeypatch, project_dir, script=_script_two_scenes())
     env.subtitles.render_subtitles(project_dir, settings=_settings())
-    model = env.created[0]
-    assert [Path(path).name for path, _ in model.transcribe_calls] == [
-        "scene_01.wav",
-        "scene_02.wav",
-    ]
+    assert [wav.name for wav in env.loaded] == ["scene_01.wav", "scene_02.wav"]
 
 
 def test_subtitles_missing_narration_audio_errors(
@@ -882,6 +892,170 @@ def test_subtitles_missing_narration_audio_errors(
     env = _subtitles_env(monkeypatch, project_dir, script=_script_two_scenes())
     with pytest.raises(RuntimeError, match="scene 1"):
         env.subtitles.render_subtitles(project_dir, settings=_settings())
+
+
+# ---------------------------------------------------------------------------
+# Bloque 3 GPU bugfix regressions (real run on the Sukuna episode)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("sample_rate", [48000, 24000])
+@pytest.mark.parametrize("channels", [1, 2])
+def test_load_audio_16k_mono_resamples_real_wavs(
+    tmp_path: Path, sample_rate: int, channels: int
+) -> None:
+    """BUG 1: soundfile decode + resample to 16 kHz mono float32 ndarray."""
+    import soundfile as sf
+
+    from studio.subtitles import WHISPER_SAMPLE_RATE, _load_audio_16k_mono
+
+    frames = sample_rate  # exactly 1.0 second
+    if channels == 1:
+        data = np.full(frames, 0.6, dtype=np.float32)
+    else:
+        # Left/right amplitudes average to 0.6, proving the channels are mixed.
+        data = np.stack(
+            [np.full(frames, 0.8, dtype=np.float32), np.full(frames, 0.4, dtype=np.float32)],
+            axis=1,
+        )
+    wav = tmp_path / "narration.wav"
+    sf.write(str(wav), data, sample_rate)
+
+    audio = _load_audio_16k_mono(wav)
+
+    assert isinstance(audio, np.ndarray)
+    assert audio.dtype == np.float32
+    assert audio.ndim == 1
+    expected_len = round(frames * WHISPER_SAMPLE_RATE / sample_rate)
+    assert abs(len(audio) - expected_len) <= 2
+    # Constant amplitude survives the resampler (skip edge transients).
+    assert abs(float(np.mean(audio[100:-100])) - 0.6) < 5e-3
+
+
+def test_render_subtitles_passes_ndarray_to_transcribe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BUG 1: faster-whisper must receive an ndarray, never a path string.
+
+    The installed PyAV build raises TypeError inside faster-whisper's own
+    ``decode_audio`` (``av.open(..., metadata_errors=...)``), so the pipeline
+    decodes with soundfile and hands the model a ready waveform.
+    """
+    project_dir = _make_assemble_project(tmp_path)
+    env = _subtitles_env(monkeypatch, project_dir, script=_script_two_scenes())
+    env.subtitles.render_subtitles(project_dir, settings=_settings())
+    model = env.created[0]
+    assert model.transcribe_calls
+    for audio, _kwargs in model.transcribe_calls:
+        assert isinstance(audio, np.ndarray)
+        assert not isinstance(audio, str)
+
+
+def test_assemble_graph_splits_concat_audio_for_ducking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BUG 2: the concat audio label must be split before double consumption."""
+    project_dir = _make_assemble_project(tmp_path)
+    env = _assemble_env(monkeypatch, project_dir)
+    env.assemble.render_final(project_dir)
+    cmd = env.ffmpeg.ffmpeg_calls[0]
+    graph = cmd[cmd.index("-filter_complex") + 1]
+    # [ca] feeds the sidechain detector and the mix: split it exactly once.
+    assert "[ca]asplit=2[ca_sc][ca_mix]" in graph
+    assert "[ca_sc][msc]sidechaincompress=" in graph
+    assert "[ca_mix][ducked]amix=inputs=2:duration=first:normalize=0[mixed]" in graph
+    # [ca] is defined once (concat output) and consumed once (asplit input);
+    # any extra occurrence would be a second consumer, which ffmpeg rejects.
+    assert graph.count("[ca]") == 2
+    assert "[ca][msc]sidechaincompress" not in graph
+    assert "[ca][ducked]amix" not in graph
+
+
+def test_assemble_silent_scene_audio_is_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BUG 3: silent-scene branches must be cut; anullsrc never ends by itself.
+
+    ``apad`` only inserts padding after the input reaches EOF, which the
+    infinite ``anullsrc`` source never does; the unbounded branch stalled the
+    whole filtergraph (ffmpeg pinned the CPU and grew past 19 GB RSS on a
+    3.7 s reel). ``atrim`` caps the silence at the scene duration instead.
+    """
+    project_dir = _make_assemble_project(tmp_path)
+    env = _assemble_env(monkeypatch, project_dir)
+    env.assemble.render_final(project_dir)
+    cmd = env.ffmpeg.ffmpeg_calls[0]
+    graph = cmd[cmd.index("-filter_complex") + 1]
+    assert graph.count("anullsrc=") == 2  # scenes 3 and 4 have no narration
+    assert re.search(r"anullsrc=r=48000:cl=mono,atrim=duration=[\d.]+,aformat=", graph)
+
+
+def test_escape_filter_path_escapes_filtergraph_specials() -> None:
+    """BUG 2 hardening: brackets, comma and semicolon must be escaped too."""
+    from studio.assemble import _escape_filter_path
+
+    raw = "/tmp/a[b],c;d:e'f\\g"
+    escaped = _escape_filter_path(Path(raw))
+    assert escaped == "/tmp/a\\[b\\]\\,c\\;d\\:e\\'f\\\\g"
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not in PATH")
+def test_assemble_filtergraph_accepted_by_real_ffmpeg(tmp_path: Path) -> None:
+    """BUG 2 end-to-end: real ffmpeg must accept the generated filtergraph.
+
+    Builds tiny real media, runs the full ``render_final`` (real ffprobe,
+    soundfile and ffmpeg) and would fail with the exact "Error binding
+    filtergraph" the GPU run hit while [ca] was consumed twice.
+    """
+    import subprocess
+
+    import soundfile as sf
+
+    from studio import assemble
+    from studio.comfy import load_manifest
+    from studio.subtitles import _render_ass
+
+    project_dir = _make_assemble_project(tmp_path)
+    # Replace the placeholder clips with tiny real videos (video-only).
+    for scene_id in (1, 2, 3, 4):
+        clip = project_dir / "02_clips" / f"scene_{scene_id:02d}.mp4"
+        result = subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=64x64:r=24:d=0.5",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                str(clip),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+    # Replace the placeholder wavs with 1 s of real silence at 48 kHz.
+    for scene_id in (1, 2):
+        wav = project_dir / "03_audio" / f"scene_{scene_id:02d}.wav"
+        sf.write(str(wav), np.zeros(48000, dtype=np.float32), 48000)
+    # Real production captions so the ass filter is exercised too.
+    captions = project_dir / "04_subtitles" / "captions.ass"
+    captions.write_text(
+        _render_ass(load_manifest(project_dir), "DejaVu Sans", []), encoding="utf-8"
+    )
+
+    settings = Settings(_env_file=None, assets_dir=tmp_path / "assets")
+    manifest = assemble.render_final(project_dir, settings=settings)
+
+    assert manifest.final_video_path == "05_output/draft.mp4"
+    assert (project_dir / "05_output" / "draft.mp4").is_file()
 
 
 # ---------------------------------------------------------------------------

@@ -193,9 +193,12 @@ def _build_graph(
                 f"aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=mono[a{index}]"
             )
         else:
+            # anullsrc is an infinite source and apad only pads after the
+            # input EOFs (which never happens), so cut the silence with
+            # atrim or this branch stalls the whole filtergraph forever.
             filters.append(
                 f"anullsrc=r={AUDIO_SAMPLE_RATE}:cl=mono,"
-                f"apad=whole_dur={item.eff_dur:.3f},"
+                f"atrim=duration={item.eff_dur:.3f},"
                 f"aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=mono[a{index}]"
             )
         video_labels.append(f"[v{index}]")
@@ -206,8 +209,13 @@ def _build_graph(
     )
     filters.append(f"{segments}concat=n={count}:v=1:a=1[cv][ca]")
     idx = _append_music_branch(inputs, filters, idx, total, music)
-    filters.append("[ca][msc]sidechaincompress=threshold=0.05:ratio=8:attack=20:release=400[ducked]")
-    filters.append("[ca][ducked]amix=inputs=2:duration=first:normalize=0[mixed]")
+    # The concatenated audio feeds both the sidechain detector and the final
+    # mix, so it must be split once: ffmpeg aborts on a label consumed twice.
+    filters.append("[ca]asplit=2[ca_sc][ca_mix]")
+    filters.append(
+        "[ca_sc][msc]sidechaincompress=threshold=0.05:ratio=8:attack=20:release=400[ducked]"
+    )
+    filters.append("[ca_mix][ducked]amix=inputs=2:duration=first:normalize=0[mixed]")
     filters.append("[mixed]loudnorm=I=-14:TP=-1.5:LRA=11[mixout]")
     captions = project_dir / CAPTIONS_SUBDIR / CAPTIONS_FILENAME
     video_out = "[cv]"
@@ -254,7 +262,10 @@ def _append_music_branch(
 def _escape_filter_path(path: Path) -> str:
     """Escape a path for use inside an ffmpeg filter argument."""
     text = str(path)
-    return text.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+    # Backslash first so the escapes added below are not re-escaped.
+    for char in ("\\", ":", "'", "[", "]", ",", ";"):
+        text = text.replace(char, "\\" + char)
+    return text
 
 
 def _encode(graph: str, inputs: list[str], video_out: str, output: Path) -> None:
