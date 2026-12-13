@@ -126,7 +126,7 @@ Test runner: `uv run pytest` (+ `uv run ruff check .`)
   localhost flow unchanged (existing S8 auth tests still green).
 
 - T9 — S13: flat TikTok v2 OAuth token/error parsing. Route: inline (user forbade
-  subagents). Status: done. Commit: (this commit).
+  subagents). Status: done. Commit: c74beb6.
   Risk: item 2 (OAuth token handling) — behavior fix for the real API; wrapped shape and
   dict-error paths unchanged (existing S8/S10/S12 tests stay green).
 
