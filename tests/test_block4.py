@@ -555,11 +555,13 @@ def test_upload_draft_single_chunk_flow(tmp_path: Path) -> None:
         calls.append((request.method, url))
         if "inbox/video/init" in url:
             init_bodies.append(json.loads(request.content))
+            # Real TikTok v2 answers a successful init with an "ok" error object,
+            # not null: {"error": {"code": "ok", "message": "OK"}}.
             return httpx.Response(
                 200,
                 json={
                     "data": {"publish_id": "pub_1", "upload_url": "https://up.example/x"},
-                    "error": None,
+                    "error": {"code": "ok", "message": "OK"},
                 },
             )
         if "status/fetch" in url:
@@ -1156,6 +1158,55 @@ def test_authenticate_flat_oauth_error_is_not_hidden(
         )
     assert exc_info.value.code == "invalid_grant"
     assert "Code has expired or was already used" in str(exc_info.value)
+
+
+# ---------------------------------------------------------------------------
+# S14 — Real TikTok init success shape: {"error": {"code": "ok", "message": "OK"}}
+# ---------------------------------------------------------------------------
+
+
+def test_decode_accepts_ok_and_success_codes_case_insensitive() -> None:
+    """TikTok answers 200 with {"error": {"code": "ok", "message": "OK"}} on success."""
+    from studio import tiktok
+
+    payload = {"data": {"publish_id": "p1"}, "error": {"code": "ok", "message": "OK"}}
+    decoded = tiktok._decode(httpx.Response(200, json=payload), tiktok.INIT_URL)
+    assert decoded == payload  # returned as-is, no exception raised
+
+    for code in ("OK", "Ok", "oK", "success", "SUCCESS", "Success"):
+        resp = httpx.Response(200, json={"error": {"code": code, "message": "fine"}})
+        assert tiktok._decode(resp, tiktok.INIT_URL)["error"]["code"] == code
+
+    # Flat string forms are legitimate too (and empty/None error stay quiet).
+    for flat in ("ok", "OK", "success", "Success"):
+        resp = httpx.Response(200, json={"error": flat})
+        assert tiktok._decode(resp, tiktok.INIT_URL)["error"] == flat
+    assert tiktok._decode(httpx.Response(200, json={"error": None}), tiktok.INIT_URL)
+    assert tiktok._decode(httpx.Response(200, json={"data": {}}), tiktok.INIT_URL)
+
+
+def test_decode_ok_code_still_raises_on_http_failure() -> None:
+    """An "ok" code does not excuse an HTTP >= 400 response."""
+    from studio import tiktok
+
+    resp = httpx.Response(400, json={"error": {"code": "ok", "message": "OK"}})
+    with pytest.raises(tiktok.TikTokAPIError) as exc_info:
+        tiktok._decode(resp, tiktok.INIT_URL)
+    assert exc_info.value.code == "ok"
+
+
+def test_decode_real_errors_still_raise() -> None:
+    """Regression guard: widening the success set never hides real errors (S13)."""
+    from studio import tiktok
+
+    with pytest.raises(tiktok.TikTokAPIError) as exc_info:
+        tiktok._decode(
+            httpx.Response(200, json={"error": {"code": "access_token_invalid", "message": "expired"}}),
+            tiktok.INIT_URL,
+        )
+    assert exc_info.value.code == "access_token_invalid"
+    with pytest.raises(tiktok.TikTokAPIError, match="access_denied"):
+        tiktok._decode(httpx.Response(200, json={"error": "access_denied"}), tiktok.TOKEN_URL)
 
 
 # ---------------------------------------------------------------------------

@@ -102,6 +102,19 @@ Test runner: `uv run pytest` (+ `uv run ruff check .`)
   `authenticate_tiktok` (stored 0600, `refresh_expires_at` kept), flat error on 400 and
   on 200, flat error end-to-end not hidden.
 
+- S14 (follow-up increment) — Real TikTok init success shape (verified against the live
+  API during `studio upload`): a successful `inbox/video/init` answers
+  `{"error": {"code": "ok", "message": "OK"}}`, not `"error": null`. `_decode` must treat
+  `"ok"` and `"success"` (case-insensitive) as legitimate success codes:
+  - `isinstance(error, str)`: error only if `error and error.lower() not in ("ok", "success")`.
+  - `isinstance(error, dict)`: error only if `response.status_code >= 400` or
+    `str(error.get("code") or "").lower() not in ("", "none", "ok", "success")`.
+  Previously `[ok]` was rejected (only `None`/`""`/`"success"` passed), so every real
+  upload died with `TikTok API error [ok]: OK` right after a successful init. Tests:
+  single-chunk upload flow now simulates the real init shape end-to-end; `_decode`
+  unit tests for dict/flat ok+success codes in mixed case, HTTP >= 400 still raising
+  despite an "ok" code, and real errors (S13) still raising.
+
 ## Tasks
 
 - T1 — S1+S2: schemas floor 1.2 s + Buzzy pacing prompt. Route: inline. Status: done. Commit: ff18ba0.
@@ -129,6 +142,11 @@ Test runner: `uv run pytest` (+ `uv run ruff check .`)
   subagents). Status: done. Commit: c74beb6.
   Risk: item 2 (OAuth token handling) — behavior fix for the real API; wrapped shape and
   dict-error paths unchanged (existing S8/S10/S12 tests stay green).
+
+- T10 — S14: `_decode` accepts real "ok"/"success" codes. Route: inline (user forbade
+  subagents). Status: done. Commit: (this commit).
+  Risk: item 2 (upload/error handling) — success-set widening only; real error codes,
+  flat OAuth errors (S13) and HTTP >= 400 failures keep raising (regression tests).
 
 ## Log
 
@@ -319,4 +337,19 @@ fusionar)."
   - `refresh_access_token_if_needed` shares both helpers -> refresh fixed too.
   - Test-first: RED observed (4 failures: 2x missing-tokens, 2x AttributeError path);
     gate after fix: `uv run pytest -q` 161/161 passed (157 + 4 new S13 tests);
+    `uv run ruff check .` all checks passed. Committed on `main`.
+
+- L6 (2026-12-13) — Follow-up increment: real init success shape (user report from live
+  `studio upload`):
+  - Bug: TikTok answered init with `{"error": {"code": "ok", "message": "OK"}}` and
+    `_decode` rejected any dict code outside `(None, "", "success")` -> every real
+    upload failed with `TikTok API error [ok]: OK` despite the API succeeding.
+  - Fix per user spec: case-insensitive `("ok", "success")` success set for both the
+    flat-string and dict error shapes; dict errors still raise on HTTP >= 400 or any
+    real code (now including the literal string "none" in the quiet set); restructured
+    as str/dict/else branches so a missing error object on HTTP >= 400 still raises with
+    the http_ code (behavior-preserving vs the old `(error or {})` fallback).
+  - Test-first: RED observed (`test_upload_draft_single_chunk_flow` reproduced the exact
+    production error `TikTok API error [ok]: OK`); gate after fix: `uv run pytest -q`
+    164/164 passed (161 + 3 new S14 tests, 1 updated to the real init shape);
     `uv run ruff check .` all checks passed. Committed on `main`.
