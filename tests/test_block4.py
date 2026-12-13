@@ -582,6 +582,11 @@ def test_upload_draft_single_chunk_flow(tmp_path: Path) -> None:
     assert result["hashtags"] == "#anime #darkfantasy #shibuya"
     assert result["cta_comment_question"] == "Who would win?"
     assert result["aigc_reminder"]
+    # Copy-paste-ready plain-text block for the TikTok upload form.
+    assert result["description_block"] == (
+        "Who survives Shibuya?\n\nA dark fantasy reel for the Block 4 suite.\n\n"
+        "Who would win?\n\n#anime #darkfantasy #shibuya"
+    )
     source_info = init_bodies[0]["source_info"]
     assert source_info["source"] == "FILE_UPLOAD"
     assert source_info["video_size"] == 200

@@ -653,3 +653,7 @@ def upload(
     table.add_row("CTA question", str(result["cta_comment_question"]))
     console.print(table)
     console.print(f"[yellow]{escape(str(result['aigc_reminder']))}[/yellow]")
+    # Plain-text, border-free block for one-click copy into the TikTok upload form.
+    console.print()
+    console.print("--- Copy & paste description ---")
+    console.print(escape(str(result["description_block"])))

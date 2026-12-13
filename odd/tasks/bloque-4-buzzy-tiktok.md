@@ -115,6 +115,13 @@ Test runner: `uv run pytest` (+ `uv run ruff check .`)
   unit tests for dict/flat ok+success codes in mixed case, HTTP >= 400 still raising
   despite an "ok" code, and real errors (S13) still raising.
 
+- S15 (follow-up increment) — Copy-paste-ready description block: `upload_draft()` gains a
+  `"description_block"` key combining in plain text with line breaks
+  `f"{manifest.hook_text_overlay}\n\n{manifest.caption}\n\n{manifest.cta_comment_question}\n\n{' '.join(manifest.hashtags)}"`.
+  The `studio upload` command prints that block in plain text (no borders, no table
+  characters) under a `--- Copy & paste description ---` line after the summary table, so
+  the user can copy it in one click into the TikTok upload form.
+
 ## Tasks
 
 - T1 — S1+S2: schemas floor 1.2 s + Buzzy pacing prompt. Route: inline. Status: done. Commit: ff18ba0.
@@ -147,6 +154,11 @@ Test runner: `uv run pytest` (+ `uv run ruff check .`)
   subagents). Status: done. Commit: 2b316ba.
   Risk: item 2 (upload/error handling) — success-set widening only; real error codes,
   flat OAuth errors (S13) and HTTP >= 400 failures keep raising (regression tests).
+
+- T11 — S15: `description_block` in upload_draft + plain-text CLI print. Route: inline
+  (user forbade subagents). Status: done. Commit: (this commit).
+  Risk: none — purely additive (new dict key + extra console prints); existing keys,
+  MCP upload_draft tool and upload flows untouched.
 
 ## Log
 
@@ -352,4 +364,14 @@ fusionar)."
   - Test-first: RED observed (`test_upload_draft_single_chunk_flow` reproduced the exact
     production error `TikTok API error [ok]: OK`); gate after fix: `uv run pytest -q`
     164/164 passed (161 + 3 new S14 tests, 1 updated to the real init shape);
+    `uv run ruff check .` all checks passed. Committed on `main`.
+
+- L7 (2026-12-13) — Follow-up increment: copy-paste description block (user request):
+  - `upload_draft()` return dict gains `"description_block"` (hook overlay + caption + CTA
+    + hashtags joined with blank lines, user's exact f-string); `studio upload` prints it
+    after the summary table and the AIGC reminder under `--- Copy & paste description ---`
+    as plain escaped text (rich `escape`, no markup/borders) so it copies cleanly.
+  - Test-first: assertion added to `test_upload_draft_single_chunk_flow` (RED: KeyError
+    'description_block' with the exact expected 4-part string); gate after fix:
+    `uv run pytest -q` 164/164 passed (assertion inside existing test, no new test fn);
     `uv run ruff check .` all checks passed. Committed on `main`.

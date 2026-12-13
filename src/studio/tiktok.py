@@ -390,6 +390,10 @@ def upload_draft(
         "caption": manifest.caption,
         "hashtags": " ".join(manifest.hashtags),
         "cta_comment_question": manifest.cta_comment_question,
+        "description_block": (
+            f"{manifest.hook_text_overlay}\n\n{manifest.caption}\n\n"
+            f"{manifest.cta_comment_question}\n\n{' '.join(manifest.hashtags)}"
+        ),
         "aigc_reminder": AIGC_REMINDER,
     }
 
