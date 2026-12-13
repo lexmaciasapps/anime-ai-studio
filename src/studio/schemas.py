@@ -51,9 +51,12 @@ class Scene(BaseModel):
 
     scene_id: int = Field(ge=1, description="Sequential scene number, starting at 1.")
     duration_sec: float = Field(
-        ge=1.5,
+        ge=1.2,
         le=6.0,
-        description="Shot duration in seconds (kept short for TikTok retention).",
+        description=(
+            "Shot duration in seconds (Buzzy AI fast pacing: 1.5-2.8s sweet spot; "
+            "kept short for TikTok retention)."
+        ),
     )
     narration_text: str = Field(
         default="",

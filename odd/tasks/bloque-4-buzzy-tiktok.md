@@ -1,0 +1,222 @@
+# Bloque 4 — Buzzy AI look/sound, CPU HQ encode, Bloque 3 follow-ups, official TikTok draft upload
+
+Objective: finish anime-ai-studio with Buzzy-AI-style viral pacing and sound design (fast scene rhythm, cut SFX,
+better-placed subtitles), CPU-first maximum-sharpness H.264 for the Ryzen 9950X3D, the two Bloque 3 follow-up
+fixes (orphan subtitle blocks, unguarded ratio division) plus the MCP VRAM-leak fix, and an official TikTok
+Content Posting API v2 integration that uploads drafts to the user's inbox (publishing stays a human decision).
+Branch: feat/block4-buzzy-tiktok | Delivery: ask-on-risk (local work-unit commits; push/PR = user decision) |
+Test runner: `uv run pytest` (+ `uv run ruff check .`)
+
+## Specs
+
+- S1 — `src/studio/schemas.py` Buzzy floor: in `Scene`, `duration_sec` minimum moves from `1.5` to `1.2`
+  (verbatim: "ajusta el mínimo de `duration_sec` de `1.5` a `1.2` segundos (manteniendo máximo `6.0`s, y
+  manteniendo total `15.0`–`95.0`s para retrocompatibilidad con proyectos anteriores)").
+- S2 — `src/studio/prompts.py` Buzzy rhythm in `DIRECTOR_SYSTEM_PROMPT` (verbatim targets):
+  - "Para un video de 25–30 segundos, genera **entre 10 y 14 escenas dinámicas** de **`1.5` a `2.8` segundos**
+    cada una (en vez de 6–7 escenas largas)."
+  - "`narration_text` debe ser corto y punzante (**máximo 7 a 10 palabras por escena** que tenga voz, dejando
+    1–2 escenas clave de puro impacto visual/SFX sin voz)."
+  - "PROHIBICIÓN DE LABIOS EN VOZ EN OFF: en `motion_prompt`, indica explícitamente
+    `"mouth closed, no talking, subtle natural breathing and eye movement only"` cuando la escena tiene
+    narrador en off."
+- S3 — `src/studio/subtitles.py` Buzzy finish + follow-up `R3-block-words-can-emit-single-word-blocks`:
+  - Hook: `MarginV=210`, `Fontsize=64`, clean background/border (no shadow).
+  - Captions: `Fontsize=76`, bold with thick border (MAYÚSCULAS o negrita — chosen: bold, keeps word text).
+  - Orphan tail: a trailing single-word block is merged into the previous block when it fits
+    (`len(prev) < MAX_BLOCK_WORDS`), otherwise the tail is rebalanced (4+1 -> 3+2); never emit a lonely
+    1-word block when it can be grouped.
+- S4 — `src/studio/assemble.py` follow-up `R3-unguarded-ratio-division`: validate `clip_dur > 0.05` and raise
+  a clear `RuntimeError` for corrupt/zero-length clips (verbatim: "valida que `clip_dur > 0.05` (lanza
+  `RuntimeError` claro si un clip viene corrupto o de duración 0)").
+- S5 — `src/studio/assemble.py` transitions + SFX, with 100% exact `.ass` sync. Chosen option (verbatim
+  rationale): "agrega un breve micro-flash/whoosh en los cortes sin alterar la duración total para mantener
+  sincronía matemática perfecta con `captions.ass`" — clean hard cuts (NO `xfade` overlap, which would shift
+  every later subtitle by 0.15 s per cut), a subtle whoosh starting `CUT_WHOOSH_LEAD` before every scene
+  boundary, and a sub-bass impact on scenes marked impact/climax (keyword in `sfx_cue`/`motion_prompt`) or
+  without narration. `assets/sfx/whoosh.*` / `assets/sfx/impact.*` (.wav/.mp3) override the generated SFX.
+  SFX are mixed before `loudnorm=I=-14:TP=-1.5:LRA=11` so everything stays under -14 LUFS.
+- S6 — `src/studio/assemble.py` CPU quality: default encode `libx264 -preset slow -crf 16 -pix_fmt yuv420p`
+  (Ryzen 9950X3D, verbatim: "`libx264 -preset slow -crf 16 -pix_fmt yuv420p`"); `--fast-nvenc` flag on
+  `render_final` / `studio assemble` / `studio build` selects `h264_nvenc` (with libx264 fallback).
+- S7 — Config/secrets: `config.py` + `.env.example` get `TIKTOK_CLIENT_KEY: str = ""`,
+  `TIKTOK_CLIENT_SECRET: str = ""`, `TIKTOK_REDIRECT_URI: str = "http://127.0.0.1:8765/callback"`,
+  `TIKTOK_TOKEN_FILE: Path = Path(".tiktok_token.json")`; `.gitignore` includes `.tiktok_token.json`
+  (verbatim: "Asegúrate de que `.gitignore` incluya `.tiktok_token.json` para jamás subir tokens a GitHub").
+- S8 — `src/studio/tiktok.py` (httpx only, injectable client for tests): TikTok Content Posting API v2 draft
+  mode — `build_auth_url()` + `authenticate_tiktok()` (local HTTP callback on the redirect URI, scope
+  `video.upload`, code exchange `grant_type=authorization_code` at `POST https://open.tiktokapis.com/v2/oauth/token/`,
+  token persisted to `settings.tiktok_token_file`), `refresh_access_token_if_needed()`
+  (`grant_type=refresh_token` when expired), `upload_draft(project_dir, video_path=None)`: resolve
+  `05_output/draft.mp4` or `manifest.final_video_path`; chunk plan (single chunk <= 64 MB, else 10 MB chunks);
+  `POST .../v2/post/publish/inbox/video/init/` with `{"source_info": {"source": "FILE_UPLOAD", "video_size": ...,
+  "chunk_size": ..., "total_chunk_count": ...}}`; PUT chunks to `upload_url` with `Content-Range` +
+  `Content-Type: video/mp4`; poll `POST .../v2/post/publish/status/fetch/` until `SEND_TO_USER_INBOX` (or a
+  clear timeout); return `publish_id`, `status`, and paste-ready text (`title`, `caption`, `hashtags`,
+  `cta_comment_question`, AIGC-switch reminder). API/HTTP errors raise typed `TikTokAPIError`/`TikTokAuthError`.
+- S9 — `src/studio/mcp_server.py`: `render_episode` wrapped so `free_comfyui(settings=settings)` runs in
+  `finally` even when rendering throws (verbatim: "envuelve la ejecución de `render_episode` en un bloque
+  `try ... finally: free_comfyui(settings=settings)`"); new `upload_draft` tool validating the project and the
+  optional video path inside `projects/`.
+- S10 — `src/studio/cli.py` + `AGENTS.md`: `studio auth-tiktok` (OAuth2 browser flow, local token),
+  `studio upload <project_dir> [--video PATH]` (rich output: title, caption, hashtags, CTA, AIGC reminder),
+  `--fast-nvenc` on `assemble`/`build`; AGENTS.md documents Bloque 4 (commands, config, security: official API
+  drafts only, publishing remains manual, tokens never committed).
+- S11 — `tests/test_block4.py` (mocks: `httpx.MockTransport`, `subprocess`, webbrowser/server): Scene 1.2 s
+  accepted / below rejected; prompt pins 10–14 scenes, 1.5–2.8 s, 7–10 words, the exact
+  "mouth closed, no talking, subtle natural breathing and eye movement only" string; Hook MarginV=210/size 64,
+  Captions size 76 bold; orphan grouping (merge + rebalance); zero-duration clip rejected; SFX/transition
+  presence without breaking duration sync with `subtitles.py`; libx264 HQ default vs `--fast-nvenc`; MCP
+  `finally` free + `upload_draft` registered; TikTok OAuth URL scope, refresh of expired token, full
+  init -> PUT chunks -> status/fetch sequence and API error handling. Full suite green + ruff clean.
+  `tests/test_block3.py` assertions that Bloque 4 intentionally changes (hook MarginV 360->210, NVENC-first
+  default, nvenc fallback) are updated in the same commits.
+
+## Tasks
+
+- T1 — S1+S2: schemas floor 1.2 s + Buzzy pacing prompt. Route: inline. Status: done. Commit: (pending).
+  Risk: none (constraint loosened only; old manifests stay valid; prompt strings additive).
+- T2 — S3: subtitles styles + orphan absorption. Route: inline. Status: done. Commit: (pending).
+  Risk: none (visual style + pure grouping function, fully unit-tested).
+- T3 — S4+S5+S6: clip guard, cut SFX with exact sync, x264 HQ default + fast_nvenc. Route: inline.
+  Status: done. Commit: (pending). Risk: none (shared assembly path, but covered by focused + real-ffmpeg tests).
+- T4 — S7+S8: TikTok config/secrets + `tiktok.py`. Route: inline. Status: done. Commit: (pending).
+  Risk: item 2 (OAuth credentials + token file handling). Verification trigger fired -> independent audit at
+  feature end; DEVIATION: user explicitly forbade subagents ("NO delegues a subagentes"), so the audit runs
+  inline with fresh eyes (typed errors, token file chmod 0600 + gitignored, no token in logs/outputs).
+- T5 — S9: MCP `finally` fix + `upload_draft` tool. Route: inline. Status: done. Commit: (pending).
+  Risk: none (error-path hardening + additive tool).
+- T6 — S10: CLI commands + AGENTS.md. Route: inline. Status: done. Commit: (pending). Risk: none (additive).
+- T7 — S11: `tests/test_block4.py` + test_block3 updates + full green (pytest + ruff). Route: inline.
+  Status: done. Commit: (pending). Risk: none.
+
+## Log
+
+- L1 (2026-12-13) — original request (verbatim):
+
+"Haz todo este trabajo tú mismo inline como agente principal (NO delegues a subagentes ni lances revisiones
+paralelas).
+
+Vamos a construir el Bloque 4 (final) de `anime-ai-studio`: acabado visual/sonoro estilo Buzzy AI (ritmo rápido
+de más escenas, transiciones, SFX de corte, subtítulos mejor posicionados), aprovechamiento del CPU Ryzen
+9950X3D para máxima nitidez H.264, corrección de los follow-ups del Bloque 3, e integración oficial con la API
+de TikTok (modo Borrador `video.upload`).
+
+PASO 0 OBLIGATORIO (INSPECCIÓN ANTES DE PROGRAMAR):
+Lee `AGENTS.md`, `pyproject.toml`, `.env.example`, `src/studio/config.py`, `src/studio/schemas.py`,
+`src/studio/prompts.py`, `src/studio/director.py`, `src/studio/subtitles.py`, `src/studio/assemble.py`,
+`src/studio/mcp_server.py`, `src/studio/cli.py` y `tests/test_block3.py`. (NO leas `.env`).
+
+ALCANCE ESTRICTO DEL BLOQUE 4:
+
+1. Ritmo Buzzy AI en `src/studio/schemas.py` y `src/studio/prompts.py`:
+- En `Scene` (`schemas.py`): ajusta el mínimo de `duration_sec` de `1.5` a `1.2` segundos (manteniendo máximo
+  `6.0`s, y manteniendo total `15.0`–`95.0`s para retrocompatibilidad con proyectos anteriores).
+- En `prompts.py`:
+  - Actualiza `DIRECTOR_SYSTEM_PROMPT` para lograr ritmo viral rápido tipo Buzzy AI:
+    - Para un video de 25–30 segundos, genera **entre 10 y 14 escenas dinámicas** de **`1.5` a `2.8` segundos**
+      cada una (en vez de 6–7 escenas largas).
+    - `narration_text` debe ser corto y punzante (**máximo 7 a 10 palabras por escena** que tenga voz, dejando
+      1–2 escenas clave de puro impacto visual/SFX sin voz) para que la locución quepa dentro de los 2–3s del
+      clip sin tener que ralentizar/estirar el video.
+    - PROHIBICIÓN DE LABIOS EN VOZ EN OFF: en `motion_prompt`, indica explícitamente `"mouth closed, no
+      talking, subtle natural breathing and eye movement only"` cuando la escena tiene narrador en off, para
+      que los personajes no abran la boca ni sonrían raro al final del clip.
+
+2. Acabado Buzzy AI + CPU Ryzen 9950X3D + Follow-ups en `subtitles.py`, `assemble.py` y `mcp_server.py`:
+- En `src/studio/subtitles.py`:
+  - Sube el texto `Hook` superior a `MarginV=210` (con `Fontsize=64` y fondo/borde limpio) para que quede
+    encima del rostro/pelo del personaje sin taparle la cabeza.
+  - Aumenta el impacto de `Captions` (`Fontsize=76`, texto en MAYÚSCULAS o negrita con borde grueso) y corrige
+    el follow-up `R3-block-words-can-emit-single-word-blocks`: si al final queda una sola palabra huérfana y el
+    bloque previo tiene `< MAX_BLOCK_WORDS` (o fusionando si es un bloque corto cercano), evita emitir bloques
+    sueltos de 1 sola palabra cuando sea posible agruparla con el bloque anterior sin superar
+    `MAX_BLOCK_WORDS` (o ajustando el reparto de la cola).
+- En `src/studio/assemble.py`:
+  - Corrige el follow-up `R3-unguarded-ratio-division`: valida que `clip_dur > 0.05` (lanza `RuntimeError`
+    claro si un clip viene corrupto o de duración 0).
+  - Transiciones fluidas estilo Buzzy AI: entre clips consecutivos usa `xfade=transition=fade:duration=0.15`
+    (o `fadeblack`/`wipeleft` configurables, ajustando correctamente los offsets acumulados de video y
+    `acrossfade` o audio alineado al nuevo total, o cortes limpios sin desfasar subtítulos — IMPORTANTE:
+    `subtitles.py` y `assemble.py` DEBEN compartir exactamente la misma fórmula de offset/duración
+    considerando los `0.15s` de traslape si usas `xfade`, o bien agrega un breve micro-flash/whoosh en los
+    cortes sin alterar la duración total para mantener sincronía matemática perfecta con `captions.ass`).
+    Elige la opción que garantice **sincronía 100% exacta** entre subtítulos `.ass` y clips.
+  - SFX automáticos en cada corte: genera con FFmpeg (o lee de `assets/sfx/` si existen archivos `.wav`/`.mp3`)
+    un sutil `whoosh` de transición justo en cada cambio de escena y un golpe grave (`sub-bass impact`) en
+    escenas marcadas con impacto/clímax o sin narración, mezclados limpiamente por debajo del `-14 LUFS`.
+  - Calidad CPU Ryzen 9950X3D (`--hq` / default): agrega soporte para codificar por defecto con
+    **`libx264 -preset slow -crf 16 -pix_fmt yuv420p`** (que aprovecha tus 16 núcleos/32 hilos en pocos
+    segundos dando máxima nitidez contra la compresión de TikTok), y deja una bandera `--fast-nvenc` en
+    `render_final` / `studio assemble` por si se prefiere `h264_nvenc`.
+- En `src/studio/mcp_server.py`:
+  - Corrige el follow-up de Bloque 3: envuelve la ejecución de `render_episode` en un bloque
+    `try ... finally: free_comfyui(settings=settings)` para liberar siempre la VRAM incluso si falla a mitad
+    del render.
+
+3. Subida Oficial a Borradores de TikTok (`src/studio/tiktok.py`):
+- Lee configuraciones desde `config.py` / `.env.example`:
+  - `TIKTOK_CLIENT_KEY: str = ""`
+  - `TIKTOK_CLIENT_SECRET: str = ""`
+  - `TIKTOK_REDIRECT_URI: str = "http://127.0.0.1:8765/callback"`
+  - `TIKTOK_TOKEN_FILE: Path = Path(".tiktok_token.json")`
+- Asegúrate de que `.gitignore` incluya `.tiktok_token.json` para jamás subir tokens a GitHub.
+- Implementa en `src/studio/tiktok.py` usando `httpx` (sin dependencias pesadas extra) la **TikTok Content
+  Posting API v2 (Modo Borrador / `video.upload`)**:
+  - `build_auth_url()` y flujo OAuth2 local (`authenticate_tiktok()`): abre servidor HTTP temporal en
+    `127.0.0.1:8765/callback`, genera URL `https://www.tiktok.com/v2/auth/authorize/` con scope `video.upload`,
+    espera el `code` tras autorizar en navegador, intercambia en `POST
+    https://open.tiktokapis.com/v2/oauth/token/` (`grant_type=authorization_code`) y guarda `access_token` +
+    `refresh_token` + expiración en `settings.tiktok_token_file`.
+  - `refresh_access_token_if_needed()`: refresca automáticamente con `grant_type=refresh_token` si expiró.
+  - `upload_draft(project_dir: Path, video_path: Path | None = None)`:
+    1. Toma `05_output/draft.mp4` (o `final_video_path`).
+    2. Calcula tamaño en bytes y divide en chunks válidos según la API de TikTok (ej. chunk único si <= 64 MB,
+       o chunks de 10 MB si es mayor).
+    3. Llama a `POST https://open.tiktokapis.com/v2/post/publish/inbox/video/init/` con
+       `{"source_info": {"source": "FILE_UPLOAD", "video_size": ..., "chunk_size": ...,
+       "total_chunk_count": ...}}` y header `Authorization: Bearer ...`.
+    4. Sube los chunks vía `PUT` al `upload_url` devuelto con `Content-Range` y `Content-Type: video/mp4`.
+    5. Consulta estado vía `POST https://open.tiktokapis.com/v2/post/publish/status/fetch/` hasta confirmar
+       `SEND_TO_USER_INBOX` / éxito (o timeout claro), y devuelve dict con `publish_id`, `status` y el texto
+       listo para pegar en TikTok (`title`, `caption`, `hashtags`, `cta_comment_question`, recordatorio de
+       activar `is_aigc`).
+
+4. `src/studio/cli.py`, `src/studio/mcp_server.py` y `AGENTS.md`:
+- Agrega en `cli.py`:
+  - `studio auth-tiktok`: inicia flujo OAuth2 en navegador y guarda el token local.
+  - `studio upload <project_dir> [--video PATH]`: sube el `.mp4` a la bandeja de borradores de TikTok e imprime
+    con `rich` el título, caption, hashtags y recordatorio del switch `Contenido generado por IA`.
+- En `studio assemble` y `studio build`: agrega flag `--fast-nvenc` (default CPU `libx264` HQ).
+- Agrega la herramienta `upload_draft` en `src/studio/mcp_server.py` (validando ruta dentro de `projects/`) y
+  actualiza `AGENTS.md` con las instrucciones del Bloque 4.
+
+5. `tests/test_block4.py` y Verificación:
+- Pruebas unitarias con `pytest` (mocks de `httpx`, `subprocess` y webbrowser/server):
+  - `Scene` permitiendo `1.2s` y `prompts.py` exigiendo ritmo rápido (10–14 escenas, `1.5`–`2.8`s, sin
+    movimiento de labios en voz en off).
+  - `subtitles.py`: `Hook` en `MarginV=210`, agrupación evitando 1 sola palabra huérfana cuando cabe en bloque
+    previo.
+  - `assemble.py`: rechazo de clip de duración 0, presencia de pistas SFX/transición sin romper sincronía de
+    duración con `subtitles.py`, comando CPU `libx264` por defecto vs `--fast-nvenc`.
+  - `mcp_server.py`: `free_comfyui` llamado en bloque `finally` incluso si `render` lanza excepción, y
+    herramienta `upload_draft` registrada.
+  - `tiktok.py`: generación de URL OAuth2 con scope `video.upload`, refresh de token expirado, secuencia
+    completa `inbox/video/init` -> `PUT` chunks -> `status/fetch` con `httpx.MockTransport` y manejo de error
+    de API.
+- Ejecuta:
+  1. `uv sync`
+  2. `uv run pytest -v`
+  3. `uv run ruff check .`
+Corrige todo hasta quedar 100% en verde y deja los commits limpios en `main` (o en rama limpia lista para
+fusionar)."
+
+- L2 (2026-12-13) — Decisions:
+  - Transition strategy: clean cuts + whoosh/impact SFX chosen over `xfade` because xfade's 0.15 s overlap
+    shortens the total and would desync `captions.ass` (offsets = sum of `plan_scenes` effective durations)
+    unless subtitles and assembly share a new overlap formula; the user's spec explicitly allows the
+    no-duration-change option and demands 100% exact sync.
+  - Captions impact via BOLD (not uppercase) to keep the existing karaoke word-text contract intact.
+  - SFX generated inline as lavfi sources (no extra ffmpeg processes, no cache files); `assets/sfx/`
+    whoosh/impact files override them.
+  - Feature doc mirrored to engram topic `odd/bloque-4-buzzy-tiktok/tasks` (capture_prompt=false).
