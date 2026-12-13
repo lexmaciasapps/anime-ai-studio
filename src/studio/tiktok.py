@@ -422,7 +422,9 @@ def _exchange_code(
 
 
 def _token_payload_to_record(payload: dict[str, Any]) -> dict[str, Any]:
-    data = payload.get("data") or {}
+    # Real TikTok v2 OAuth returns the token JSON flat at the root; the wrapped
+    # {"data": {...}} shape stays supported for backward compatibility.
+    data = payload["data"] if isinstance(payload.get("data"), dict) else payload
     missing = [key for key in ("access_token", "refresh_token") if not data.get(key)]
     if missing:
         msg = f"TikTok token response missing: {', '.join(missing)}"
@@ -491,6 +493,13 @@ def _decode(response: httpx.Response, url: str) -> dict[str, Any]:
         msg = f"TikTok returned an unexpected payload from {url}"
         raise TikTokAPIError(msg, code=f"http_{response.status_code}")
     error = payload.get("error")
+    if isinstance(error, str) and error and error != "success":
+        # OAuth2 v2 endpoints report flat errors — {"error": "invalid_grant",
+        # "error_description": "..."} with `error` as a string, never a dict.
+        # Surface the real reason instead of hiding it behind a generic failure.
+        description = str(payload.get("error_description") or error)
+        msg = f"TikTok API error [{error}]: {description}"
+        raise TikTokAPIError(msg, code=error)
     if response.status_code >= 400 or (isinstance(error, dict) and error.get("code") not in (None, "", "success")):
         code = str((error or {}).get("code") or f"http_{response.status_code}")
         message = str((error or {}).get("message") or response.reason_phrase or "unknown error")

@@ -1045,6 +1045,120 @@ def test_authenticate_https_without_prompt_fn_raises(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# S13 — Real TikTok v2 OAuth response shapes (flat JSON tokens, flat errors)
+# ---------------------------------------------------------------------------
+
+
+def test_token_payload_to_record_accepts_flat_and_wrapped() -> None:
+    """Real TikTok v2 returns the token JSON flat; the wrapped form stays supported."""
+    from studio import tiktok
+
+    flat = {
+        "access_token": "FLAT_A",
+        "refresh_token": "FLAT_R",
+        "expires_in": 86400,
+        "open_id": "flat_oid",
+        "scope": "video.upload",
+    }
+    record = tiktok._token_payload_to_record(flat)
+    assert record["access_token"] == "FLAT_A"
+    assert record["refresh_token"] == "FLAT_R"
+    assert record["open_id"] == "flat_oid"
+
+    wrapped = {
+        "data": {"access_token": "WRAPPED_A", "refresh_token": "WRAPPED_R"},
+        "error": None,
+    }
+    assert tiktok._token_payload_to_record(wrapped)["access_token"] == "WRAPPED_A"
+
+
+def test_authenticate_accepts_flat_token_response(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """End-to-end: the real flat token JSON is exchanged and stored without "data"."""
+    from studio import tiktok
+
+    monkeypatch.setattr(webbrowser, "open", lambda url: True)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "access_token": "FLAT_A",
+                "refresh_token": "FLAT_R",
+                "expires_in": 86400,
+                "open_id": "flat_oid",
+                "scope": "video.upload",
+                "refresh_expires_in": 15552000,
+            },
+        )
+
+    settings = _https_settings(tmp_path)
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    record = tiktok.authenticate_tiktok(
+        settings,
+        client=client,
+        open_browser=True,
+        prompt_redirect_fn=lambda state: f"{WEB_REDIRECT_URI}?code=FLATCODE&state={state}",
+    )
+    assert record["access_token"] == "FLAT_A"
+    assert record["refresh_token"] == "FLAT_R"
+    assert record["open_id"] == "flat_oid"
+    assert "refresh_expires_at" in record
+    saved = json.loads(settings.tiktok_token_file.read_text(encoding="utf-8"))
+    assert saved["access_token"] == "FLAT_A"
+
+
+def test_decode_flat_oauth_error_raises_with_description() -> None:
+    """OAuth2 v2 errors are flat strings; the real reason must always surface."""
+    from studio import tiktok
+
+    response = httpx.Response(
+        400, json={"error": "invalid_grant", "error_description": "Code has expired"}
+    )
+    with pytest.raises(tiktok.TikTokAPIError) as exc_info:
+        tiktok._decode(response, tiktok.TOKEN_URL)
+    assert exc_info.value.code == "invalid_grant"
+    assert "Code has expired" in str(exc_info.value)
+
+    # Even a 200 with a flat error must not pass silently.
+    ok_status = httpx.Response(
+        200, json={"error": "invalid_request", "error_description": "bad request"}
+    )
+    with pytest.raises(tiktok.TikTokAPIError, match="invalid_request"):
+        tiktok._decode(ok_status, tiktok.TOKEN_URL)
+
+
+def test_authenticate_flat_oauth_error_is_not_hidden(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from studio import tiktok
+
+    monkeypatch.setattr(webbrowser, "open", lambda url: True)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": "invalid_grant",
+                "error_description": "Code has expired or was already used",
+            },
+        )
+
+    settings = _https_settings(tmp_path)
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    with pytest.raises(tiktok.TikTokAPIError) as exc_info:
+        tiktok.authenticate_tiktok(
+            settings,
+            client=client,
+            open_browser=False,
+            prompt_redirect_fn=lambda state: f"{WEB_REDIRECT_URI}?code=EXPIRED&state={state}",
+        )
+    assert exc_info.value.code == "invalid_grant"
+    assert "Code has expired or was already used" in str(exc_info.value)
+
+
+# ---------------------------------------------------------------------------
 # S9 — CLI: auth-tiktok / upload commands and --fast-nvenc flags
 # ---------------------------------------------------------------------------
 

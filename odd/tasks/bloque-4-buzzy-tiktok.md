@@ -89,6 +89,19 @@ Test runner: `uv run pytest` (+ `uv run ruff check .`)
   (tokens stored 0600, no verifier by default), PKCE on (challenge == hex SHA-256 of the
   verifier sent in the exchange), state mismatch via prompt, https without prompt_fn.
 
+- S13 (follow-up increment) — Real TikTok v2 OAuth response shapes (verified against the
+  live API): `POST /v2/oauth/token/` returns the token JSON flat at the root
+  (`{"access_token": ..., "refresh_token": ..., "expires_in": ..., "open_id": ...}`), NOT
+  wrapped in `"data"`; OAuth2 v2 errors are flat too
+  (`{"error": "invalid_grant", "error_description": "..."}` with `error` as a string).
+  `_token_payload_to_record` accepts both shapes
+  (`data = payload["data"] if isinstance(payload.get("data"), dict) else payload`);
+  `_decode` raises `TikTokAPIError(code=<error>)` with `error_description or error` when
+  `error` is a string (even on HTTP 200), so real TikTok errors are never hidden.
+  Tests: flat+wrapped `_token_payload_to_record`, end-to-end flat token through
+  `authenticate_tiktok` (stored 0600, `refresh_expires_at` kept), flat error on 400 and
+  on 200, flat error end-to-end not hidden.
+
 ## Tasks
 
 - T1 — S1+S2: schemas floor 1.2 s + Buzzy pacing prompt. Route: inline. Status: done. Commit: ff18ba0.
@@ -111,6 +124,11 @@ Test runner: `uv run pytest` (+ `uv run ruff check .`)
   (user forbade subagents/parallel reviews). Status: done. Commit: 393b5e1.
   Risk: item 2 (OAuth flow). Verification: inline fresh-eyes audit + 10 new tests;
   localhost flow unchanged (existing S8 auth tests still green).
+
+- T9 — S13: flat TikTok v2 OAuth token/error parsing. Route: inline (user forbade
+  subagents). Status: done. Commit: (this commit).
+  Risk: item 2 (OAuth token handling) — behavior fix for the real API; wrapped shape and
+  dict-error paths unchanged (existing S8/S10/S12 tests stay green).
 
 ## Log
 
@@ -286,3 +304,19 @@ fusionar)."
     all checks passed; `studio auth-tiktok --help` renders the new docstring.
   - Branch state: `main` already contained Bloque 4 (`cfe40f3`); this increment commits
     directly on `main` as requested. Push remains a user decision.
+
+- L5 (2026-12-13) — Follow-up increment: real TikTok v2 OAuth shapes (user report from
+  live API testing):
+  - Bug 1: `_token_payload_to_record` only understood `{"data": {...}}`; the real v2 token
+    endpoint returns flat JSON -> "TikTok token response missing" on every real auth.
+  - Bug 2: `_decode` only understood dict errors; a flat string error crashed with
+    `AttributeError` on HTTP >= 400 (`"invalid_grant".get(...)`) and passed silently on
+    HTTP < 400, hiding the real reason behind the generic missing-tokens error.
+  - Fix: shape-agnostic `_token_payload_to_record` per user spec; `_decode` string-error
+    branch raising `TikTokAPIError(code=error)` with `error_description or error`
+    (chose TikTokAPIError over TikTokAuthError: `_decode` is endpoint-agnostic and the
+    CLI catches the `TikTokError` base either way; user allowed both).
+  - `refresh_access_token_if_needed` shares both helpers -> refresh fixed too.
+  - Test-first: RED observed (4 failures: 2x missing-tokens, 2x AttributeError path);
+    gate after fix: `uv run pytest -q` 161/161 passed (157 + 4 new S13 tests);
+    `uv run ruff check .` all checks passed. Committed on `main`.
