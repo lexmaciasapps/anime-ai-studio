@@ -8,6 +8,7 @@ ComfyUI health check, which must be explicit before any render work.
 
 from __future__ import annotations
 
+import time
 import warnings
 
 import httpx
@@ -15,6 +16,10 @@ import httpx
 from studio.config import Settings, get_settings
 
 _DEFAULT_TIMEOUT = httpx.Timeout(15.0, connect=5.0)
+# After a successful /unload, wait this long so the CUDA driver can fully release
+# Strata's VRAM buffers before ComfyUI allocates its own models (avoids the OOM
+# race when Strata wakes up while ComfyUI is still allocating).
+_DEFAULT_SETTLE_SEC = 1.5
 
 
 def _client(client: httpx.Client | None) -> tuple[httpx.Client, bool]:
@@ -25,13 +30,20 @@ def _client(client: httpx.Client | None) -> tuple[httpx.Client, bool]:
 
 
 def unload_strata(
-    *, settings: Settings | None = None, client: httpx.Client | None = None
+    *,
+    settings: Settings | None = None,
+    client: httpx.Client | None = None,
+    settle_sec: float = _DEFAULT_SETTLE_SEC,
 ) -> bool:
     """Ask Strata to free its VRAM: ``POST {llm_base_url}/unload`` with body ``{}``.
 
     Sends ``Authorization: Bearer {llm_api_key}`` and ``Content-Type: application/json``.
     Returns ``True`` on success. If Strata does not answer or is off, warns and returns
     ``False`` without breaking the flow (ComfyUI can still run, possibly sharing VRAM).
+
+    After a successful unload, sleeps ``settle_sec`` seconds so the CUDA driver can fully
+    release Strata's buffers before ComfyUI allocates VRAM (otherwise ComfyUI can OOM while
+    Strata's weights are still being freed). Tests inject ``settle_sec=0`` to skip the pause.
     """
     settings = settings or get_settings()
     client, owns = _client(client)
@@ -43,6 +55,8 @@ def unload_strata(
     try:
         response = client.post(url, json={}, headers=headers)
         response.raise_for_status()
+        if settle_sec > 0:
+            time.sleep(settle_sec)
         return True
     except (httpx.HTTPError, OSError) as exc:
         warnings.warn(

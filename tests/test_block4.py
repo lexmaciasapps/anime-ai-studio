@@ -475,6 +475,81 @@ def test_mcp_render_episode_frees_vram_on_failure(
 
 
 # ---------------------------------------------------------------------------
+# VRAM handshake: unload_strata settle pause (Strata/ComfyUI OOM race)
+# ---------------------------------------------------------------------------
+
+
+def test_unload_strata_settle_sec_defaults_to_1_5() -> None:
+    import inspect
+
+    from studio import vram
+
+    param = inspect.signature(vram.unload_strata).parameters["settle_sec"]
+    assert param.kind is inspect.Parameter.KEYWORD_ONLY
+    assert param.default == 1.5
+
+
+def test_unload_strata_sleeps_settle_sec_after_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from studio import vram
+
+    events: list[str] = []
+    slept: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        events.append("post")
+        return httpx.Response(200, json={"status": "ok"})
+
+    def fake_sleep(sec: float) -> None:
+        slept.append(sec)
+        events.append("sleep")
+
+    monkeypatch.setattr(time, "sleep", fake_sleep)
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    settings = Settings(_env_file=None, llm_base_url="http://127.0.0.1:8080/v1")
+    assert vram.unload_strata(settings=settings, client=client, settle_sec=0.7) is True
+    # The pause happens strictly AFTER the 200 OK, never before the request.
+    assert events == ["post", "sleep"]
+    assert slept == [0.7]
+
+
+def test_unload_strata_zero_settle_does_not_sleep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from studio import vram
+
+    slept: list[float] = []
+    monkeypatch.setattr(time, "sleep", lambda sec: slept.append(sec))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    settings = Settings(_env_file=None)
+    assert vram.unload_strata(settings=settings, client=client, settle_sec=0.0) is True
+    assert slept == []
+
+
+def test_unload_strata_failure_never_sleeps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from studio import vram
+
+    slept: list[float] = []
+    monkeypatch.setattr(time, "sleep", lambda sec: slept.append(sec))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    settings = Settings(_env_file=None)
+    with pytest.warns(UserWarning):
+        assert vram.unload_strata(settings=settings, client=client) is False
+    assert slept == []
+
+
+# ---------------------------------------------------------------------------
 # S8 — TikTok Content Posting API v2 (draft mode)
 # ---------------------------------------------------------------------------
 

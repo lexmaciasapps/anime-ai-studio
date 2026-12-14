@@ -185,6 +185,19 @@ tools over shell commands: `create_episode`, `inspect_episode`, `revise_scene`,
 `render_episode`, `generate_music`, `assemble_episode`, `upload_draft`. All project
 arguments are validated inside `projects/`.
 
+## VRAM rule: NEVER run GPU commands in background
+
+The GPU is shared: Strata (the LLM) and ComfyUI (images/clips/TTS/music) cannot hold VRAM at
+the same time. OpenCode must NEVER run `studio cast`, `studio render`, `studio build`,
+`studio tts` or `studio music` — nor their MCP tools (`render_episode`, `generate_music`) —
+in the background (`background: true` or `&`). They must run SYNCHRONOUSLY in the foreground,
+blocking until they finish and free the GPU, before the next reply that wakes Strata.
+
+Why: in the background, OpenCode answers the user immediately, which wakes Strata and reloads
+~30 GB of weights into VRAM exactly when ComfyUI is trying to allocate its models — a real
+OOM race. As a second layer, `vram.unload_strata()` waits `settle_sec` seconds (default 1.5)
+after freeing Strata so the CUDA driver releases the buffers before ComfyUI allocates.
+
 ## Security rules (non-negotiable)
 
 1. Respect `.gitignore`: never commit `.env`, keys (`*.pem`, `*.token`, `*.key`), or

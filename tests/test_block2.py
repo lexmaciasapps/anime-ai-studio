@@ -260,7 +260,7 @@ def test_unload_strata_posts_expected_request() -> None:
     settings = make_settings(
         llm_base_url="http://127.0.0.1:8080/v1", llm_api_key="test-key"
     )
-    assert vram.unload_strata(settings=settings, client=client) is True
+    assert vram.unload_strata(settings=settings, client=client, settle_sec=0.0) is True
     assert seen["url"] == "http://127.0.0.1:8080/v1/unload"
     assert seen["method"] == "POST"
     assert seen["authorization"] == "Bearer test-key"
@@ -287,7 +287,7 @@ def test_unload_strata_handles_base_url_without_v1_suffix() -> None:
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
     settings = make_settings(llm_base_url="http://127.0.0.1:8080")
-    assert vram.unload_strata(settings=settings, client=client) is True
+    assert vram.unload_strata(settings=settings, client=client, settle_sec=0.0) is True
     assert seen["url"] == "http://127.0.0.1:8080/unload"
 
 
