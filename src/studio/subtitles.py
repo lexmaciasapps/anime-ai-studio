@@ -2,9 +2,12 @@
 
 Transcribes every narrated scene with word timestamps and writes
 ``04_subtitles/captions.ass``: a hook overlay for the first 2.8 seconds plus
-2-4 word caption blocks with per-word karaoke highlight. Scene offsets reuse
-the shared effective-duration rule from :mod:`studio.assemble`, so the
-subtitles stay frame-accurate against the assembled video.
+2-4 word caption blocks with per-word karaoke highlight. Scenes with an
+explicit ``subtitle_text`` (Japanese narration subtitled in English) keep the
+whisper pass only to detect the real speech window and spread the subtitle
+text inside it. Scene offsets reuse the shared effective-duration rule from
+:mod:`studio.assemble`, so the subtitles stay frame-accurate against the
+assembled video.
 """
 
 from __future__ import annotations
@@ -20,7 +23,7 @@ from torchaudio.functional import resample
 from studio.assemble import plan_scenes
 from studio.comfy import load_manifest
 from studio.config import Settings, get_settings
-from studio.schemas import ProjectManifest
+from studio.schemas import ProjectManifest, Scene
 
 SUBTITLES_SUBDIR = "04_subtitles"
 CAPTIONS_FILENAME = "captions.ass"
@@ -69,7 +72,7 @@ def render_subtitles(project_dir: Path, *, settings: Settings | None = None) -> 
     offset = 0.0
     for scene, item in zip(manifest.scenes, plan, strict=True):
         if item.audio is not None:
-            words = _transcribe_words(model, item.audio, manifest.language)
+            words = _scene_words(model, scene, item.audio, manifest.language)
             events.extend(_scene_events(words, offset))
         offset += item.eff_dur
     captions = project_dir / SUBTITLES_SUBDIR / CAPTIONS_FILENAME
@@ -107,6 +110,58 @@ def _transcribe_words(model: WhisperModel, wav: Path, language: str) -> list[tup
             if text:
                 words.append((float(word.start), float(word.end), text))
     return words
+
+
+def _scene_words(
+    model: WhisperModel,
+    scene: Scene,
+    wav: Path,
+    language: str,
+) -> list[tuple[float, float, str]]:
+    """Words to karaoke for one scene's subtitle events.
+
+    Scenes carrying an explicit ``subtitle_text`` (e.g. English subtitles over
+    Japanese narration) use whisper ONLY to detect the real speech window; the
+    subtitle text is then spread uniformly inside that window. Every other
+    scene keeps the whisper word-by-word transcript exactly as before.
+    """
+    if scene.subtitle_text and scene.subtitle_text.strip():
+        start, end = _speech_window(model, wav, language)
+        return _distributed_words(scene.subtitle_text, start, end)
+    return _transcribe_words(model, wav, language)
+
+
+def _speech_window(model: WhisperModel, wav: Path, language: str) -> tuple[float, float]:
+    """(start, end) of the real speech inside a narration wav.
+
+    Whisper timestamps locate the window; when the model returns no tokens the
+    whole clip minus small margins is used instead, so short or silent takes
+    still get correctly timed subtitles.
+    """
+    words = _transcribe_words(model, wav, language)
+    if not words:
+        audio_dur = float(sf.info(str(wav)).duration)
+        return 0.1, max(0.2, audio_dur - 0.1)
+    return words[0][0], words[-1][1]
+
+
+def _distributed_words(
+    text: str, start: float, end: float
+) -> list[tuple[float, float, str]]:
+    """Spread ``text`` tokens uniformly across ``[start, end]``.
+
+    The synthetic timings flow through the existing karaoke grouper, so blocks
+    stay 2-4 words with orphan tails absorbed exactly like whisper words.
+    """
+    tokens = text.split()
+    if not tokens:
+        return []
+    span = max(0.1, end - start)
+    step = span / len(tokens)
+    return [
+        (start + index * step, start + (index + 1) * step, token)
+        for index, token in enumerate(tokens)
+    ]
 
 
 def _block_words(

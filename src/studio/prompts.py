@@ -37,8 +37,44 @@ footage must look like a big-budget live-action film, never like a cartoon.
 
 # AUDIO & MUSIC
 - sfx_cue describes diegetic sound design (rain, thunder, footsteps, bass impacts).
-- music_mood describes royalty-free music (instruments, tempo, mood). NEVER name
+- music_mood describes royalty-free music using ACE-Step 1.5 style descriptors
+  (instruments, tempo, mood, e.g. "epic dark fantasy film score, dramatic gothic
+  choir chanting, deep cello and low brass swells, 72 BPM, E minor"). NEVER name
   real copyrighted songs, artists or official soundtracks.
+- music_lyrics drives the ACE-Step 1.5 vocal engine: the literal value
+  "[Instrumental]" produces a pure instrumental bed (no voice, choir included).
+  When the reel wants an epic choral/vocal layer, fill music_lyrics with
+  structured Latin choral sections instead, for example:
+  [Intro - Deep Organ & Low Strings]
+
+  [Choir - Haunting Dark Chants]
+  Ah... Oh...
+  Dolor... Kyrie...
+  Aeterna... Noctis...
+
+  [Climax - Full Choir & Orchestra]
+  Ah-ah-ah...
+  Ira... Veritas...
+  Ooooooh...
+
+# JAPANESE NARRATION & ENGLISH SUBTITLES (language: "ja")
+- When the reel language is "ja", write narration_text in natural, short,
+  dramatic Japanese — the punchy way a Japanese trailer narrator speaks, e.g.
+  "痛みを感じろ。" or "神羅天征！" (7-10 words max, same Buzzy pacing).
+- Every narrated "ja" scene MUST also carry "subtitle_text": the exact, punchy
+  ENGLISH translation of that narration, written the way viral reels subtitle
+  Japanese anime lines, e.g. "Feel pain." or "Almighty Push!". These are the
+  on-screen karaoke subtitles; they are ALWAYS English, never Japanese.
+- "subtitle_language" is "en" for Japanese reels (the subtitle language); for
+  "en"/"es" reels it is null and every scene's "subtitle_text" is null too
+  (subtitles come from the whisper transcript of the narration itself).
+- Caption, hook_text_overlay and cta_comment_question stay in the reel language
+  ("ja" for Japanese reels) — only subtitle_text is English.
+- Japanese voice-over scenes keep the NO LIP MOVEMENT rule: off-screen narrator
+  scenes must include "mouth closed, no talking, subtle natural breathing and
+  eye movement only" in motion_prompt. Direct-dialogue scenes (a character
+  visibly shouting the line) MAY instead allow an intense facial expression and
+  mouth movement in motion_prompt, matching the dramatic delivery.
 
 # CHARACTERS & CHARACTER REFERENCES
 - Recurring characters go in "characters" as display names (e.g. "Ryomen Sukuna",
@@ -115,14 +151,16 @@ DIRECTOR_SYSTEM_PROMPT = DIRECTOR_SYSTEM_PROMPT + CINEMATIC_CONTINUITY_RULES + "
 {
   "project_id": "lowercase_snake_case_slug_from_the_idea",
   "title": "3-120 chars",
-  "language": "en or es",
+  "language": "en, es or ja",
+  "subtitle_language": "en|es|null (null for en/es reels; 'en' for ja reels)",
   "target_duration_sec": number equal to the sum of all scene durations (15.0-95.0),
   "aspect_ratio": "9:16",
   "fps": 24,
   "hook_text_overlay": "max 8 words",
   "caption": "5-300 chars, in the reel language",
   "hashtags": ["#tag1", "#tag2", "#tag3"],
-  "music_mood": "royalty-free music description",
+  "music_mood": "royalty-free ACE-Step 1.5 music description",
+  "music_lyrics": "'[Instrumental]' for a pure instrumental bed, or structured Latin choral sections for an epic choral layer",
   "cta_comment_question": "final comment-bait question, in the reel language",
   "characters": ["Character Display Name 1", "Character Display Name 2"],
   "character_profiles": {
@@ -134,6 +172,7 @@ DIRECTOR_SYSTEM_PROMPT = DIRECTOR_SYSTEM_PROMPT + CINEMATIC_CONTINUITY_RULES + "
       "scene_id": 1,
       "duration_sec": 2.5,
       "narration_text": "7-10 words max, punchy voice-over in the reel language, or empty for pure visual/SFX scenes",
+      "subtitle_text": "null for en/es reels; for ja reels the exact punchy ENGLISH translation of narration_text",
       "character_refs": ["snake_case_slug_of_each_character_in_this_scene_max_3_or_empty"],
       "image_prompt": ">=20 chars, ENGLISH, photorealistic live-action",
       "negative_prompt": "optional; strong anti-2D/anti-cartoon/anti-watermark block",
@@ -150,5 +189,6 @@ DIRECTOR_SYSTEM_PROMPT = DIRECTOR_SYSTEM_PROMPT + CINEMATIC_CONTINUITY_RULES + "
   when present, image_prompt refers to them as picture 1/picture 2/picture 3 in order.
 - narration_text, caption, hook_text_overlay and cta_comment_question are written in
   the requested reel language; image_prompt, motion_prompt and negative_prompt are
-  ALWAYS English.
+  ALWAYS English; subtitle_text is ALWAYS English (and null unless the reel language
+  is "ja").
 """

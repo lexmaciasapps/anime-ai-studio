@@ -94,8 +94,9 @@ def render_final(
 ) -> ProjectManifest:
     """Assemble the draft reel and record ``final_video_path`` in the manifest.
 
-    ``music`` overrides asset selection; without it, the first track (sorted) in
-    ``assets/music/`` is used deterministically. When no music is available, an
+    Music priority: ``music`` overrides everything; without it the project's own
+    ACE-Step bed (``manifest.music_path``, when on disk) is used, then the first
+    track (sorted) in ``assets/music/``. When no music is available, an
     FFmpeg-synthesized bed (55 Hz sub-bass drone + filtered rain) is generated
     instead so the reel is never silent. ``fast_nvenc`` trades the default
     libx264 HQ encode for h264_nvenc (libx264 fallback on failure).
@@ -105,7 +106,11 @@ def render_final(
     plan = plan_scenes(manifest, project_dir)
     total = sum(item.eff_dur for item in plan)
     inputs, graph, video_out = _build_graph(
-        plan, total, project_dir, _resolve_music(settings, music), settings
+        plan,
+        total,
+        project_dir,
+        _resolve_music(settings, music, project_dir, manifest),
+        settings,
     )
     output = project_dir / OUTPUT_SUBDIR / DRAFT_FILENAME
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -211,12 +216,28 @@ def _audio_duration(path: Path) -> float:
     return float(sf.info(str(path)).duration)
 
 
-def _resolve_music(settings: Settings, explicit: Path | None) -> Path | None:
+def _resolve_music(
+    settings: Settings,
+    explicit: Path | None,
+    project_dir: Path | None = None,
+    manifest: ProjectManifest | None = None,
+) -> Path | None:
+    """Pick the music bed with the priority: explicit > project bed > assets > None.
+
+    1. ``explicit`` (``--music``): must exist on disk.
+    2. The project's own ACE-Step bed (``manifest.music_path``) when on disk.
+    3. The first sorted track in ``assets/music/`` (deterministic pick).
+    4. ``None``: assembly synthesizes the FFmpeg drone/rain fallback bed.
+    """
     if explicit is not None:
         if not explicit.is_file():
             msg = f"music file not found: {explicit}"
             raise RuntimeError(msg)
         return explicit
+    if manifest is not None and manifest.music_path and project_dir is not None:
+        project_bed = project_dir / manifest.music_path
+        if project_bed.is_file():
+            return project_bed
     music_dir = settings.assets_dir / MUSIC_SUBDIR
     if not music_dir.is_dir():
         return None

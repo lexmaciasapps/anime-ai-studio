@@ -132,8 +132,14 @@ def _print_scenes_table(manifest: ProjectManifest) -> None:
 def new(
     idea: Annotated[str, typer.Option("--idea", help="Creative idea for the reel.")],
     lang: Annotated[
-        Literal["en", "es"],
-        typer.Option("--lang", help="Reel language for narration, caption, hook and CTA."),
+        Literal["en", "es", "ja"],
+        typer.Option(
+            "--lang",
+            help=(
+                "Reel language for narration, caption, hook and CTA ('ja' = Japanese "
+                "narration with English subtitle_text per scene)."
+            ),
+        ),
     ] = "en",
     duration: Annotated[
         int,
@@ -425,6 +431,61 @@ def render(
 
 
 @app.command()
+def music(
+    project_dir: Annotated[
+        Path,
+        typer.Argument(exists=True, file_okay=False, help="Project directory (with manifest.json)."),
+    ],
+    tags: Annotated[
+        str | None,
+        typer.Option("--tags", help="ACE-Step style tags (default: manifest.music_mood)."),
+    ] = None,
+    lyrics: Annotated[
+        str | None,
+        typer.Option("--lyrics", help="ACE-Step lyrics/structure (default: manifest.music_lyrics)."),
+    ] = None,
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Re-render even if manifest.music_path already exists."),
+    ] = False,
+    no_unload: Annotated[
+        bool,
+        typer.Option("--no-unload", help="Skip the Strata VRAM unload handshake."),
+    ] = False,
+) -> None:
+    """Render an original soundtrack bed with ACE-Step 1.5 into 03_audio/bgm.<ext>."""
+    if comfy.music_workflow_path() is None:
+        console.print(
+            "[yellow]ACE-Step workflow not found "
+            "(workflows/ace_step_music_api.json) - nothing to render.[/yellow]"
+        )
+        raise typer.Exit(code=0)
+    settings = get_settings()
+    _comfy_preflight(settings)
+    if not no_unload:
+        console.print("Unloading Strata from VRAM ...")
+        vram.unload_strata(settings=settings)
+    client = comfy.default_client()
+    try:
+        path = comfy.render_music(
+            project_dir,
+            tags=tags,
+            lyrics=lyrics,
+            force=force,
+            settings=settings,
+            client=client,
+        )
+    finally:
+        client.close()
+    console.print("Freeing ComfyUI memory ...")
+    vram.free_comfyui(settings=settings)
+    if path is None:
+        console.print("[yellow]No soundtrack was rendered.[/yellow]")
+    else:
+        console.print(f"[green]Soundtrack rendered:[/green] {path}")
+
+
+@app.command()
 def revise(
     project_dir: Annotated[
         Path,
@@ -547,6 +608,18 @@ def assemble(
     )
 
 
+def _music_pending(project_dir: Path, *, stage_all: bool) -> bool:
+    """True when the ACE-Step workflow exists and the bed is missing (or --stage-all)."""
+    if comfy.music_workflow_path() is None:
+        return False
+    if stage_all:
+        return True
+    manifest = _load_manifest(project_dir)
+    return not (
+        manifest.music_path and (project_dir / manifest.music_path).is_file()
+    )
+
+
 @app.command()
 def build(
     project_dir: Annotated[
@@ -572,8 +645,10 @@ def build(
         ),
     ] = False,
 ) -> None:
-    """Run everything pending in order: render -> tts -> subtitles -> assemble."""
+    """Run everything pending in order: render -> music -> tts -> subtitles -> assemble."""
     render(project_dir, stage="all", scene=None, force=stage_all, no_unload=no_unload)
+    if _music_pending(project_dir, stage_all=stage_all):
+        music(project_dir, tags=None, lyrics=None, force=stage_all, no_unload=no_unload)
     tts(project_dir, scene=None, force=stage_all, no_unload=no_unload)
     subtitles(project_dir)
     assemble(project_dir, music=None, fast_nvenc=fast_nvenc)

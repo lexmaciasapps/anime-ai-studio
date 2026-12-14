@@ -22,7 +22,7 @@ from studio.schemas import ProjectManifest, Scene
 from studio.vram import free_comfyui, unload_strata
 
 #: ``manifest.language`` -> Qwen3-TTS language name (S5).
-LANGUAGE_NAMES = {"en": "English", "es": "Spanish"}
+LANGUAGE_NAMES = {"en": "English", "es": "Spanish", "ja": "Japanese"}
 
 AUDIO_SUBDIR = "03_audio"
 

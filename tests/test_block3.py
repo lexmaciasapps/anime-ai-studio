@@ -1100,8 +1100,15 @@ def test_build_runs_all_stages_in_order(
 ) -> None:
     from studio import cli
 
+    # The project already has its ACE-Step bed on disk: the music step is
+    # skipped and the classic Bloque 3 order is preserved.
+    data = _manifest_dict(music_path="03_audio/bgm.mp3")
+    (tmp_path / "manifest.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
+    (tmp_path / "03_audio").mkdir()
+    (tmp_path / "03_audio" / "bgm.mp3").write_bytes(b"bed")
     calls: list[str] = []
     monkeypatch.setattr(cli, "render", lambda *args, **kwargs: calls.append("render"))
+    monkeypatch.setattr(cli, "music", lambda *args, **kwargs: calls.append("music"))
     monkeypatch.setattr(cli, "tts", lambda *args, **kwargs: calls.append("tts"))
     monkeypatch.setattr(cli, "subtitles", lambda *args, **kwargs: calls.append("subtitles"))
     monkeypatch.setattr(cli, "assemble", lambda *args, **kwargs: calls.append("assemble"))
@@ -1118,11 +1125,15 @@ def test_build_stage_all_forces_full_reprocess(
     monkeypatch.setattr(
         cli, "render", lambda *args, **kwargs: forces.append(kwargs.get("force", False))
     )
+    monkeypatch.setattr(
+        cli, "music", lambda *args, **kwargs: forces.append(kwargs.get("force", False))
+    )
     monkeypatch.setattr(cli, "tts", lambda *args, **kwargs: forces.append(kwargs.get("force", False)))
     monkeypatch.setattr(cli, "subtitles", lambda *args, **kwargs: None)
     monkeypatch.setattr(cli, "assemble", lambda *args, **kwargs: None)
     cli.build(tmp_path, stage_all=True, no_unload=False)
-    assert forces == [True, True]
+    # render, music and tts all receive force=True from --stage-all.
+    assert forces == [True, True, True]
 
 
 # ---------------------------------------------------------------------------

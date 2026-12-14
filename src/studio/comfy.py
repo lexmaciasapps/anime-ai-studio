@@ -14,6 +14,7 @@ Pipeline stages:
   through Qwen Edit (1-3 characters); scenes without references go through
   Z-Image-Turbo text-to-image.
 - **C. Clips** (:func:`render_clips`): Wan 2.2 image-to-video animation.
+- **D. Soundtrack** (:func:`render_music`): original ACE-Step 1.5 music bed.
 """
 
 from __future__ import annotations
@@ -39,6 +40,7 @@ from studio.schemas import ProjectManifest, Scene, slugify_name
 QWEN_WORKFLOW = "qwen_edit_api.json"
 Z_IMAGE_WORKFLOW = "z_image_turbo_api.json"
 WAN_WORKFLOW = "wan22_i2v_api.json"
+ACE_STEP_WORKFLOW = "ace_step_music_api.json"
 
 # Z-Image-Turbo native keyframe resolution (the spec pins environment shots to it).
 Z_IMAGE_WIDTH = 720
@@ -46,6 +48,14 @@ Z_IMAGE_HEIGHT = 1280
 # Wan 2.2 I2V clip defaults (vertical 9:16).
 WAN_WIDTH = 576
 WAN_HEIGHT = 1024
+
+# ACE-Step 1.5 original soundtrack bed (Bloque 5).
+BGM_SUBDIR = "03_audio"
+BGM_BASENAME = "bgm"
+#: The soundtrack bed is never shorter than this; assemble loops/trims it to the reel.
+MUSIC_MIN_DURATION = 45.0
+#: Extra seconds of bed over the reel's total duration when auto-sizing the length.
+MUSIC_TAIL_SEC = 10.0
 
 _MAX_REF_IMAGES = 3
 _CLONE_ID_START = 1000
@@ -107,6 +117,12 @@ def load_workflow(name: str) -> dict[str, Any]:
     if not path.is_file():
         raise FileNotFoundError(f"workflow not found: {path}")
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def music_workflow_path() -> Path | None:
+    """Path to the ACE-Step 1.5 workflow JSON, or None when it is not installed."""
+    path = _workflow_dir() / ACE_STEP_WORKFLOW
+    return path if path.is_file() else None
 
 
 def find_nodes_by_class(workflow: dict[str, Any], class_type: str) -> list[str]:
@@ -323,6 +339,37 @@ def patch_wan_i2v_workflow(
             f"found {len(active)}"
         )
     patched[active[0]]["inputs"]["noise_seed"] = seed
+    return patched
+
+
+def patch_ace_step_workflow(
+    workflow: dict[str, Any],
+    *,
+    tags: str | None = None,
+    lyrics: str | None = None,
+    duration_sec: float | None = None,
+    seed: int | None = None,
+) -> dict[str, Any]:
+    """Patch the ACE-Step 1.5 music workflow for an original soundtrack bed.
+
+    ``tags``/``lyrics`` feed ``TextEncodeAceStepAudio1.5``; ``duration_sec`` is
+    applied to BOTH the text encoder's ``duration`` and the empty latent's
+    ``seconds`` (they must agree or ComfyUI truncates the bed); ``seed`` is set
+    on the text encoder AND the KSampler so a run is fully reproducible.
+    """
+    patched = copy.deepcopy(workflow)
+    text_node = _require_single(patched, "TextEncodeAceStepAudio1.5")
+    latent_node = _require_single(patched, "EmptyAceStep1.5LatentAudio")
+    if tags is not None:
+        patched[text_node]["inputs"]["tags"] = tags
+    if lyrics is not None:
+        patched[text_node]["inputs"]["lyrics"] = lyrics
+    if duration_sec is not None:
+        patched[text_node]["inputs"]["duration"] = duration_sec
+        patched[latent_node]["inputs"]["seconds"] = duration_sec
+    if seed is not None:
+        patched[text_node]["inputs"]["seed"] = seed
+        patched[_require_single(patched, "KSampler")]["inputs"]["seed"] = seed
     return patched
 
 
@@ -957,3 +1004,72 @@ def render_clips(
         if owns_client:
             client.close()
     return results
+
+
+# ---------------------------------------------------------------------------
+# Stage D: ACE-Step 1.5 original soundtrack bed
+# ---------------------------------------------------------------------------
+
+
+def render_music(
+    project_dir: Path,
+    *,
+    tags: str | None = None,
+    lyrics: str | None = None,
+    duration_sec: float | None = None,
+    force: bool = False,
+    settings: Settings | None = None,
+    client: httpx.Client | None = None,
+) -> Path | None:
+    """Render an original soundtrack bed with ACE-Step 1.5 and record it.
+
+    Returns ``None`` when the ACE-Step workflow JSON is not installed. An
+    existing on-disk ``manifest.music_path`` is respected unless ``force``.
+    Defaults come from the manifest (``music_mood`` tags, ``music_lyrics``);
+    the bed length is ``max(MUSIC_MIN_DURATION, total_duration + MUSIC_TAIL_SEC)``
+    when ``duration_sec`` is not given. The result is downloaded via ``/view``
+    to ``03_audio/bgm.<ext>`` following the server's real output extension,
+    ``manifest.music_path`` is updated and the manifest persisted.
+    """
+    if music_workflow_path() is None:
+        return None
+    settings = settings or get_settings()
+    manifest = load_manifest(project_dir)
+    if manifest.music_path:
+        existing = project_dir / manifest.music_path
+        if existing.is_file() and not force:
+            return existing
+    if tags is None:
+        tags = manifest.music_mood
+    if lyrics is None:
+        lyrics = manifest.music_lyrics
+    if duration_sec is None:
+        total = sum(scene.duration_sec for scene in manifest.scenes)
+        duration_sec = max(MUSIC_MIN_DURATION, total + MUSIC_TAIL_SEC)
+    base_url = settings.comfyui_url
+    owns_client = client is None
+    client = client or default_client()
+    client_id = uuid.uuid4().hex
+    try:
+        workflow = patch_ace_step_workflow(
+            load_workflow(ACE_STEP_WORKFLOW),
+            tags=tags,
+            lyrics=lyrics,
+            duration_sec=duration_sec,
+            seed=_new_seed(),
+        )
+        prompt_id = queue_prompt(client, base_url, workflow, client_id)
+        entry = wait_for_completion(client, base_url, prompt_id, client_id=client_id)
+        items = extract_output_items(entry)
+        if not items:
+            raise RuntimeError("ComfyUI returned no output for the music prompt")
+        item = items[0]
+        extension = Path(str(item.get("filename", ""))).suffix or ".mp3"
+        dest = project_dir / BGM_SUBDIR / f"{BGM_BASENAME}{extension}"
+        download_view(client, base_url, item, dest)
+        manifest.music_path = f"{BGM_SUBDIR}/{dest.name}"
+        persist_manifest(project_dir, manifest)
+        return dest
+    finally:
+        if owns_client:
+            client.close()

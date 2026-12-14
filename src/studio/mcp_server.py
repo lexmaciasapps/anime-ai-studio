@@ -1,12 +1,12 @@
 """Native MCP server for OpenCode (Bloque 3 + Bloque 4).
 
 Exposes the studio pipeline as MCP tools so OpenCode can create episodes,
-inspect state, apply creative feedback, render, assemble and upload TikTok
-drafts without shell commands. Every tool delegates to the real pipeline
-functions (:mod:`studio.director`, :mod:`studio.comfy`, :mod:`studio.tts`,
-:mod:`studio.subtitles`, :mod:`studio.assemble`, :mod:`studio.tiktok`);
-project arguments are always resolved inside the configured ``projects/``
-directory.
+inspect state, apply creative feedback, render, generate soundtracks, assemble
+and upload TikTok drafts without shell commands. Every tool delegates to the
+real pipeline functions (:mod:`studio.director`, :mod:`studio.comfy`,
+:mod:`studio.tts`, :mod:`studio.subtitles`, :mod:`studio.assemble`,
+:mod:`studio.tiktok`); project arguments are always resolved inside the
+configured ``projects/`` directory.
 """
 
 from __future__ import annotations
@@ -80,7 +80,8 @@ def create_episode(
 ) -> dict:
     """Create a new episode project with the Director agent (manifest + scaffold).
 
-    ``idea``: creative brief. ``lang``: "en" or "es". ``duration``: target
+    ``idea``: creative brief. ``lang``: "en", "es" or "ja" ("ja" = Japanese
+    narration with English ``subtitle_text`` per scene). ``duration``: target
     seconds (15-95). ``slug``: optional project folder slug.
     """
     manifest = generate_manifest(idea, language=lang, duration=duration, slug=slug)
@@ -211,6 +212,54 @@ def render_episode(
         # (previously an exception skipped free_comfyui and stranded VRAM).
         vram.free_comfyui(settings=settings)
     return summary
+
+
+@server.tool()
+def generate_music(
+    project: str,
+    tags: str | None = None,
+    lyrics: str | None = None,
+    force: bool = False,
+    no_unload: bool = False,
+) -> dict:
+    """Render an original soundtrack bed with ACE-Step 1.5 through ComfyUI.
+
+    ``tags``/``lyrics`` default to the manifest's ``music_mood``/``music_lyrics``
+    ("[Instrumental]" renders a pure instrumental bed). The bed lands in
+    ``03_audio/bgm.<ext>`` and ``manifest.music_path`` is updated. Returns
+    ``music_path: null`` when the ACE-Step workflow JSON is not installed.
+    """
+    project_dir = _resolve_project_dir(project)
+    manifest = load_manifest(project_dir)
+    if comfy.music_workflow_path() is None:
+        return {
+            "project_id": manifest.project_id,
+            "music_path": None,
+            "detail": "ACE-Step workflow not found (workflows/ace_step_music_api.json)",
+        }
+    settings = get_settings()
+    vram.check_comfyui_health(settings=settings)
+    if not no_unload:
+        vram.unload_strata(settings=settings)
+    client = comfy.default_client()
+    try:
+        comfy.render_music(
+            project_dir,
+            tags=tags,
+            lyrics=lyrics,
+            force=force,
+            settings=settings,
+            client=client,
+        )
+    finally:
+        client.close()
+        # Same rule as render_episode: VRAM is freed even on halfway failure.
+        vram.free_comfyui(settings=settings)
+    manifest = load_manifest(project_dir)
+    return {
+        "project_id": manifest.project_id,
+        "music_path": manifest.music_path,
+    }
 
 
 @server.tool()

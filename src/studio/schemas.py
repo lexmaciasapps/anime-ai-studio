@@ -63,6 +63,15 @@ class Scene(BaseModel):
         max_length=220,
         description="Voice-over line; may be empty for pure visual/SFX impact scenes.",
     )
+    subtitle_text: str | None = Field(
+        default=None,
+        max_length=220,
+        description=(
+            "Exact on-screen subtitle for scenes whose narration is in another "
+            "language (e.g. Japanese narration subtitled in English); None keeps "
+            "the whisper word-by-word transcript as the subtitle source."
+        ),
+    )
     image_prompt: str = Field(
         min_length=20,
         description=(
@@ -124,7 +133,21 @@ class ProjectManifest(BaseModel):
 
     project_id: str = Field(description="Slug: [a-z0-9_]+ only.")
     title: str = Field(min_length=3, max_length=120)
-    language: Literal["en", "es"]
+    language: Literal["en", "es", "ja"] = Field(
+        default="en",
+        description=(
+            "Reel narration language; 'ja' pairs with per-scene subtitle_text "
+            "(English) for the karaoke subtitles."
+        ),
+    )
+    subtitle_language: Literal["en", "es"] | None = Field(
+        default=None,
+        description=(
+            "Language of the on-screen subtitles when they differ from the "
+            "narration (e.g. English subtitles over Japanese narration); None "
+            "means subtitles follow the whisper transcript in the reel language."
+        ),
+    )
     target_duration_sec: float = Field(ge=15.0, le=95.0)
     aspect_ratio: Literal["9:16"] = "9:16"
     fps: Literal[24, 30] = 24
@@ -137,6 +160,21 @@ class ProjectManifest(BaseModel):
     )
     music_mood: str = Field(
         description="Royalty-free music mood description; never a real copyrighted song."
+    )
+    music_lyrics: str = Field(
+        default="[Instrumental]",
+        description=(
+            "ACE-Step 1.5 lyrics/structure input: '[Instrumental]' renders a pure "
+            "instrumental bed; structured Latin choral sections (e.g. "
+            "'[Choir - Haunting Dark Chants]') activate sung vocals."
+        ),
+    )
+    music_path: str | None = Field(
+        default=None,
+        description=(
+            "Project-relative path of the generated soundtrack bed "
+            "(e.g. '03_audio/bgm.mp3'); None until ACE-Step renders it."
+        ),
     )
     cta_comment_question: str = Field(
         description="Final question designed to drive comments."
