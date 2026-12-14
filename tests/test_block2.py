@@ -903,12 +903,13 @@ def test_cast_characters_end_to_end_with_mocks(tmp_path) -> None:
 def test_casting_prompt_is_fully_neutral() -> None:
     """The universal casting prompt is 100% neutral (verbatim contract): no trap
     words the model could paint onto characters that lack them (hair colors,
-    tattoos, glasses). Original marks are preserved 'exactly as drawn'."""
+    skin tones, tattoos, glasses) — flexible ethnicity means the portrait's own
+    skin tone is preserved 'exactly as drawn', never forced pale/fair."""
     assert comfy.CASTING_PROMPT == (
         "Convert the 2D anime illustration in picture 1 into an ultra-photorealistic "
         "live-action film photograph. Strictly preserve every exact visual detail "
         "shown in picture 1 without adding, altering, or erasing anything: keep the "
-        "exact hairstyle and hair color, exact eye color, exact pale fair skin tone, "
+        "exact hairstyle and hair color, exact eye color, exact skin tone, "
         "exact facial expression, pose, accessories, clothing, and any original "
         "facial marks exactly as drawn in picture 1. Only replace the 2D flat "
         "cel-shaded drawing style with realistic human skin pores, individual real "
@@ -916,7 +917,7 @@ def test_casting_prompt_is_fully_neutral() -> None:
         "crisp neutral lighting."
     )
     lowered = comfy.CASTING_PROMPT.lower()
-    for trap in ("pink", "white", "tattoo", "ink marking", "glasses"):
+    for trap in ("pink", "white", "pale", "tattoo", "ink marking", "glasses"):
         assert trap not in lowered, f"casting prompt must not contain {trap!r}"
 
 

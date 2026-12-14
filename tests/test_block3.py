@@ -306,9 +306,11 @@ def _make_fake_qwen() -> type:
             cls.loads.append((name, kwargs, instance))
             return instance
 
-        def generate_voice_design(self, **kwargs: object) -> tuple[list[object], int]:
+        def generate_voice_design(self, **kwargs: object) -> tuple[list[np.ndarray], int]:
             self.generate_calls.append(kwargs)
-            return ([object()], 24000)
+            # A loud 1s tone: no silence to trim, far below any loop-guard
+            # limit, so pre-Bloque-5 tests keep their exact behavior.
+            return ([np.full(24000, 0.25, dtype=np.float32)], 24000)
 
     return _FakeQwen3TTS
 
@@ -567,6 +569,14 @@ def _assemble_env(
     monkeypatch.setattr(assemble.subprocess, "run", ffmpeg)
     monkeypatch.setattr(
         assemble, "sf", SimpleNamespace(info=_FakeSFInfo(audio_durations or {}))
+    )
+    # Hermetic settings: assemble must never pick up real music/SFX beds from
+    # the developer's assets/ dir (an assets/music/*.mp3 would silently switch
+    # the FFmpeg fallback-bed assertions to the real-bed branch).
+    monkeypatch.setattr(
+        assemble,
+        "get_settings",
+        lambda: Settings(_env_file=None, assets_dir=project_dir.parent / "no_assets"),
     )
     return SimpleNamespace(assemble=assemble, ffmpeg=ffmpeg)
 

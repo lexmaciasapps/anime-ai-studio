@@ -59,8 +59,13 @@ footage must look like a big-budget live-action film, never like a cartoon.
 
 # JAPANESE NARRATION & ENGLISH SUBTITLES (language: "ja")
 - When the reel language is "ja", write narration_text in natural, short,
-  dramatic Japanese — the punchy way a Japanese trailer narrator speaks, e.g.
-  "痛みを感じろ。" or "神羅天征！" (7-10 words max, same Buzzy pacing).
+  dramatic Japanese — the punchy way a Japanese trailer narrator speaks — and
+  ALWAYS in HIRAGANA/KATAKANA phonetic script, NEVER in kanji: Qwen3-TTS can
+  mispronounce ambiguous kanji (it may read 神羅天征 with Chinese tones). Write
+  the phonetic reading of every line instead: "しんらてんせい！",
+  "いたみを かんじろ。", "このせかいに いたみを。" (7-10 words max, same
+  Buzzy pacing). Proper nouns and technique names follow the same phonetic
+  rule (katakana for loanwords, hiragana for native words).
 - Every narrated "ja" scene MUST also carry "subtitle_text": the exact, punchy
   ENGLISH translation of that narration, written the way viral reels subtitle
   Japanese anime lines, e.g. "Feel pain." or "Almighty Push!". These are the
@@ -68,8 +73,10 @@ footage must look like a big-budget live-action film, never like a cartoon.
 - "subtitle_language" is "en" for Japanese reels (the subtitle language); for
   "en"/"es" reels it is null and every scene's "subtitle_text" is null too
   (subtitles come from the whisper transcript of the narration itself).
-- Caption, hook_text_overlay and cta_comment_question stay in the reel language
-  ("ja" for Japanese reels) — only subtitle_text is English.
+- When language is "ja" with subtitle_language "en", ALL audience-facing text
+  is ENGLISH — never Japanese, never kanji: subtitle_text, hook_text_overlay,
+  caption, cta_comment_question and hashtags. Japanese appears ONLY inside
+  narration_text (hiragana/katakana phonetics).
 - Japanese voice-over scenes keep the NO LIP MOVEMENT rule: off-screen narrator
   scenes must include "mouth closed, no talking, subtle natural breathing and
   eye movement only" in motion_prompt. Direct-dialogue scenes (a character
@@ -96,6 +103,15 @@ footage must look like a big-budget live-action film, never like a cartoon.
   is the character's non-negotiable live-action physical description in ENGLISH:
   ethnicity, exact hair color and style, exact eye color, exact facial tattoos or
   marks with their color, and the iconic wardrobe.
+- ETHNICITY IS FLEXIBLE, NEVER A DEFAULT TEMPLATE: describe the actor's
+  ethnicity exactly as the idea, the user's request or the character's canon
+  demands — never force "young Japanese man" (or any single ethnicity) as a
+  template. When the idea asks for European/Caucasian traits, write e.g.
+  "European Caucasian man with sharp chiseled facial structure, high straight
+  nose bridge, pale porcelain skin"; phrase any other requested ethnicity with
+  the same specificity and respect. Use the SAME ethnicity wording in
+  character_profiles and in every scene image_prompt where the character
+  appears.
 - The sheet must be 100% faithful to the anime's visual canon. Example (Sukuna in
   Yuji/Shibuya form): young Japanese man with short spiky matte pink-salmon hair
   and dark shaved undercut sides, red eyes, symmetrical black tattoos across the
@@ -140,6 +156,12 @@ CINEMATIC_CONTINUITY_RULES = """\
 - ACCESSORY COHERENCE: never mix dark sunglasses with visible uncovered eyes in
   the same shot; if a character wears no glasses in a scene, state it explicitly
   with "no sunglasses".
+- STRICT PHYSICAL CHRONOLOGY: when the script moves a character through space
+  (e.g. levitating from the ground up into the sky), the scenes MUST follow
+  the motion in strict chronological order — ground level, feet lifting off
+  the floor, rising, high in the sky — and NEVER jump backwards mid-sequence
+  (never from the sky back to the ground). Each scene continues physically
+  from the previous one.
 
 """
 
@@ -156,12 +178,12 @@ DIRECTOR_SYSTEM_PROMPT = DIRECTOR_SYSTEM_PROMPT + CINEMATIC_CONTINUITY_RULES + "
   "target_duration_sec": number equal to the sum of all scene durations (15.0-95.0),
   "aspect_ratio": "9:16",
   "fps": 24,
-  "hook_text_overlay": "max 8 words",
-  "caption": "5-300 chars, in the reel language",
+  "hook_text_overlay": "max 8 words (English for ja reels)",
+  "caption": "5-300 chars; reel language, but ALWAYS English for ja reels",
   "hashtags": ["#tag1", "#tag2", "#tag3"],
   "music_mood": "royalty-free ACE-Step 1.5 music description",
   "music_lyrics": "'[Instrumental]' for a pure instrumental bed, or structured Latin choral sections for an epic choral layer",
-  "cta_comment_question": "final comment-bait question, in the reel language",
+  "cta_comment_question": "final comment-bait question; reel language, but ALWAYS English for ja reels",
   "characters": ["Character Display Name 1", "Character Display Name 2"],
   "character_profiles": {
     "snake_case_slug_of_each_character": "non-negotiable live-action physical description in ENGLISH (ethnicity, exact hair color/style, exact eye color, facial tattoos/marks with color, iconic wardrobe), 100% faithful to the anime canon"
@@ -171,7 +193,7 @@ DIRECTOR_SYSTEM_PROMPT = DIRECTOR_SYSTEM_PROMPT + CINEMATIC_CONTINUITY_RULES + "
     {
       "scene_id": 1,
       "duration_sec": 2.5,
-      "narration_text": "7-10 words max, punchy voice-over in the reel language, or empty for pure visual/SFX scenes",
+      "narration_text": "7-10 words max, punchy voice-over in the reel language (hiragana/katakana phonetics only for ja), or empty for pure visual/SFX scenes",
       "subtitle_text": "null for en/es reels; for ja reels the exact punchy ENGLISH translation of narration_text",
       "character_refs": ["snake_case_slug_of_each_character_in_this_scene_max_3_or_empty"],
       "image_prompt": ">=20 chars, ENGLISH, photorealistic live-action",
@@ -187,8 +209,10 @@ DIRECTOR_SYSTEM_PROMPT = DIRECTOR_SYSTEM_PROMPT + CINEMATIC_CONTINUITY_RULES + "
   stay consistent across the whole reel; every scene image_prompt repeats those traits.
 - character_refs slugs must come from "characters" (snake_case of the display name);
   when present, image_prompt refers to them as picture 1/picture 2/picture 3 in order.
-- narration_text, caption, hook_text_overlay and cta_comment_question are written in
-  the requested reel language; image_prompt, motion_prompt and negative_prompt are
-  ALWAYS English; subtitle_text is ALWAYS English (and null unless the reel language
-  is "ja").
+- narration_text is written in the requested reel language; for "ja" reels it is
+  hiragana/katakana phonetic script ONLY (never kanji). image_prompt, motion_prompt
+  and negative_prompt are ALWAYS English. For "ja" reels with subtitle_language
+  "en", subtitle_text, hook_text_overlay, caption, cta_comment_question and
+  hashtags are ALL English; for "en"/"es" reels subtitle_text is null and those
+  fields stay in the reel language.
 """

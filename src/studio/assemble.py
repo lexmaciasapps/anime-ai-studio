@@ -4,13 +4,14 @@ Builds ``05_output/draft.mp4`` from the rendered keyframe clips and the TTS
 narration: every scene is normalized to 1080x1920@24, timed with the shared
 effective-duration rule (``max(clip_dur, audio_dur + 0.35)`` — narration always
 gets its full length plus a small tail, and slower clips are speed-adjusted),
-concatenated in scene order, mixed with a music bed (ducked under the narration
-via ``sidechaincompress``), loudness-normalized for social platforms, and the
-karaoke subtitles are burned in. Bloque 4 adds clean Buzzy-AI cuts with a
-whoosh on every scene boundary and a sub-bass impact on impact/climax or
-voice-less scenes (total duration is untouched, so ``captions.ass`` stays
-frame-accurate). libx264 HQ (slow/CRF 16) is the default encode for the Ryzen
-9950X3D; ``fast_nvenc`` opts into h264_nvenc with a libx264 fallback.
+concatenated in scene order, mixed with a music bed (a present, cinematic 0.90
+gain, ducked gently under the narration via ``sidechaincompress``),
+loudness-normalized for social platforms, and the karaoke subtitles are burned
+in. Bloque 4 adds clean Buzzy-AI cuts with a subtle whoosh on spaced scene
+boundaries and a sub-bass impact on impact/climax or voice-less scenes (total
+duration is untouched, so ``captions.ass`` stays frame-accurate). libx264 HQ
+(slow/CRF 16) is the default encode for the Ryzen 9950X3D; ``fast_nvenc``
+opts into h264_nvenc with a libx264 fallback.
 """
 
 from __future__ import annotations
@@ -47,8 +48,14 @@ SFX_EXTENSIONS = {".wav", ".mp3"}
 #: sweep lands on the cut itself without shifting any timeline (Bloque 4).
 CUT_WHOOSH_LEAD = 0.18
 #: Per-event trims; the final loudnorm pass still targets -14 LUFS.
-WHOOSH_VOLUME = 0.5
+#: Bloque 5: the cut whoosh is a subtle touch (was 0.5) — never louder than
+#: the voice and never repetitive; spaced boundaries in ``_sfx_events``.
+WHOOSH_VOLUME = 0.18
 IMPACT_VOLUME = 0.9
+#: Music bed gain (Bloque 5): present and cinematic (was 0.5 on the fallback
+#: bed, implicit unity on real beds). Combined with the gentle sidechain
+#: ducking below, the score breathes behind the narration instead of hiding.
+MUSIC_VOLUME = 0.90
 #: sfx_cue/motion_prompt keywords that mark a scene as an impact/climax beat.
 _IMPACT_KEYWORDS = (
     "impact",
@@ -308,8 +315,11 @@ def _build_graph(
     # The concatenated audio feeds both the sidechain detector and the final
     # mix, so it must be split once: ffmpeg aborts on a label consumed twice.
     filters.append("[ca]asplit=2[ca_sc][ca_mix]")
+    # Bloque 5: gentle ducking (was threshold=0.05:ratio=8) so the music bed
+    # stays emotionally present behind the voice instead of vanishing under it.
     filters.append(
-        "[ca_sc][msc]sidechaincompress=threshold=0.05:ratio=8:attack=20:release=400[ducked]"
+        "[ca_sc][msc]sidechaincompress="
+        "threshold=0.08:ratio=3.5:attack=20:release=350[ducked]"
     )
     if sfx_label is not None:
         # SFX ride on top of the ducked bed (Bloque 4); loudnorm still targets
@@ -335,7 +345,8 @@ def _append_music_branch(
     if music is not None:
         inputs += ["-stream_loop", "-1", "-i", str(music)]
         filters.append(
-            f"[{idx}:a]atrim=duration={total:.3f},asetpts=PTS-STARTPTS[msc]"
+            f"[{idx}:a]atrim=duration={total:.3f},asetpts=PTS-STARTPTS,"
+            f"volume={MUSIC_VOLUME}[msc]"
         )
         return idx + 1
     # FFmpeg fallback bed: 55 Hz sub-bass drone + filtered rain noise (S7).
@@ -357,24 +368,27 @@ def _append_music_branch(
     idx += 1
     filters.append(f"[{rain}]highpass=f=400,lowpass=f=4000[noiser]")
     filters.append(
-        f"[{drone}][noiser]amix=inputs=2:duration=longest:normalize=0,volume=0.5[msc]"
+        f"[{drone}][noiser]amix=inputs=2:duration=longest:normalize=0,"
+        f"volume={MUSIC_VOLUME}[msc]"
     )
     return idx
 
 
 def _sfx_events(plan: list[_ScenePlan]) -> list[tuple[str, float]]:
-    """(kind, start-seconds) for every sound-design hit (Bloque 4).
+    """(kind, start-seconds) for every sound-design hit (Bloque 4/5).
 
-    A whoosh is placed on every scene boundary (starting ``CUT_WHOOSH_LEAD``
-    before it so the sweep lands on the cut) and a sub-bass impact on every
-    impact/climax or voice-less scene. The cuts stay clean: no overlap is
-    introduced, so the total duration — and therefore every ``captions.ass``
-    offset — is untouched.
+    A whoosh is placed on every OTHER scene boundary (Bloque 5: a whoosh on
+    every single cut turned repetitive; spaced odd boundaries keep the
+    punctuation subtle and rare, starting ``CUT_WHOOSH_LEAD`` before the cut
+    so the sweep lands on it) and a sub-bass impact on every impact/climax or
+    voice-less scene. The cuts stay clean: no overlap is introduced, so the
+    total duration — and therefore every ``captions.ass`` offset — is
+    untouched.
     """
     events: list[tuple[str, float]] = []
     offset = 0.0
     for index, item in enumerate(plan):
-        if index > 0:
+        if index > 0 and index % 2 == 1:
             events.append(("whoosh", max(0.0, offset - CUT_WHOOSH_LEAD)))
         if item.impact:
             events.append(("impact", offset))

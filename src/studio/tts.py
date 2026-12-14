@@ -5,13 +5,19 @@ the manifest's ``voice_instruct`` voice-design prompt. Runs fully local on the
 RTX 5090: Strata is unloaded from VRAM first (``no_unload=True`` skips that
 step), the model always loads with SDPA attention (flash_attention_2 is not
 installed in this environment), and the manifest is saved after every scene so
-an interrupted run never loses completed audio.
+an interrupted run never loses completed audio. Every take is trimmed of
+excessive leading/trailing silence (numpy amplitude detection, Bloque 5) and
+guarded against TTS runaway loops: takes longer than
+``max(7.0, scene.duration_sec * 3.0)`` seconds are retried up to twice and,
+if still too long, accepted with a warning.
 """
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 
+import numpy as np
 import soundfile as sf
 import torch
 from qwen_tts import Qwen3TTSModel
@@ -25,6 +31,17 @@ from studio.vram import free_comfyui, unload_strata
 LANGUAGE_NAMES = {"en": "English", "es": "Spanish", "ja": "Japanese"}
 
 AUDIO_SUBDIR = "03_audio"
+
+#: Maximum silence kept at each end of a narration wav (Bloque 5 trim).
+SILENCE_MARGIN_SEC = 0.15
+#: Samples below ``peak * this fraction`` count as silence.
+SILENCE_PEAK_FRACTION = 0.02
+#: Anti-loop guard: a narration longer than ``max(min, duration_sec * factor)``
+#: seconds is a Qwen3-TTS runaway (looping syllables, endless tails) — retry,
+#: then accept with a warning if it persists.
+LOOP_GUARD_MIN_SEC = 7.0
+LOOP_GUARD_FACTOR = 3.0
+LOOP_MAX_RETRIES = 2
 
 
 def render_audio(
@@ -78,6 +95,31 @@ def render_audio(
     return manifest
 
 
+def _trim_silence(waveform: np.ndarray, sample_rate: int) -> np.ndarray:
+    """Cut leading/trailing silence, keeping a small pad on both ends.
+
+    Amplitude detection against the peak: everything below ``peak *
+    SILENCE_PEAK_FRACTION`` counts as silence. At most ``SILENCE_MARGIN_SEC``
+    of silence survives on each end; pauses inside the narration are never
+    touched. All-silence and empty input are returned untouched.
+    """
+    if waveform.size == 0:
+        return waveform
+    peak = float(np.max(np.abs(waveform)))
+    if peak <= 0.0:
+        return waveform
+    loud = np.flatnonzero(np.abs(waveform) >= peak * SILENCE_PEAK_FRACTION)
+    pad = int(SILENCE_MARGIN_SEC * sample_rate)
+    start = max(0, int(loud[0]) - pad)
+    end = min(waveform.size, int(loud[-1]) + pad + 1)
+    return waveform[start:end]
+
+
+def _loop_limit(scene: Scene) -> float:
+    """Anti-loop duration ceiling: ``max(7.0s, scene.duration_sec * 3.0)``."""
+    return max(LOOP_GUARD_MIN_SEC, scene.duration_sec * LOOP_GUARD_FACTOR)
+
+
 def _render_one(
     project_dir: Path,
     manifest: ProjectManifest,
@@ -85,15 +127,39 @@ def _render_one(
     language: str,
     model: Qwen3TTSModel,
 ) -> None:
-    """Generate one scene's narration wav, update the scene and persist it."""
-    wavs, sample_rate = model.generate_voice_design(
-        text=scene.narration_text,
-        language=language,
-        instruct=manifest.voice_instruct,
-    )
+    """Generate one scene's narration wav (trimmed, loop-guarded), persist it."""
     audio_file = project_dir / AUDIO_SUBDIR / scene_asset_filename(scene.scene_id, "wav")
     audio_file.parent.mkdir(parents=True, exist_ok=True)
-    sf.write(audio_file, wavs[0], sample_rate)
+    limit = _loop_limit(scene)
+    audio = np.zeros(0, dtype=np.float32)
+    sample_rate = 24000
+    for attempt in range(1 + LOOP_MAX_RETRIES):
+        wavs, sample_rate = model.generate_voice_design(
+            text=scene.narration_text,
+            language=language,
+            instruct=manifest.voice_instruct,
+        )
+        waveform = np.asarray(wavs[0], dtype=np.float32).reshape(-1)
+        audio = _trim_silence(waveform, sample_rate)
+        duration = audio.size / float(sample_rate)
+        if duration <= limit:
+            break
+        if attempt < LOOP_MAX_RETRIES:
+            warnings.warn(
+                f"scene {scene.scene_id}: narration ran {duration:.1f}s "
+                f"(limit {limit:.1f}s); retrying {attempt + 1}/{LOOP_MAX_RETRIES}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        else:
+            warnings.warn(
+                f"scene {scene.scene_id}: narration still {duration:.1f}s "
+                f"(limit {limit:.1f}s) after {LOOP_MAX_RETRIES} retries; "
+                "Qwen3-TTS may be looping — accepting the take anyway",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+    sf.write(audio_file, audio, sample_rate)
     scene.audio_path = f"{AUDIO_SUBDIR}/{audio_file.name}"
     scene.audio_status = "rendered"
     persist_manifest(project_dir, manifest)

@@ -101,8 +101,12 @@ FFmpeg for the final mix):
    Qwen3-TTS voice-design renders `03_audio/scene_0X.wav` for every scene with
    narration text, using `manifest.voice_instruct` as the voice prompt. Language
    `"en"`, `"es"` or `"ja"` is passed to the model's voice design (Japanese
-   included). On CUDA it unloads Strata and frees ComfyUI first (`--no-unload`
-   skips the Strata step); the manifest is saved after every scene.
+   included). Every take is trimmed of excessive leading/trailing silence
+   (numpy amplitude detection, 0.15 s margin kept per end) and guarded against
+   runaway loops: takes longer than `max(7 s, scene duration × 3)` are retried
+   up to twice and accepted with a warning if they persist. On CUDA it unloads
+   Strata and frees ComfyUI first (`--no-unload` skips the Strata step); the
+   manifest is saved after every scene.
 3. **Subtitles** (`studio subtitles projects/<slug>`): faster-whisper (int8) aligns
    every narration word-by-word into `04_subtitles/captions.ass`: a hook overlay for
    the first 2.8 s plus 2–4 word karaoke blocks (yellow base, cyan active word).
@@ -113,8 +117,11 @@ FFmpeg for the final mix):
    every clip to 1080×1920@24, extends scenes whose audio runs long (`setpts`),
    concatenates in order, mixes a music bed (priority: `--music` → the project's
    generated bed `manifest.music_path` → `assets/music/` deterministic pick →
-   generated 55 Hz drone + filtered rain fallback) with auto-ducking
-   (`sidechaincompress`), normalizes loudness (`loudnorm=I=-14:TP=-1.5:LRA=11`),
+   generated 55 Hz drone + filtered rain fallback) at a present cinematic gain
+   (`MUSIC_VOLUME = 0.90` on real and fallback beds alike) with gentle auto-ducking
+   (`sidechaincompress threshold=0.08:ratio=3.5:release=350` — the score keeps
+   breathing behind the voice), normalizes loudness
+   (`loudnorm=I=-14:TP=-1.5:LRA=11`),
    burns the subtitles and exports `05_output/draft.mp4`. The default encode is
    libx264 HQ (`-preset slow -crf 16 -pix_fmt yuv420p`, Ryzen 9950X3D);
    `--fast-nvenc` switches to h264_nvenc with a libx264 fallback.
@@ -127,12 +134,18 @@ re-processing.
 ## Japanese narration & original soundtracks
 
 - **Japanese reels** (`studio new --lang ja`): the Director writes short dramatic
-  Japanese `narration_text` (Qwen3-TTS synthesizes it with the "Japanese" voice
-  language) plus a per-scene `subtitle_text`: the exact punchy ENGLISH translation
-  shown as karaoke subtitles, synced to the real Japanese speech window.
+  Japanese `narration_text` in **hiragana/katakana phonetic script only, never
+  kanji** (Qwen3-TTS can mispronounce ambiguous kanji — e.g. `神羅天征` is written
+  `しんらてんせい！`), synthesized with the "Japanese" voice language, plus a
+  per-scene `subtitle_text`: the exact punchy ENGLISH translation shown as
+  karaoke subtitles, synced to the real Japanese speech window. For ja reels,
+  ALL audience-facing metadata is also ENGLISH (`hook_text_overlay`, `caption`,
+  `cta_comment_question`, `hashtags`); Japanese appears only in the narration.
   `subtitle_language` records the subtitle language (`"en"` for ja reels; null for
   en/es, where `subtitle_text` stays null and subtitles come from the whisper
-  transcript).
+  transcript). Character ethnicity in `character_profiles`/`image_prompt` is
+  flexible — the Director never forces "young Japanese man" as a template; it
+  follows the idea/user canon instead.
 - **Original soundtracks** (`studio music projects/<slug> [--tags "..."] [--lyrics "..."]
   [--force] [--no-unload]`): ACE-Step 1.5 in ComfyUI renders an episode-original
   music bed from `manifest.music_mood` (style tags) and `manifest.music_lyrics`
@@ -158,10 +171,11 @@ Final-block upgrades on top of Bloque 3 (all local except the TikTok upload):
    Fontsize=76 bold with thick border; orphan 1-word tails are absorbed or
    rebalanced so no single-word blocks appear.
 3. **Cut SFX** (assembly): clean cuts (no overlap → total duration untouched →
-   `captions.ass` stays frame-accurate) with a whoosh on every scene boundary and
-   a sub-bass impact on impact/climax or voice-less scenes. Drop `whoosh.*` /
-   `impact.*` files into `assets/sfx/` to override the FFmpeg-generated ones;
-   everything is mixed below the -14 LUFS loudnorm target.
+   `captions.ass` stays frame-accurate) with a subtle whoosh (volume 0.18) on
+   spaced scene boundaries (every other cut — never repetitive, never louder
+   than the voice) and a sub-bass impact on impact/climax or voice-less scenes.
+   Drop `whoosh.*` / `impact.*` files into `assets/sfx/` to override the
+   FFmpeg-generated ones; everything is mixed below the -14 LUFS loudnorm target.
 4. **Encode**: libx264 HQ default (`-preset slow -crf 16`); `--fast-nvenc`
    (assemble/build) opts into h264_nvenc with libx264 fallback. Corrupt or
    zero-length clips are rejected with a clear error before the filtergraph runs.

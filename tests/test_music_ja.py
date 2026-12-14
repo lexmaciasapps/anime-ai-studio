@@ -14,6 +14,10 @@ Covers (mocked httpx/soundfile/whisper only: no GPU, no real network):
   S5 assemble: _resolve_music priority explicit > project bed > assets > None.
   S6 cli/mcp: `studio music`, `--lang ja`, the build music hook and the
      generate_music MCP tool (VRAM freed even on failure).
+  Bloque 5 (post-review of pain_destroys_konoha draft): hiragana/katakana
+     phonetics for ja narration, flexible ethnicity, English metadata for ja
+     reels, strict physical chronology, TTS silence trim + anti-loop guard,
+     and the present-music / subtle-whoosh mix.
 """
 
 from __future__ import annotations
@@ -164,6 +168,8 @@ def test_language_names_include_japanese() -> None:
 
 class _FakeQwen3TTS:
     loads: ClassVar[list[tuple[str, dict, Any]]] = []
+    #: Per-call waveform queue (popped FIFO); empty -> default loud 1s tone.
+    queue: ClassVar[list[np.ndarray]] = []
 
     def __init__(self, name: str, **kwargs: Any) -> None:
         self.name = name
@@ -176,24 +182,34 @@ class _FakeQwen3TTS:
         cls.loads.append((name, kwargs, instance))
         return instance
 
-    def generate_voice_design(self, **kwargs: Any) -> tuple[list[Any], int]:
+    def generate_voice_design(self, **kwargs: Any) -> tuple[list[np.ndarray], int]:
         self.generate_calls.append(kwargs)
-        return ([object()], 24000)
+        wave = (
+            _FakeQwen3TTS.queue.pop(0)
+            if _FakeQwen3TTS.queue
+            else np.full(24000, 0.25, dtype=np.float32)
+        )
+        return ([wave], 24000)
 
 
 class _FakeSFWrite:
     def __init__(self, project_dir: Path) -> None:
         self.project_dir = project_dir
+        self.calls: list[tuple[Path, np.ndarray, int]] = []
 
     def write(self, path: Any, data: Any, sample_rate: int) -> None:
-        Path(str(path)).parent.mkdir(parents=True, exist_ok=True)
-        Path(str(path)).write_bytes(b"wav-placeholder")
+        audio_path = Path(str(path))
+        audio_path.parent.mkdir(parents=True, exist_ok=True)
+        self.calls.append((audio_path, np.asarray(data), sample_rate))
+        audio_path.write_bytes(b"wav-placeholder")
 
 
 def _tts_env(monkeypatch: pytest.MonkeyPatch, project_dir: Path) -> SimpleNamespace:
     _FakeQwen3TTS.loads.clear()
+    _FakeQwen3TTS.queue.clear()
     monkeypatch.setattr(tts, "Qwen3TTSModel", _FakeQwen3TTS)
-    monkeypatch.setattr(tts, "sf", _FakeSFWrite(project_dir))
+    fake_sf = _FakeSFWrite(project_dir)
+    monkeypatch.setattr(tts, "sf", fake_sf)
     monkeypatch.setattr(
         tts,
         "torch",
@@ -204,7 +220,9 @@ def _tts_env(monkeypatch: pytest.MonkeyPatch, project_dir: Path) -> SimpleNamesp
     )
     monkeypatch.setattr(tts, "unload_strata", lambda **kw: True)
     monkeypatch.setattr(tts, "free_comfyui", lambda **kw: True)
-    return SimpleNamespace(tts=tts, settings=make_settings(tts_device="cuda:0"))
+    return SimpleNamespace(
+        tts=tts, fake_sf=fake_sf, settings=make_settings(tts_device="cuda:0")
+    )
 
 
 def test_tts_renders_japanese_narration_with_japanese_voice(
@@ -748,3 +766,180 @@ def test_mcp_generate_music_frees_vram_on_failure(
         mcp_server.generate_music("ep1")
     assert closed == [True]
     assert len(freed) == 1
+
+
+# ---------------------------------------------------------------------------
+# Bloque 5 — Director prompt: hiragana phonetics, flexible ethnicity,
+# English metadata for ja reels, strict physical chronology
+# ---------------------------------------------------------------------------
+
+
+def test_prompt_requires_hiragana_katakana_for_ja_narration() -> None:
+    text = _normalized_prompt()
+    assert "HIRAGANA/KATAKANA" in text
+    assert "NEVER in kanji" in text
+    assert "しんらてんせい！" in text
+    assert "いたみを かんじろ。" in text
+    assert "このせかいに いたみを。" in text
+    # The old kanji-first examples are gone from the guidance.
+    assert '"痛みを感じろ。" or "神羅天征！"' not in text
+
+
+def test_prompt_requires_english_metadata_for_ja_reels() -> None:
+    text = _normalized_prompt()
+    assert "ALL audience-facing text" in text
+    assert (
+        "subtitle_text, hook_text_overlay, caption, cta_comment_question and "
+        "hashtags" in text
+    )
+    # The old "metadata stays in the reel language" rule is gone for ja.
+    assert (
+        "Caption, hook_text_overlay and cta_comment_question stay in the reel "
+        "language" not in text
+    )
+
+
+def test_prompt_ethnicity_is_flexible_not_a_template() -> None:
+    text = _normalized_prompt()
+    assert "ETHNICITY IS FLEXIBLE, NEVER A DEFAULT TEMPLATE" in text
+    assert 'never force "young Japanese man"' in text
+    assert (
+        "European Caucasian man with sharp chiseled facial structure, high "
+        "straight nose bridge, pale porcelain skin" in text
+    )
+
+
+def test_prompt_requires_strict_physical_chronology() -> None:
+    text = _normalized_prompt()
+    assert "STRICT PHYSICAL CHRONOLOGY" in text
+    assert "NEVER jump backwards" in text
+
+
+# ---------------------------------------------------------------------------
+# Bloque 5 — tts: silence trim + anti-loop guard
+# ---------------------------------------------------------------------------
+
+
+def _single_narration_project(
+    tmp_path: Path, duration_sec: float, *, name: str = "tts_guard"
+) -> Path:
+    """4-scene manifest where only scene 1 has narration (others are skipped).
+
+    Scene 1 gets ``duration_sec``; scenes 2-4 keep the 4.0s default. With
+    ``duration_sec=3.0`` the total is exactly 15.0s (schema minimum) and the
+    loop-guard limit is max(7.0, 3.0*3.0) = 9.0s.
+    """
+    data = manifest_dict(project_id="tts_guard_test")
+    data["scenes"][0]["duration_sec"] = duration_sec
+    for scene in data["scenes"][1:]:
+        scene["narration_text"] = ""
+    return write_project(tmp_path, data, name=name)
+
+
+def test_tts_trims_leading_and_trailing_silence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sr = 24000
+    pad = int(tts.SILENCE_MARGIN_SEC * sr)  # 0.15s -> 3600 samples
+    tone = np.full(sr, 0.8, dtype=np.float32)  # 1.0s of voice
+    silence = np.zeros(sr // 2, dtype=np.float32)  # 0.5s of silence per side
+    project_dir = _single_narration_project(tmp_path, duration_sec=3.0)
+    env = _tts_env(monkeypatch, project_dir)  # clears the queue, so enqueue after
+    _FakeQwen3TTS.queue.append(np.concatenate([silence, tone, silence]))
+    env.tts.render_audio(project_dir, settings=env.settings)
+    path, data, rate = env.fake_sf.calls[0]
+    assert path.name == "scene_01.wav"
+    assert rate == sr
+    # 1.0s of voice + exactly the 0.15s pad on each side: the 0.5s tails are gone.
+    assert data.size == sr + 2 * pad
+    assert np.all(data[:pad] == 0.0)
+    assert np.all(data[-pad:] == 0.0)
+    assert np.all(data[pad:-pad] == 0.8)
+
+
+def test_tts_anti_loop_retries_runaway_take(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sr = 24000
+    # Scene 3.0s -> limit max(7.0, 9.0) = 9.0s; a 10s take is a runaway loop.
+    runaway = np.full(int(10.0 * sr), 0.8, dtype=np.float32)
+    clean = np.full(sr, 0.8, dtype=np.float32)
+    project_dir = _single_narration_project(tmp_path, duration_sec=3.0)
+    env = _tts_env(monkeypatch, project_dir)  # clears the queue, so enqueue after
+    _FakeQwen3TTS.queue.extend([runaway, clean])
+    with pytest.warns(RuntimeWarning, match="retrying 1/2"):
+        env.tts.render_audio(project_dir, settings=env.settings)
+    _, _, model = _FakeQwen3TTS.loads[0]
+    assert len(model.generate_calls) == 2  # runaway + one retry
+    _, data, _ = env.fake_sf.calls[0]
+    assert data.size == sr  # the clean retry was saved
+
+
+def test_tts_anti_loop_accepts_with_warning_when_limit_persists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sr = 24000
+    runaway = np.full(int(10.0 * sr), 0.8, dtype=np.float32)
+    project_dir = _single_narration_project(tmp_path, duration_sec=3.0)
+    env = _tts_env(monkeypatch, project_dir)  # clears the queue, so enqueue after
+    _FakeQwen3TTS.queue.extend([runaway, runaway, runaway])
+    with pytest.warns(RuntimeWarning, match="accepting the take anyway"):
+        env.tts.render_audio(project_dir, settings=env.settings)
+    _, _, model = _FakeQwen3TTS.loads[0]
+    # 1 initial take + 2 retries, then accepted anyway with the warning.
+    assert len(model.generate_calls) == 3
+    _, data, _ = env.fake_sf.calls[0]
+    assert data.size == int(10.0 * sr)
+
+
+# ---------------------------------------------------------------------------
+# Bloque 5 — assemble: present music bed, spaced subtle whoosh
+# ---------------------------------------------------------------------------
+
+
+def test_bloque5_mix_constants() -> None:
+    assert assemble.MUSIC_VOLUME == 0.90
+    assert assemble.WHOOSH_VOLUME == 0.18
+    assert assemble.IMPACT_VOLUME == 0.9
+
+
+def test_music_branch_applies_explicit_gain_to_real_and_fallback_beds(
+    tmp_path: Path,
+) -> None:
+    # Real ACE-Step bed: looped input, trimmed, explicit MUSIC_VOLUME gain.
+    bed = tmp_path / "bgm.mp3"
+    bed.write_bytes(b"bed")
+    inputs: list[str] = []
+    filters: list[str] = []
+    nxt = assemble._append_music_branch(inputs, filters, 0, 30.0, bed)
+    assert nxt == 1
+    assert inputs[:3] == ["-stream_loop", "-1", "-i"]
+    assert any("atrim=duration=30.000" in f and "volume=0.9[msc]" in f for f in filters)
+
+    # FFmpeg fallback drone/rain bed: same explicit gain (was 0.5).
+    inputs_fb: list[str] = []
+    filters_fb: list[str] = []
+    assemble._append_music_branch(inputs_fb, filters_fb, 0, 30.0, None)
+    assert any("volume=0.9[msc]" in f for f in filters_fb)
+
+
+def test_sfx_events_place_whoosh_on_spaced_boundaries_only() -> None:
+    plan = [
+        assemble._ScenePlan(
+            clip=Path(f"scene_{i:02d}.mp4"),
+            audio=Path(f"scene_{i:02d}.wav") if i < 2 else None,
+            clip_dur=5.0,
+            eff_dur=5.0,
+            impact=i >= 2,
+        )
+        for i in range(4)
+    ]
+    events = assemble._sfx_events(plan)
+    whoosh = [start for kind, start in events if kind == "whoosh"]
+    # Only odd boundaries (after scenes 1 and 3), each leading by 0.18s.
+    assert whoosh == [
+        5.0 - assemble.CUT_WHOOSH_LEAD,
+        15.0 - assemble.CUT_WHOOSH_LEAD,
+    ]
+    impacts = [start for kind, start in events if kind == "impact"]
+    assert impacts == [10.0, 15.0]

@@ -271,6 +271,14 @@ def _assemble_env(
     monkeypatch.setattr(
         assemble, "sf", SimpleNamespace(info=_FakeSFInfo(audio_durations or {}))
     )
+    # Hermetic settings: assemble must never pick up real music/SFX beds from
+    # the developer's assets/ dir (an assets/music/*.mp3 would silently switch
+    # the FFmpeg fallback-bed branch and skew SFX/graph assertions).
+    monkeypatch.setattr(
+        assemble,
+        "get_settings",
+        lambda: Settings(_env_file=None, assets_dir=Path("/nonexistent-studio-assets")),
+    )
     return SimpleNamespace(assemble=assemble, ffmpeg=ffmpeg)
 
 
@@ -309,21 +317,39 @@ def test_missing_clip_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 
 
 # ---------------------------------------------------------------------------
-# S5 — cut SFX: whoosh per boundary, impacts, custom files, exact sync
+# S5 — cut SFX: whoosh on spaced boundaries, impacts, custom files, exact sync
 # ---------------------------------------------------------------------------
 
 
-def test_whoosh_on_every_boundary_with_lead(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_whoosh_on_spaced_boundaries_with_lead(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     project_dir = _make_project(tmp_path)
     env = _assemble_env(monkeypatch, audio_durations=_AUDIO_TWO)
     env.assemble.render_final(project_dir)
     graph = _graph_of(env)
-    # 4 scenes of 5.0s -> boundaries at 5/10/15s; whoosh leads by 0.18s.
+    # 4 scenes of 5.0s -> boundaries at 5/10/15s. Bloque 5: whooshes only on
+    # spaced (odd) boundaries — after scenes 1 and 3 — leading by 0.18s.
     assert "adelay=4820:all=1" in graph
-    assert "adelay=9820:all=1" in graph
     assert "adelay=14820:all=1" in graph
-    # 3 whoosh + 2 impacts (scenes 3-4 are voice-less) = 5 SFX events.
-    assert _sfx_label_count(graph) == 5
+    assert "adelay=9820:all=1" not in graph
+    # Bloque 5: the whoosh is a subtle touch (0.18), never louder than the voice.
+    assert "volume=0.18," in graph
+    # 2 whoosh + 2 impacts (scenes 3-4 are voice-less) = 4 SFX events.
+    assert _sfx_label_count(graph) == 4
+
+
+def test_music_bed_gain_and_soft_ducking(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project_dir = _make_project(tmp_path)
+    env = _assemble_env(monkeypatch, audio_durations=_AUDIO_TWO)
+    env.assemble.render_final(project_dir)
+    graph = _graph_of(env)
+    # Bloque 5: the music bed is explicit and present (0.90 gain) ...
+    assert "volume=0.9[msc]" in graph
+    # ... and the ducking is gentle enough for the score to breathe behind
+    # the voice (was threshold=0.05:ratio=8:release=400).
+    assert (
+        "sidechaincompress=threshold=0.08:ratio=3.5:attack=20:release=350[ducked]"
+        in graph
+    )
 
 
 def test_impact_on_voiceless_scenes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -341,7 +367,7 @@ def test_impact_keyword_scene_adds_hit(tmp_path: Path, monkeypatch: pytest.Monke
     env.assemble.render_final(project_dir)
     graph = _graph_of(env)
     assert "adelay=0:all=1" in graph
-    assert _sfx_label_count(graph) == 6  # 3 whoosh + 3 impacts
+    assert _sfx_label_count(graph) == 5  # 2 spaced whoosh + 3 impacts
 
 
 def test_custom_sfx_files_override_generated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
