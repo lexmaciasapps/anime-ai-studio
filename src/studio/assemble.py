@@ -1,17 +1,23 @@
-"""Studio-style FFmpeg final assembly (Bloque 3 + Bloque 4).
+"""Studio-style FFmpeg final assembly (Bloque 3 + Bloque 4 + Bloque 6).
 
 Builds ``05_output/draft.mp4`` from the rendered keyframe clips and the TTS
-narration: every scene is normalized to 1080x1920@24, timed with the shared
+narration: every scene is normalized to the reel's aspect resolution
+(1080x1920 vertical, 1920x1080 widescreen) at 24 fps, timed with the shared
 effective-duration rule (``max(clip_dur, audio_dur + 0.35)`` — narration always
 gets its full length plus a small tail, and slower clips are speed-adjusted),
-concatenated in scene order, mixed with a music bed (a present, cinematic 0.90
+concatenated in scene order, mixed with a music bed (a present, cinematic 0.70
 gain, ducked gently under the narration via ``sidechaincompress``),
 loudness-normalized for social platforms, and the karaoke subtitles are burned
 in. Bloque 4 adds clean Buzzy-AI cuts with a subtle whoosh on spaced scene
 boundaries and a sub-bass impact on impact/climax or voice-less scenes (total
-duration is untouched, so ``captions.ass`` stays frame-accurate). libx264 HQ
-(slow/CRF 16) is the default encode for the Ryzen 9950X3D; ``fast_nvenc``
-opts into h264_nvenc with a libx264 fallback.
+duration is untouched, so ``captions.ass`` stays frame-accurate).
+
+Bloque 6 ("Calidad Cine Pro"): optional 35mm cinema grade
+(``cinema_grade=True``: contrast/saturation shaping, vignette and film grain
+before the subtitle burn), a clarity EQ on the voice layer, and per-clip MMAudio
+foley that replaces the synthetic cut SFX whenever foley tracks exist on disk.
+libx264 HQ (slow/CRF 16) is the default encode for the Ryzen 9950X3D;
+``fast_nvenc`` opts into h264_nvenc with a libx264 fallback.
 """
 
 from __future__ import annotations
@@ -29,6 +35,9 @@ from studio.schemas import ProjectManifest, Scene
 
 VIDEO_WIDTH = 1080
 VIDEO_HEIGHT = 1920
+#: Bloque 6: 16:9 reels assemble at the transposed widescreen resolution.
+VIDEO_WIDTH_LANDSCAPE = 1920
+VIDEO_HEIGHT_LANDSCAPE = 1080
 VIDEO_FPS = 24
 AUDIO_SAMPLE_RATE = 48000
 #: Extra silence appended after each narration so the last word never clips (S7).
@@ -52,6 +61,14 @@ CUT_WHOOSH_LEAD = 0.18
 #: the voice and never repetitive; spaced boundaries in ``_sfx_events``.
 WHOOSH_VOLUME = 0.18
 IMPACT_VOLUME = 0.9
+#: Bloque 6: MMAudio foley sits between the voice and the music bed.
+FOLEY_VOLUME = 0.65
+#: Bloque 6: subtle voice clarity chain (presence lift, rumble cut).
+VOICE_CLARITY_FILTERS = "highpass=f=85,equalizer=f=3000:t=q:w=1.5:g=2.0"
+#: Bloque 6: 35mm Seedance-style grade applied before the subtitle burn.
+CINEMA_GRADE_FILTERS = (
+    "eq=contrast=1.05:saturation=0.92,vignette=PI/5,noise=alls=2:allf=t+u"
+)
 #: Music bed gain: with the sidechaincompress input order fixed (the bed is
 #: the first input and now actually survives the mix), 0.70 balances against
 #: the gentle 3.5:1 ducking without masking the narration; the final loudnorm
@@ -91,6 +108,15 @@ class _ScenePlan:
     eff_dur: float
     #: Bloque 4: impact/climax keyword in sfx_cue/motion_prompt, or no narration.
     impact: bool = False
+    #: Bloque 6: per-clip MMAudio foley on disk, or None.
+    foley: Path | None = None
+
+
+def _video_size(manifest: ProjectManifest) -> tuple[int, int]:
+    """Assembly resolution for the manifest's aspect ratio (Bloque 6)."""
+    if manifest.aspect_ratio == "16:9":
+        return VIDEO_WIDTH_LANDSCAPE, VIDEO_HEIGHT_LANDSCAPE
+    return VIDEO_WIDTH, VIDEO_HEIGHT
 
 
 def render_final(
@@ -99,6 +125,7 @@ def render_final(
     settings: Settings | None = None,
     music: Path | None = None,
     fast_nvenc: bool = False,
+    cinema_grade: bool = True,
 ) -> ProjectManifest:
     """Assemble the draft reel and record ``final_video_path`` in the manifest.
 
@@ -108,17 +135,25 @@ def render_final(
     FFmpeg-synthesized bed (55 Hz sub-bass drone + filtered rain) is generated
     instead so the reel is never silent. ``fast_nvenc`` trades the default
     libx264 HQ encode for h264_nvenc (libx264 fallback on failure).
+
+    Bloque 6: the output resolution follows ``manifest.aspect_ratio``;
+    ``cinema_grade=False`` skips the 35mm grade; scenes with a foley track on
+    disk add the MMAudio foley layer and replace the synthetic cut SFX.
     """
     settings = settings or get_settings()
     manifest = load_manifest(project_dir)
     plan = plan_scenes(manifest, project_dir)
     total = sum(item.eff_dur for item in plan)
+    width, height = _video_size(manifest)
     inputs, graph, video_out = _build_graph(
         plan,
         total,
         project_dir,
         _resolve_music(settings, music, project_dir, manifest),
         settings,
+        width=width,
+        height=height,
+        cinema_grade=cinema_grade,
     )
     output = project_dir / OUTPUT_SUBDIR / DRAFT_FILENAME
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -164,6 +199,7 @@ def plan_scenes(manifest: ProjectManifest, project_dir: Path) -> list[_ScenePlan
                     clip_dur=clip_dur,
                     eff_dur=eff_dur,
                     impact=_scene_is_impact(scene),
+                    foley=_resolve_foley(project_dir, scene),
                 )
             )
         elif scene.narration_text.strip():
@@ -181,9 +217,18 @@ def plan_scenes(manifest: ProjectManifest, project_dir: Path) -> list[_ScenePlan
                     eff_dur=max(clip_dur, TAIL_PAD),
                     # Voice-less scenes are pure visual/SFX beats: always hit.
                     impact=True,
+                    foley=_resolve_foley(project_dir, scene),
                 )
             )
     return plan
+
+
+def _resolve_foley(project_dir: Path, scene: Scene) -> Path | None:
+    """The scene's MMAudio foley when recorded in the manifest AND on disk."""
+    if scene.foley_path is None:
+        return None
+    candidate = project_dir / scene.foley_path
+    return candidate if candidate.is_file() else None
 
 
 def _scene_is_impact(scene: Scene) -> bool:
@@ -263,8 +308,18 @@ def _build_graph(
     project_dir: Path,
     music: Path | None,
     settings: Settings,
+    *,
+    width: int = VIDEO_WIDTH,
+    height: int = VIDEO_HEIGHT,
+    cinema_grade: bool = True,
 ) -> tuple[list[str], str, str]:
-    """Build the ffmpeg input list, the filter_complex graph and the video output label (S7)."""
+    """Build the ffmpeg input list, the filter_complex graph and the video output label (S7).
+
+    Bloque 6: ``width``/``height`` carry the manifest's aspect resolution;
+    ``cinema_grade`` inserts the 35mm grade before the subtitle burn; scenes
+    with a foley track on disk add the ``[foleybed]`` layer and suppress the
+    repetitive synthetic cut whooshes.
+    """
     inputs: list[str] = []
     filters: list[str] = []
     idx = 0
@@ -280,8 +335,8 @@ def _build_graph(
             if ratio > 1.0:
                 vchain.append(f"setpts={ratio:.4f}*PTS")
         vchain += [
-            f"scale={VIDEO_WIDTH}:{VIDEO_HEIGHT}:force_original_aspect_ratio=increase",
-            f"crop={VIDEO_WIDTH}:{VIDEO_HEIGHT}",
+            f"scale={width}:{height}:force_original_aspect_ratio=increase",
+            f"crop={width}:{height}",
             "setsar=1",
             f"fps={VIDEO_FPS}",
         ]
@@ -312,10 +367,19 @@ def _build_graph(
     )
     filters.append(f"{segments}concat=n={count}:v=1:a=1[cv][ca]")
     idx = _append_music_branch(inputs, filters, idx, total, music)
-    idx, sfx_label = _append_sfx_branch(inputs, filters, idx, plan, settings, total)
-    # The concatenated audio feeds both the sidechain detector and the final
-    # mix, so it must be split once: ffmpeg aborts on a label consumed twice.
-    filters.append("[ca]asplit=2[ca_sc][ca_mix]")
+    # Bloque 6: per-clip MMAudio foley replaces the repetitive synthetic cut
+    # whooshes whenever at least one foley track exists on disk.
+    has_foley = any(item.foley is not None for item in plan)
+    idx, foley_label = _append_foley_branch(inputs, filters, idx, plan, total)
+    idx, sfx_label = _append_sfx_branch(
+        inputs, filters, idx, plan, settings, total, omit_whoosh=has_foley
+    )
+    # Bloque 6: subtle voice clarity (rumble cut + presence lift) applied once
+    # to the concatenated voice track, before it feeds ducking detection.
+    filters.append(f"[ca]{VOICE_CLARITY_FILTERS}[ca_eq]")
+    # The cleaned voice feeds both the sidechain detector and the final mix,
+    # so it must be split once: ffmpeg aborts on a label consumed twice.
+    filters.append("[ca_eq]asplit=2[ca_sc][ca_mix]")
     # Gentle ducking (was threshold=0.05:ratio=8) so the music bed stays
     # emotionally present behind the voice. Input order is load-bearing:
     # sidechaincompress keeps and outputs the FIRST stream and discards the
@@ -325,21 +389,68 @@ def _build_graph(
         "[msc][ca_sc]sidechaincompress="
         "threshold=0.08:ratio=3.5:attack=20:release=350[ducked]"
     )
+    # Three-layer clean mix (Bloque 6): voice [ca_mix] over the ducked bed
+    # [ducked], plus the optional foley bed and synthetic SFX bed on top.
+    mix_labels = ["[ca_mix]", "[ducked]"]
+    if foley_label is not None:
+        mix_labels.append(f"[{foley_label}]")
     if sfx_label is not None:
         # SFX ride on top of the ducked bed (Bloque 4); loudnorm still targets
         # -14 LUFS on the final mix, so nothing clips or exceeds the budget.
-        filters.append(
-            f"[ca_mix][ducked][{sfx_label}]amix=inputs=3:duration=first:normalize=0[mixed]"
-        )
-    else:
-        filters.append("[ca_mix][ducked]amix=inputs=2:duration=first:normalize=0[mixed]")
+        mix_labels.append(f"[{sfx_label}]")
+    mixed = "".join(mix_labels)
+    filters.append(
+        f"{mixed}amix=inputs={len(mix_labels)}:duration=first:normalize=0[mixed]"
+    )
     filters.append("[mixed]loudnorm=I=-14:TP=-1.5:LRA=11[mixout]")
-    captions = project_dir / CAPTIONS_SUBDIR / CAPTIONS_FILENAME
     video_out = "[cv]"
+    if cinema_grade:
+        # Bloque 6: 35mm cinema grade before the subtitle burn, so the grain
+        # and vignette never touch the text.
+        filters.append(f"[cv]{CINEMA_GRADE_FILTERS}[cgrade]")
+        video_out = "[cgrade]"
+    captions = project_dir / CAPTIONS_SUBDIR / CAPTIONS_FILENAME
     if captions.is_file():
-        filters.append(f"[cv]ass={_escape_filter_path(captions)}[vout]")
+        filters.append(f"{video_out}ass={_escape_filter_path(captions)}[vout]")
         video_out = "[vout]"
     return inputs, ";".join(filters), video_out
+
+
+def _append_foley_branch(
+    inputs: list[str], filters: list[str], idx: int, plan: list[_ScenePlan], total: float
+) -> tuple[int, str | None]:
+    """Add the MMAudio foley inputs/branch; returns ``(next_idx, foleybed|None)``.
+
+    Each scene's foley is volume-trimmed to ``FOLEY_VOLUME``, limited to the
+    scene's effective duration and delayed to the scene's start, then summed
+    into one ``[foleybed]`` stream. Scenes without foley contribute silence,
+    so the bed length always matches the reel. Returns ``None`` when no scene
+    has a foley track on disk.
+    """
+    labels: list[str] = []
+    offset = 0.0
+    for index, item in enumerate(plan):
+        if item.foley is not None:
+            inputs += ["-i", str(item.foley)]
+            delay_ms = max(0, round(offset * 1000))
+            label = f"foley{len(labels)}"
+            filters.append(
+                f"[{idx}:a]aresample={AUDIO_SAMPLE_RATE},"
+                f"atrim=duration={item.eff_dur:.3f},asetpts=PTS-STARTPTS,"
+                f"volume={FOLEY_VOLUME},adelay={delay_ms}:all=1,"
+                f"aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=mono[{label}]"
+            )
+            labels.append(label)
+        offset += item.eff_dur
+    if not labels:
+        return idx, None
+    mixed = "".join(f"[{label}]" for label in labels)
+    filters.append(
+        f"{mixed}amix=inputs={len(labels)}:duration=longest:normalize=0,"
+        f"atrim=duration={total:.3f},"
+        f"aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=mono[foleybed]"
+    )
+    return idx + len(labels), "foleybed"
 
 
 def _append_music_branch(
@@ -378,8 +489,10 @@ def _append_music_branch(
     return idx
 
 
-def _sfx_events(plan: list[_ScenePlan]) -> list[tuple[str, float]]:
-    """(kind, start-seconds) for every sound-design hit (Bloque 4/5).
+def _sfx_events(
+    plan: list[_ScenePlan], omit_whoosh: bool = False
+) -> list[tuple[str, float]]:
+    """(kind, start-seconds) for every sound-design hit (Bloque 4/5/6).
 
     A whoosh is placed on every OTHER scene boundary (Bloque 5: a whoosh on
     every single cut turned repetitive; spaced odd boundaries keep the
@@ -388,11 +501,15 @@ def _sfx_events(plan: list[_ScenePlan]) -> list[tuple[str, float]]:
     voice-less scene. The cuts stay clean: no overlap is introduced, so the
     total duration — and therefore every ``captions.ass`` offset — is
     untouched.
+
+    Bloque 6: ``omit_whoosh=True`` (MMAudio foley exists) drops the synthetic
+    cut whooshes entirely — the foley bed owns the scene transitions — while
+    the impact hits stay as the low-end accent.
     """
     events: list[tuple[str, float]] = []
     offset = 0.0
     for index, item in enumerate(plan):
-        if index > 0 and index % 2 == 1:
+        if not omit_whoosh and index > 0 and index % 2 == 1:
             events.append(("whoosh", max(0.0, offset - CUT_WHOOSH_LEAD)))
         if item.impact:
             events.append(("impact", offset))
@@ -422,9 +539,11 @@ def _append_sfx_branch(
     plan: list[_ScenePlan],
     settings: Settings,
     total: float,
+    *,
+    omit_whoosh: bool = False,
 ) -> tuple[int, str | None]:
     """Add the SFX inputs/branch and return ``(next_idx, sfxbed-label-or-None)``."""
-    events = _sfx_events(plan)
+    events = _sfx_events(plan, omit_whoosh=omit_whoosh)
     if not events:
         return idx, None
     custom = {

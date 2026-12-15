@@ -108,9 +108,17 @@ class Scene(BaseModel):
     image_status: AssetStatus = "pending"
     clip_status: AssetStatus = "pending"
     audio_status: AssetStatus = "pending"
+    foley_status: AssetStatus = "pending"
     image_path: str | None = None
     clip_path: str | None = None
     audio_path: str | None = None
+    foley_path: str | None = Field(
+        default=None,
+        description=(
+            "Project-relative path of the MMAudio-generated foley track for this "
+            "clip (e.g. '03_audio/scene_01_foley.mp3'); None until it is rendered."
+        ),
+    )
 
     @field_validator("character_refs")
     @classmethod
@@ -149,7 +157,21 @@ class ProjectManifest(BaseModel):
         ),
     )
     target_duration_sec: float = Field(ge=15.0, le=95.0)
-    aspect_ratio: Literal["9:16"] = "9:16"
+    aspect_ratio: Literal["9:16", "16:9"] = Field(
+        default="9:16",
+        description=(
+            "Output frame: '9:16' vertical reels (TikTok/Reels default) or '16:9' "
+            "widescreen cinematic format."
+        ),
+    )
+    style_mode: Literal["story", "trailer"] = Field(
+        default="story",
+        description=(
+            "'story' keeps the classic Buzzy narration pacing; 'trailer' switches to "
+            "the gritty 35mm Seedance-style action trailer look: mostly silent "
+            "action scenes with MMAudio foley and only a few iconic voice lines."
+        ),
+    )
     fps: Literal[24, 30] = 24
     hook_text_overlay: str = Field(
         description="On-screen hook for the TikTok top safe zone (max 8 words)."

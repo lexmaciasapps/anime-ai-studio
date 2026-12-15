@@ -989,8 +989,10 @@ def test_assemble_graph_splits_concat_audio_for_ducking(
     env.assemble.render_final(project_dir)
     cmd = env.ffmpeg.ffmpeg_calls[0]
     graph = cmd[cmd.index("-filter_complex") + 1]
-    # [ca] feeds the sidechain detector and the mix: split it exactly once.
-    assert "[ca]asplit=2[ca_sc][ca_mix]" in graph
+    # Bloque 6: the concatenated voice gets the clarity EQ first; [ca_eq] then
+    # feeds the sidechain detector and the mix, split exactly once.
+    assert "[ca]highpass=f=85,equalizer=f=3000:t=q:w=1.5:g=2.0[ca_eq]" in graph
+    assert "[ca_eq]asplit=2[ca_sc][ca_mix]" in graph
     # FFmpeg sidechaincompress keeps and outputs the FIRST stream and discards
     # the SECOND (the trigger), so the music bed must be first; reversed, the
     # bed is dropped and the reel has no music at all.
@@ -1122,12 +1124,18 @@ def test_build_runs_all_stages_in_order(
     (tmp_path / "03_audio" / "bgm.mp3").write_bytes(b"bed")
     calls: list[str] = []
     monkeypatch.setattr(cli, "render", lambda *args, **kwargs: calls.append("render"))
+    # Bloque 6: the foley stage runs after render whenever the MMAudio workflow
+    # is installed; patched here so the test is hermetic either way.
+    monkeypatch.setattr(
+        cli.comfy, "mmaudio_workflow_path", lambda: Path("workflows/mmaudio_api.json")
+    )
+    monkeypatch.setattr(cli, "foley", lambda *args, **kwargs: calls.append("foley"))
     monkeypatch.setattr(cli, "music", lambda *args, **kwargs: calls.append("music"))
     monkeypatch.setattr(cli, "tts", lambda *args, **kwargs: calls.append("tts"))
     monkeypatch.setattr(cli, "subtitles", lambda *args, **kwargs: calls.append("subtitles"))
     monkeypatch.setattr(cli, "assemble", lambda *args, **kwargs: calls.append("assemble"))
     cli.build(tmp_path, stage_all=False, no_unload=False)
-    assert calls == ["render", "tts", "subtitles", "assemble"]
+    assert calls == ["render", "foley", "tts", "subtitles", "assemble"]
 
 
 def test_build_stage_all_forces_full_reprocess(
@@ -1140,14 +1148,20 @@ def test_build_stage_all_forces_full_reprocess(
         cli, "render", lambda *args, **kwargs: forces.append(kwargs.get("force", False))
     )
     monkeypatch.setattr(
+        cli.comfy, "mmaudio_workflow_path", lambda: Path("workflows/mmaudio_api.json")
+    )
+    monkeypatch.setattr(
+        cli, "foley", lambda *args, **kwargs: forces.append(kwargs.get("force", False))
+    )
+    monkeypatch.setattr(
         cli, "music", lambda *args, **kwargs: forces.append(kwargs.get("force", False))
     )
     monkeypatch.setattr(cli, "tts", lambda *args, **kwargs: forces.append(kwargs.get("force", False)))
     monkeypatch.setattr(cli, "subtitles", lambda *args, **kwargs: None)
     monkeypatch.setattr(cli, "assemble", lambda *args, **kwargs: None)
     cli.build(tmp_path, stage_all=True, no_unload=False)
-    # render, music and tts all receive force=True from --stage-all.
-    assert forces == [True, True, True]
+    # render, foley, music and tts all receive force=True from --stage-all.
+    assert forces == [True, True, True, True]
 
 
 # ---------------------------------------------------------------------------

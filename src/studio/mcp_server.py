@@ -1,9 +1,9 @@
-"""Native MCP server for OpenCode (Bloque 3 + Bloque 4).
+"""Native MCP server for OpenCode (Bloque 3 + Bloque 4 + Bloque 6).
 
 Exposes the studio pipeline as MCP tools so OpenCode can create episodes,
-inspect state, apply creative feedback, render, generate soundtracks, assemble
-and upload TikTok drafts without shell commands. Every tool delegates to the
-real pipeline functions (:mod:`studio.director`, :mod:`studio.comfy`,
+inspect state, apply creative feedback, render, generate foley and soundtracks,
+assemble and upload TikTok drafts without shell commands. Every tool delegates
+to the real pipeline functions (:mod:`studio.director`, :mod:`studio.comfy`,
 :mod:`studio.tts`, :mod:`studio.subtitles`, :mod:`studio.assemble`,
 :mod:`studio.tiktok`); project arguments are always resolved inside the
 configured ``projects/`` directory.
@@ -77,14 +77,31 @@ def create_episode(
     lang: str = "en",
     duration: int = 30,
     slug: str | None = None,
+    style: str = "story",
+    aspect: str = "9:16",
 ) -> dict:
     """Create a new episode project with the Director agent (manifest + scaffold).
 
     ``idea``: creative brief. ``lang``: "en", "es" or "ja" ("ja" = Japanese
     narration with English ``subtitle_text`` per scene). ``duration``: target
-    seconds (15-95). ``slug``: optional project folder slug.
+    seconds (15-95). ``slug``: optional project folder slug. ``style``:
+    "story" (default) or "trailer" (35mm action-driven cuts). ``aspect``:
+    "9:16" vertical (default) or "16:9" widescreen.
     """
-    manifest = generate_manifest(idea, language=lang, duration=duration, slug=slug)
+    if style not in ("story", "trailer"):
+        msg = "style must be one of: story, trailer"
+        raise ValueError(msg)
+    if aspect not in ("9:16", "16:9"):
+        msg = "aspect must be one of: 9:16, 16:9"
+        raise ValueError(msg)
+    manifest = generate_manifest(
+        idea,
+        language=lang,
+        duration=duration,
+        slug=slug,
+        style_mode=style,
+        aspect_ratio=aspect,
+    )
     project_dir = scaffold_project_dir(get_settings().projects_dir, manifest)
     return {
         "project_id": manifest.project_id,
@@ -259,6 +276,53 @@ def generate_music(
     return {
         "project_id": manifest.project_id,
         "music_path": manifest.music_path,
+    }
+
+
+@server.tool()
+def generate_foley(
+    project: str,
+    scene: int | None = None,
+    force: bool = False,
+    no_unload: bool = False,
+) -> dict:
+    """Render per-clip MMAudio foley from each scene's ``sfx_cue`` (Bloque 6).
+
+    Requires ComfyUI to be running and ``workflows/mmaudio_api.json`` to be
+    installed; frees Strata from VRAM first unless ``no_unload`` is set. Each
+    foley lands in ``03_audio/scene_0X_foley.<ext>`` and the manifest's
+    ``foley_path``/``foley_status`` are updated. Returns ``foley: []`` when the
+    MMAudio workflow JSON is not installed.
+    """
+    project_dir = _resolve_project_dir(project)
+    manifest = load_manifest(project_dir)
+    if comfy.mmaudio_workflow_path() is None:
+        return {
+            "project_id": manifest.project_id,
+            "foley": [],
+            "detail": "MMAudio workflow not found (workflows/mmaudio_api.json)",
+        }
+    settings = get_settings()
+    vram.check_comfyui_health(settings=settings)
+    if not no_unload:
+        vram.unload_strata(settings=settings)
+    client = comfy.default_client()
+    try:
+        results = comfy.render_foley(
+            project_dir,
+            force=force,
+            scene_ids=None if scene is None else [scene],
+            settings=settings,
+            client=client,
+        )
+    finally:
+        client.close()
+        # Same rule as render_episode/generate_music: VRAM is freed even on
+        # halfway failure.
+        vram.free_comfyui(settings=settings)
+    return {
+        "project_id": manifest.project_id,
+        "foley": _asset_rows(results),
     }
 
 

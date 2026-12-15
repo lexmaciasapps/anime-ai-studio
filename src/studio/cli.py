@@ -149,6 +149,23 @@ def new(
         str | None,
         typer.Option("--slug", help="Optional project slug ([a-z0-9_]+)."),
     ] = None,
+    style: Annotated[
+        Literal["story", "trailer"],
+        typer.Option(
+            "--style",
+            help=(
+                "Director style mode: 'story' (default narrated reel) or 'trailer' "
+                "(35mm action-driven cuts with sparse iconic dialogue)."
+            ),
+        ),
+    ] = "story",
+    aspect: Annotated[
+        Literal["9:16", "16:9"],
+        typer.Option(
+            "--aspect",
+            help="Reel aspect ratio: '9:16' vertical (default) or '16:9' widescreen.",
+        ),
+    ] = "9:16",
     no_think: Annotated[
         bool,
         typer.Option(
@@ -174,6 +191,8 @@ def new(
             duration=duration,
             slug=slug,
             thinking=None if not no_think else False,
+            style_mode=style,
+            aspect_ratio=aspect,
         )
     except DirectorError as exc:
         console.print(f"[red]Director failed:[/red] {escape(str(exc))}")
@@ -363,11 +382,31 @@ def render(
         typer.Option("--no-unload", help="Skip the Strata VRAM unload handshake."),
     ] = False,
     width: Annotated[
-        int, typer.Option("--width", min=64, help="Clip width (Wan 2.2 I2V).")
-    ] = comfy.WAN_WIDTH,
+        int | None,
+        typer.Option(
+            "--width",
+            min=64,
+            help="Clip width (Wan 2.2 I2V; default follows aspect ratio and --hq).",
+        ),
+    ] = None,
     height: Annotated[
-        int, typer.Option("--height", min=64, help="Clip height (Wan 2.2 I2V).")
-    ] = comfy.WAN_HEIGHT,
+        int | None,
+        typer.Option(
+            "--height",
+            min=64,
+            help="Clip height (Wan 2.2 I2V; default follows aspect ratio and --hq).",
+        ),
+    ] = None,
+    hq: Annotated[
+        bool,
+        typer.Option(
+            "--hq",
+            help=(
+                "Cinema HQ clips: 20 steps, CFG 3.5, no 4-step LoRAs, "
+                "720x1280 (9:16) / 1280x720 (16:9)."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Full pipeline: refs -> cast -> keyframes (images) -> Wan 2.2 clips (clips)."""
     manifest = _load_manifest(project_dir)
@@ -416,6 +455,7 @@ def render(
                 force=force,
                 width=width,
                 height=height,
+                hq=hq,
             )
             failures += _print_results(
                 "clips", _result_rows(clip_results, lambda r: f"scene {r.scene_id:02d}")
@@ -483,6 +523,62 @@ def music(
         console.print("[yellow]No soundtrack was rendered.[/yellow]")
     else:
         console.print(f"[green]Soundtrack rendered:[/green] {path}")
+
+
+@app.command()
+def foley(
+    project_dir: Annotated[
+        Path,
+        typer.Argument(exists=True, file_okay=False, help="Project directory (with manifest.json)."),
+    ],
+    scene: Annotated[
+        int | None,
+        typer.Option(
+            "--scene",
+            min=1,
+            help="Render foley only for this scene, even if already rendered.",
+        ),
+    ] = None,
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Re-render foley for every scene with a clip."),
+    ] = False,
+    no_unload: Annotated[
+        bool,
+        typer.Option("--no-unload", help="Skip the Strata VRAM unload handshake."),
+    ] = False,
+) -> None:
+    """Render per-clip MMAudio foley from each scene's sfx_cue (Bloque 6)."""
+    if comfy.mmaudio_workflow_path() is None:
+        console.print(
+            "[yellow]MMAudio workflow not found "
+            "(workflows/mmaudio_api.json) - nothing to render.[/yellow]"
+        )
+        raise typer.Exit(code=0)
+    settings = get_settings()
+    _comfy_preflight(settings)
+    if not no_unload:
+        console.print("Unloading Strata from VRAM ...")
+        vram.unload_strata(settings=settings)
+    client = comfy.default_client()
+    try:
+        results = comfy.render_foley(
+            project_dir,
+            force=force,
+            scene_ids=None if scene is None else [scene],
+            settings=settings,
+            client=client,
+        )
+    finally:
+        client.close()
+    console.print("Freeing ComfyUI memory ...")
+    vram.free_comfyui(settings=settings)
+    failures = _print_results(
+        "foley", _result_rows(results, lambda r: f"scene {r.scene_id:02d}")
+    )
+    if failures:
+        raise typer.Exit(code=1)
+    console.print("[green]Foley complete.[/green]")
 
 
 @app.command()
@@ -595,11 +691,24 @@ def assemble(
             help="Encode with h264_nvenc (GPU) instead of the default libx264 HQ CPU encode.",
         ),
     ] = False,
+    no_cinema_grade: Annotated[
+        bool,
+        typer.Option(
+            "--no-cinema-grade",
+            help="Skip the Bloque 6 35mm grade (contrast/vignette/grain) before subtitles.",
+        ),
+    ] = False,
 ) -> None:
     """Assemble the studio draft reel 05_output/draft.mp4 with FFmpeg."""
     settings = get_settings()
     try:
-        manifest = render_final(project_dir, settings=settings, music=music, fast_nvenc=fast_nvenc)
+        manifest = render_final(
+            project_dir,
+            settings=settings,
+            music=music,
+            fast_nvenc=fast_nvenc,
+            cinema_grade=not no_cinema_grade,
+        )
     except RuntimeError as exc:
         console.print(f"[red]{escape(str(exc))}[/red]")
         raise typer.Exit(code=1) from exc
@@ -644,14 +753,35 @@ def build(
             help="Encode the final assembly with h264_nvenc (GPU) instead of libx264 HQ CPU.",
         ),
     ] = False,
+    hq: Annotated[
+        bool,
+        typer.Option(
+            "--hq",
+            help="Cinema HQ clips (Wan 20 steps, CFG 3.5, no 4-step LoRAs).",
+        ),
+    ] = False,
+    no_cinema_grade: Annotated[
+        bool,
+        typer.Option(
+            "--no-cinema-grade",
+            help="Skip the Bloque 6 35mm grade in the final assembly.",
+        ),
+    ] = False,
 ) -> None:
-    """Run everything pending in order: render -> music -> tts -> subtitles -> assemble."""
-    render(project_dir, stage="all", scene=None, force=stage_all, no_unload=no_unload)
+    """Run everything pending in order: render -> foley -> music -> tts -> subtitles -> assemble."""
+    render(project_dir, stage="all", scene=None, force=stage_all, no_unload=no_unload, hq=hq)
+    if comfy.mmaudio_workflow_path() is not None:
+        foley(project_dir, scene=None, force=stage_all, no_unload=no_unload)
     if _music_pending(project_dir, stage_all=stage_all):
         music(project_dir, tags=None, lyrics=None, force=stage_all, no_unload=no_unload)
     tts(project_dir, scene=None, force=stage_all, no_unload=no_unload)
     subtitles(project_dir)
-    assemble(project_dir, music=None, fast_nvenc=fast_nvenc)
+    assemble(
+        project_dir,
+        music=None,
+        fast_nvenc=fast_nvenc,
+        no_cinema_grade=no_cinema_grade,
+    )
     console.print("[green]Build complete.[/green]")
 
 

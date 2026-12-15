@@ -12,6 +12,7 @@ assembled video.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -39,8 +40,8 @@ WHISPER_SAMPLE_RATE = 16000
 SCRIPT_INFO = """[Script Info]
 Title: {title}
 ScriptType: v4.00+
-PlayResX: 1080
-PlayResY: 1920
+PlayResX: {play_res_x}
+PlayResY: {play_res_y}
 WrapStyle: 0
 """
 STYLE_FORMAT = (
@@ -51,6 +52,42 @@ STYLE_FORMAT = (
 EVENT_FORMAT = (
     "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
 )
+
+
+@dataclass(frozen=True)
+class _AssLayout:
+    """ASS canvas and safe-zone geometry for one aspect ratio (Bloque 6)."""
+
+    play_res_x: int
+    play_res_y: int
+    hook_fontsize: int
+    hook_margin_v: int
+    captions_fontsize: int
+    captions_margin_v: int
+
+
+#: Vertical 9:16 reels: hook under the top safe zone, karaoke captions low.
+_PORTRAIT_LAYOUT = _AssLayout(
+    play_res_x=1080,
+    play_res_y=1920,
+    hook_fontsize=64,
+    hook_margin_v=210,
+    captions_fontsize=76,
+    captions_margin_v=480,
+)
+#: Widescreen 16:9 reels (Bloque 6): smaller captions, tighter margins.
+_LANDSCAPE_LAYOUT = _AssLayout(
+    play_res_x=1920,
+    play_res_y=1080,
+    hook_fontsize=64,
+    hook_margin_v=90,
+    captions_fontsize=58,
+    captions_margin_v=80,
+)
+
+
+def _ass_layout(manifest: ProjectManifest) -> _AssLayout:
+    return _LANDSCAPE_LAYOUT if manifest.aspect_ratio == "16:9" else _PORTRAIT_LAYOUT
 
 
 def render_subtitles(project_dir: Path, *, settings: Settings | None = None) -> Path:
@@ -226,7 +263,12 @@ def _scene_events(words: list[tuple[float, float, str]], offset: float) -> list[
 
 
 def _render_ass(manifest: ProjectManifest, font: str, events: list[str]) -> str:
-    """Full ``captions.ass`` document: header, styles, hook and caption events."""
+    """Full ``captions.ass`` document: header, styles, hook and caption events.
+
+    Canvas and safe-zone geometry follow the manifest's ``aspect_ratio``
+    (Bloque 6): 1080x1920 for vertical reels, 1920x1080 for 16:9 widescreen.
+    """
+    layout = _ass_layout(manifest)
     hook = ""
     if manifest.hook_text_overlay.strip():
         hook = (
@@ -234,18 +276,24 @@ def _render_ass(manifest: ProjectManifest, font: str, events: list[str]) -> str:
             f"{{\\fad(200,200)}}{manifest.hook_text_overlay.strip()}\n"
         )
     return (
-        SCRIPT_INFO.format(title=manifest.title)
+        SCRIPT_INFO.format(
+            title=manifest.title,
+            play_res_x=layout.play_res_x,
+            play_res_y=layout.play_res_y,
+        )
         + "\n[V4+ Styles]\n"
         + STYLE_FORMAT
         + "\n"
-        # Hook: bold, thick black border, no shadow, MarginV=210 so it sits
-        # above the character's face/hair without covering the head (Bloque 4).
-        + f"Style: Hook,{font},64,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,"
-        "-1,0,0,0,100,100,0,0,1,4,0,8,60,60,210,1\n"
+        # Hook: bold, thick black border, no shadow; MarginV keeps it above the
+        # character's face/hair without covering the head (Bloque 4 + 6).
+        + f"Style: Hook,{font},{layout.hook_fontsize},"
+        "&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,"
+        f"-1,0,0,0,100,100,0,0,1,4,0,8,60,60,{layout.hook_margin_v},1\n"
         # Captions: yellow base with cyan active-word karaoke highlight, bold
-        # with a thick border for Buzzy-AI impact (Bloque 4).
-        + f"Style: Captions,{font},76,&H0000FFFF,&H00FFFF00,&H00000000,&H80000000,"
-        "-1,0,0,0,100,100,0,0,1,4,0,2,60,60,480,1\n"
+        # with a thick border for Buzzy-AI impact (Bloque 4 + 6).
+        + f"Style: Captions,{font},{layout.captions_fontsize},"
+        "&H0000FFFF,&H00FFFF00,&H00000000,&H80000000,"
+        f"-1,0,0,0,100,100,0,0,1,4,0,2,60,60,{layout.captions_margin_v},1\n"
         + "\n[Events]\n"
         + EVENT_FORMAT
         + "\n"

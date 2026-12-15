@@ -11,7 +11,7 @@ agentic pipeline that produces vertical 9:16 "Anime Live-Action / Dark Fantasy" 
 ├── AGENTS.md              # This file: operating rules for agents
 ├── pyproject.toml         # uv project (Python 3.12, hatchling)
 ├── .env.example           # Template for local configuration (copy to .env)
-├── workflows/             # ComfyUI workflow JSONs (qwen_edit, wan22_i2v, z_image_turbo, ace_step_music)
+├── workflows/             # ComfyUI workflow JSONs (qwen_edit, wan22_i2v, z_image_turbo, ace_step_music, mmaudio)
 ├── projects/              # One folder per episode project (heavy assets gitignored)
 │   └── <slug>/
 │       ├── manifest.json  # The single source of truth for the episode
@@ -52,6 +52,7 @@ agentic pipeline that produces vertical 9:16 "Anime Live-Action / Dark Fantasy" 
     - `image_status` → keyframe step (Qwen Edit multi-character / Z-Image-Turbo)
     - `clip_status` → image-to-video step (Wan 2.2 I2V)
     - `audio_status` → narration / music step (Bloque 3)
+    - `foley_status` → per-clip MMAudio foley step (Bloque 6)
 - After editing the manifest, always validate it: `uv run studio validate projects/<slug>`.
 - Never reuse a `project_id` slug for a different episode: `studio new` refuses to
   overwrite an existing project.
@@ -192,19 +193,51 @@ Final-block upgrades on top of Bloque 3 (all local except the TikTok upload):
    caption/hashtags. The video lands as a DRAFT — publishing is always a manual
    decision in the app, and the AIGC label must stay enabled (`is_aigc: true`).
 
+## Bloque 6: "Calidad Cine Pro / Estilo Seedance"
+
+Cinema-quality upgrades on top of Bloque 4 (all local; the foley stage needs
+`workflows/mmaudio_api.json` installed in ComfyUI):
+
+1. **Wan 2.2 HQ mode** (`studio render --hq`, `studio build --hq`): disables the
+   4-step acceleration LoRAs (master switch OFF + strengths zeroed) and runs the
+   full-quality route — 20 steps, CFG 3.5, noise split at step 10. HQ defaults
+   to 720×1280 (9:16) / 1280×720 (16:9); without `--hq` the fast 4-step route
+   and the old 576×1024 defaults are untouched.
+2. **Per-clip MMAudio foley** (`studio foley projects/<slug> [--scene N]
+   [--force] [--no-unload]`): renders each scene's `sfx_cue` into
+   `03_audio/scene_0X_foley.<ext>` via MMAudio; `foley_path`/`foley_status` are
+   persisted per scene. `studio build` runs it automatically after render when
+   the workflow JSON is present. In assembly the foley bed (volume 0.65,
+   limited to each scene's effective duration) replaces the synthetic cut
+   whooshes; the sub-bass impacts stay.
+3. **16:9 format** (`studio new --aspect 16:9`): widescreen manifests render
+   Z-Image keyframes at 1280×720, assemble at 1920×1080 and use landscape ASS
+   geometry (PlayRes 1920×1080, Hook MarginV=90, Captions Fontsize=58
+   MarginV=80). The default stays 9:16 everywhere.
+4. **Trailer style** (`studio new --style trailer`): the Director enforces a
+   gritty 35mm Seedance-style aesthetic in every image/motion prompt, 50–70%
+   pure-action scenes (`narration_text: ""` + a descriptive `sfx_cue` for
+   MMAudio) and only 2–5 iconic voice-over phrases. Default stays `story`.
+5. **Cinema grade** (assemble/build): a 35mm grade
+   (`eq=contrast=1.05:saturation=0.92,vignette=PI/5,noise=alls=2:allf=t+u`) is
+   applied before the subtitle burn; `--no-cinema-grade` opts out. The voice
+   gets a clarity EQ (`highpass=f=85` + 3 kHz presence lift) before ducking.
+
 ## MCP server (OpenCode integration)
 
 `opencode.json` registers the local MCP server `anime-studio` (`uv run studio-mcp`).
 When the user asks to create an episode, fix scenes, or rebuild the video, prefer its
-tools over shell commands: `create_episode`, `inspect_episode`, `revise_scene`,
-`render_episode`, `generate_music`, `assemble_episode`, `upload_draft`. All project
+tools over shell commands: `create_episode` (with `style`/`aspect` options),
+`inspect_episode`, `revise_scene`, `render_episode` (with `hq`), `generate_music`,
+`generate_foley`, `assemble_episode`, `upload_draft`. All project
 arguments are validated inside `projects/`.
 
 ## VRAM rule: NEVER run GPU commands in background
 
-The GPU is shared: Strata (the LLM) and ComfyUI (images/clips/TTS/music) cannot hold VRAM at
+The GPU is shared: Strata (the LLM) and ComfyUI (images/clips/TTS/music/foley) cannot hold VRAM at
 the same time. OpenCode must NEVER run `studio cast`, `studio render`, `studio build`,
-`studio tts` or `studio music` — nor their MCP tools (`render_episode`, `generate_music`) —
+`studio tts`, `studio music` or `studio foley` — nor their MCP tools (`render_episode`,
+`generate_music`, `generate_foley`) —
 in the background (`background: true` or `&`). They must run SYNCHRONOUSLY in the foreground,
 blocking until they finish and free the GPU, before the next reply that wakes Strata.
 
@@ -229,20 +262,22 @@ after freeing Strata so the CUDA driver releases the buffers before ComfyUI allo
 
 ```bash
 uv sync                                        # Create .venv (Python 3.12) and install deps
-uv run studio new --idea "..." --lang en|es|ja --duration 30 [--slug my_slug] [--no-think]
+uv run studio new --idea "..." --lang en|es|ja --duration 30 [--slug my_slug] [--no-think] \
+    [--style story|trailer] [--aspect 9:16|16:9]                            # Director scaffolding
 uv run studio validate projects/<slug>
 uv run studio inspect projects/<slug>
 uv run studio refs projects/<slug>             # Download anime refs into 00_refs/
 uv run studio cast projects/<slug> [--force] [--no-unload]   # Live-action portraits
 uv run studio render projects/<slug> [--stage all|images|clips] [--scene N] \
-    [--force] [--no-unload] [--width 576] [--height 1024]    # Full local pipeline
+    [--force] [--no-unload] [--hq] [--width 576] [--height 1024]  # Full local pipeline
 uv run studio revise projects/<slug> --feedback "..." [--scene N]  # Director feedback loop
 uv run studio tts projects/<slug> [--scene N] [--force] [--no-unload]  # Qwen3-TTS narration
 uv run studio music projects/<slug> [--tags "..."] [--lyrics "..."] \
     [--force] [--no-unload]                          # ACE-Step 1.5 original soundtrack
+uv run studio foley projects/<slug> [--scene N] [--force] [--no-unload]  # MMAudio per-clip foley
 uv run studio subtitles projects/<slug>                      # Word-level .ass subtitles
-uv run studio assemble projects/<slug> [--music PATH] [--fast-nvenc]  # FFmpeg draft.mp4
-uv run studio build projects/<slug> [--stage-all] [--fast-nvenc]      # render -> music -> tts -> subtitles -> assemble
+uv run studio assemble projects/<slug> [--music PATH] [--fast-nvenc] [--no-cinema-grade]  # FFmpeg draft.mp4
+uv run studio build projects/<slug> [--stage-all] [--fast-nvenc] [--hq] [--no-cinema-grade]  # render -> foley -> music -> tts -> subtitles -> assemble
 uv run studio auth-tiktok                           # OAuth2 authorize (local server, token stored gitignored)
 uv run studio upload projects/<slug> [--video PATH] # Push draft to TikTok inbox (publish manually)
 uv run studio-mcp                           # Native MCP server for OpenCode (stdio)

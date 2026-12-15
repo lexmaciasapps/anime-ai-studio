@@ -633,12 +633,18 @@ def test_build_runs_music_step_when_bed_missing(
     project_dir = write_project(tmp_path, manifest_dict())
     calls: list[str] = []
     monkeypatch.setattr(cli, "render", lambda *a, **kw: calls.append("render"))
+    # Bloque 6: the foley stage runs after render whenever the MMAudio workflow
+    # is installed; patched here so the test is hermetic either way.
+    monkeypatch.setattr(
+        comfy, "mmaudio_workflow_path", lambda: Path("workflows/mmaudio_api.json")
+    )
+    monkeypatch.setattr(cli, "foley", lambda *a, **kw: calls.append("foley"))
     monkeypatch.setattr(cli, "music", lambda *a, **kw: calls.append("music"))
     monkeypatch.setattr(cli, "tts", lambda *a, **kw: calls.append("tts"))
     monkeypatch.setattr(cli, "subtitles", lambda *a, **kw: calls.append("subtitles"))
     monkeypatch.setattr(cli, "assemble", lambda *a, **kw: calls.append("assemble"))
     cli.build(project_dir, stage_all=False, no_unload=False)
-    assert calls == ["render", "music", "tts", "subtitles", "assemble"]
+    assert calls == ["render", "foley", "music", "tts", "subtitles", "assemble"]
 
 
 def test_build_skips_music_when_project_bed_exists(
@@ -650,12 +656,16 @@ def test_build_skips_music_when_project_bed_exists(
     (project_dir / "03_audio" / "bgm.mp3").write_bytes(b"bed")
     calls: list[str] = []
     monkeypatch.setattr(cli, "render", lambda *a, **kw: calls.append("render"))
+    monkeypatch.setattr(
+        comfy, "mmaudio_workflow_path", lambda: Path("workflows/mmaudio_api.json")
+    )
+    monkeypatch.setattr(cli, "foley", lambda *a, **kw: calls.append("foley"))
     monkeypatch.setattr(cli, "music", lambda *a, **kw: calls.append("music"))
     monkeypatch.setattr(cli, "tts", lambda *a, **kw: calls.append("tts"))
     monkeypatch.setattr(cli, "subtitles", lambda *a, **kw: calls.append("subtitles"))
     monkeypatch.setattr(cli, "assemble", lambda *a, **kw: calls.append("assemble"))
     cli.build(project_dir, stage_all=False, no_unload=False)
-    assert calls == ["render", "tts", "subtitles", "assemble"]
+    assert calls == ["render", "foley", "tts", "subtitles", "assemble"]
 
 
 def test_build_stage_all_forces_music_rerender(
@@ -665,13 +675,19 @@ def test_build_stage_all_forces_music_rerender(
     forces: list[bool] = []
     monkeypatch.setattr(cli, "render", lambda *a, **kw: forces.append(kw.get("force", False)))
     monkeypatch.setattr(
+        comfy, "mmaudio_workflow_path", lambda: Path("workflows/mmaudio_api.json")
+    )
+    monkeypatch.setattr(
+        cli, "foley", lambda *a, **kw: forces.append(kw.get("force", False))
+    )
+    monkeypatch.setattr(
         cli, "music", lambda *a, **kw: forces.append(kw.get("force", False))
     )
     monkeypatch.setattr(cli, "tts", lambda *a, **kw: forces.append(kw.get("force", False)))
     monkeypatch.setattr(cli, "subtitles", lambda *a, **kw: None)
     monkeypatch.setattr(cli, "assemble", lambda *a, **kw: None)
     cli.build(project_dir, stage_all=True, no_unload=False)
-    assert forces == [True, True, True]
+    assert forces == [True, True, True, True]
 
 
 def test_cli_music_command_wires_render_and_vram(

@@ -12,7 +12,7 @@ from pydantic import ValidationError
 
 from studio.comfy import load_manifest, persist_manifest
 from studio.config import Settings, get_settings
-from studio.prompts import DIRECTOR_SYSTEM_PROMPT
+from studio.prompts import DIRECTOR_SYSTEM_PROMPT, TRAILER_STYLE_RULES
 from studio.schemas import ProjectManifest, Scene
 
 #: Maximum LLM attempts: the first generation plus up to 2 self-correction retries.
@@ -51,12 +51,32 @@ def _extract_json(raw: str) -> str:
     return text.strip()
 
 
-def _build_user_prompt(idea: str, language: str, duration: int, slug: str | None) -> str:
+def _build_user_prompt(
+    idea: str,
+    language: str,
+    duration: int,
+    slug: str | None,
+    style_mode: str = "story",
+    aspect_ratio: str = "9:16",
+) -> str:
     lines = [
         f"IDEA: {idea}",
         f"Reel language: {language} (narration, caption, hook and CTA in this language).",
         f"Target duration: about {duration} seconds (scene durations must sum to 15-95 seconds).",
     ]
+    if aspect_ratio == "16:9":
+        lines.append(
+            "Aspect ratio: 16:9 widescreen. Set \"aspect_ratio\": \"16:9\" in the JSON "
+            "and every image_prompt must request \"widescreen 16:9 anamorphic cinema\" "
+            "framing instead of vertical 9:16 framing."
+        )
+    if style_mode == "trailer":
+        lines.append(
+            "Style mode: trailer. Set \"style_mode\": \"trailer\" in the JSON and follow "
+            "the TRAILER STYLE MODE rules: gritty 35mm Seedance-style action trailer, "
+            "50-70% pure-action scenes with empty narration_text and concrete MMAudio "
+            "sfx_cue, only 2-5 iconic voice-over phrases."
+        )
     if slug:
         lines.append(f"Suggested project_id slug: {slug}")
     lines.append(
@@ -98,6 +118,8 @@ def generate_manifest(
     settings: Settings | None = None,
     client: OpenAI | None = None,
     thinking: bool | None = None,
+    style_mode: str = "story",
+    aspect_ratio: str = "9:16",
 ) -> ProjectManifest:
     """Generate a validated :class:`ProjectManifest` from a raw idea.
 
@@ -105,14 +127,26 @@ def generate_manifest(
     resolved from ``settings.llm_thinking``. JSON-correction retries always run
     with thinking disabled. On validation failure the exact Pydantic error is fed
     back to the model and generation is retried up to 2 times before giving up.
+
+    ``style_mode`` ("story" or "trailer") and ``aspect_ratio`` ("9:16" or
+    "16:9") steer the Director: trailer mode appends the Seedance-style action
+    trailer rules to the system prompt and asks for a mostly-silent 35mm reel.
     """
     settings = settings or get_settings()
     client = client or OpenAI(base_url=settings.llm_base_url, api_key=settings.llm_api_key)
     if thinking is None:
         thinking = settings.llm_thinking
+    system_prompt = DIRECTOR_SYSTEM_PROMPT
+    if style_mode == "trailer":
+        system_prompt = system_prompt + "\n" + TRAILER_STYLE_RULES
     messages: list[dict[str, str]] = [
-        {"role": "system", "content": DIRECTOR_SYSTEM_PROMPT},
-        {"role": "user", "content": _build_user_prompt(idea, language, duration, slug)},
+        {"role": "system", "content": system_prompt},
+        {
+            "role": "user",
+            "content": _build_user_prompt(
+                idea, language, duration, slug, style_mode, aspect_ratio
+            ),
+        },
     ]
 
     last_error = ""

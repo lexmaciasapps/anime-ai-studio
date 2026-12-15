@@ -13,8 +13,10 @@ Pipeline stages:
 - **B. Keyframes** (:func:`render_images`): scenes with ``character_refs`` go
   through Qwen Edit (1-3 characters); scenes without references go through
   Z-Image-Turbo text-to-image.
-- **C. Clips** (:func:`render_clips`): Wan 2.2 image-to-video animation.
+- **C. Clips** (:func:`render_clips`): Wan 2.2 image-to-video animation, with
+  an optional HQ mode (``hq=True``: 20 steps, CFG 3.5, no 4-step LoRAs).
 - **D. Soundtrack** (:func:`render_music`): original ACE-Step 1.5 music bed.
+- **E. Foley** (:func:`render_foley`): per-clip MMAudio sound design (Bloque 6).
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ import asyncio
 import copy
 import json
 import random
+import subprocess
 import time
 import uuid
 from contextlib import suppress
@@ -41,13 +44,36 @@ QWEN_WORKFLOW = "qwen_edit_api.json"
 Z_IMAGE_WORKFLOW = "z_image_turbo_api.json"
 WAN_WORKFLOW = "wan22_i2v_api.json"
 ACE_STEP_WORKFLOW = "ace_step_music_api.json"
+MMAUDIO_WORKFLOW = "mmaudio_api.json"
 
 # Z-Image-Turbo native keyframe resolution (the spec pins environment shots to it).
 Z_IMAGE_WIDTH = 720
 Z_IMAGE_HEIGHT = 1280
+# Z-Image-Turbo landscape resolution for 16:9 reels (Bloque 6).
+Z_IMAGE_LANDSCAPE_WIDTH = 1280
+Z_IMAGE_LANDSCAPE_HEIGHT = 720
 # Wan 2.2 I2V clip defaults (vertical 9:16).
 WAN_WIDTH = 576
 WAN_HEIGHT = 1024
+# Wan 2.2 HQ mode (Bloque 6): full-resolution 20-step route for 9:16; 16:9
+# transposes the pair (1280x720).
+WAN_HQ_WIDTH = 720
+WAN_HQ_HEIGHT = 1280
+
+# MMAudio per-clip foley (Bloque 6): the negative guard keeps any music/voice
+# out of the foley bed; the foley lands next to the narration in 03_audio/.
+MMAUDIO_NEGATIVE_PROMPT = "music, voice, speech, talking, singing"
+FOLEY_SUBDIR = "03_audio"
+
+# HQ Wan route pinned by :func:`patch_wan_i2v_workflow` (harness node titles):
+# with the master "Enable 4steps LoRA?" boolean OFF every ComfySwitchNode takes
+# its on_false branch, so these on_false primitives are pinned to the HQ values.
+_HQ_SWITCH_TITLES = {
+    "Switch (Steps)": 20,
+    "Switch (CFG)": 3.5,
+    "Switch (Split Step)": 10,
+}
+_HQ_MASTER_TITLE = "Enable 4steps LoRA?"
 
 # ACE-Step 1.5 original soundtrack bed (Bloque 5).
 BGM_SUBDIR = "03_audio"
@@ -123,6 +149,12 @@ def load_workflow(name: str) -> dict[str, Any]:
 def music_workflow_path() -> Path | None:
     """Path to the ACE-Step 1.5 workflow JSON, or None when it is not installed."""
     path = _workflow_dir() / ACE_STEP_WORKFLOW
+    return path if path.is_file() else None
+
+
+def mmaudio_workflow_path() -> Path | None:
+    """Path to the MMAudio foley workflow JSON, or None when not installed."""
+    path = _workflow_dir() / MMAUDIO_WORKFLOW
     return path if path.is_file() else None
 
 
@@ -297,6 +329,34 @@ def patch_z_image_workflow(
     return patched
 
 
+def _apply_wan_hq_mode(patched: dict[str, Any]) -> None:
+    """Pin the Wan 2.2 workflow to the full-quality (non-turbo) route, in place.
+
+    Three layers of defence, all structural (node titles, never hard-coded ids):
+
+    1. the master ``PrimitiveBoolean`` "Enable 4steps LoRA?" is forced OFF, so
+       every ``ComfySwitchNode`` takes its on_false branch (raw UNET loaders,
+       20 steps, CFG 3.5, split at step 10);
+    2. both 4-step ``LoraLoaderModelOnly`` strengths are zeroed anyway;
+    3. the on_false Steps/CFG/Split-Step primitives are pinned to 20 / 3.5 / 10.
+    """
+    for node_id in find_nodes_by_class(patched, "PrimitiveBoolean"):
+        title = (patched[node_id].get("_meta") or {}).get("title")
+        if title == _HQ_MASTER_TITLE:
+            patched[node_id]["inputs"]["value"] = False
+    for node_id in find_nodes_by_class(patched, "LoraLoaderModelOnly"):
+        lora_name = str((patched[node_id].get("inputs") or {}).get("lora_name", ""))
+        if "4steps" in lora_name or "lightx2v" in lora_name:
+            patched[node_id]["inputs"]["strength_model"] = 0.0
+    for node_id in find_nodes_by_class(patched, "ComfySwitchNode"):
+        title = (patched[node_id].get("_meta") or {}).get("title")
+        if title not in _HQ_SWITCH_TITLES:
+            continue
+        target = _link_target((patched[node_id].get("inputs") or {}).get("on_false"))
+        if target is not None and target in patched:
+            patched[target]["inputs"]["value"] = _HQ_SWITCH_TITLES[title]
+
+
 def patch_wan_i2v_workflow(
     workflow: dict[str, Any],
     *,
@@ -306,11 +366,16 @@ def patch_wan_i2v_workflow(
     height: int,
     duration_sec: float,
     seed: int,
+    hq: bool = False,
 ) -> dict[str, Any]:
     """Patch Wan 2.2 I2V for one animated clip.
 
     Only the active ``KSamplerAdvanced`` (``add_noise='enable'``) gets the seed;
     the workflow's own negative guard is preserved untouched on purpose.
+
+    ``hq=True`` selects the Bloque 6 cinema-quality route: the 4-step
+    acceleration LoRAs are disabled (strength 0 and the master switch OFF), the
+    sampler runs 20 steps at CFG 3.5 with the noise split at step 10.
     """
     patched = copy.deepcopy(workflow)
     patched[_require_single(patched, "LoadImage")]["inputs"]["image"] = image
@@ -328,6 +393,9 @@ def patch_wan_i2v_workflow(
             f"expected one 'Float (Duration)' node, found {len(duration_ids)}"
         )
     patched[duration_ids[0]]["inputs"]["value"] = duration_sec
+
+    if hq:
+        _apply_wan_hq_mode(patched)
 
     active = [
         node_id
@@ -371,6 +439,36 @@ def patch_ace_step_workflow(
     if seed is not None:
         patched[text_node]["inputs"]["seed"] = seed
         patched[_require_single(patched, "KSampler")]["inputs"]["seed"] = seed
+    return patched
+
+
+def patch_mmaudio_workflow(
+    workflow: dict[str, Any],
+    *,
+    video: str,
+    prompt: str,
+    negative_prompt: str = MMAUDIO_NEGATIVE_PROMPT,
+    duration_sec: float | None = None,
+    seed: int | None = None,
+) -> dict[str, Any]:
+    """Patch the MMAudio foley workflow for one clip (Bloque 6).
+
+    ``video`` is the server-side name of the uploaded clip (feeds
+    ``VHS_LoadVideo``); ``prompt`` is the scene's ``sfx_cue``; the negative
+    prompt keeps music/voice/speech out of the foley bed; ``duration_sec``
+    replaces the sampler's ``VHS_VideoInfo`` duration link with the literal
+    clip length; ``seed`` makes the take reproducible.
+    """
+    patched = copy.deepcopy(workflow)
+    loader = _require_single(patched, "VHS_LoadVideo")
+    patched[loader]["inputs"]["video"] = video
+    sampler = _require_single(patched, "MMAudioSampler")
+    patched[sampler]["inputs"]["prompt"] = prompt
+    patched[sampler]["inputs"]["negative_prompt"] = negative_prompt
+    if duration_sec is not None:
+        patched[sampler]["inputs"]["duration"] = duration_sec
+    if seed is not None:
+        patched[sampler]["inputs"]["seed"] = seed
     return patched
 
 
@@ -789,6 +887,7 @@ def _render_one_image(
     scene: Scene,
     settings: Settings,
     client: httpx.Client,
+    landscape: bool = False,
 ) -> tuple[Path, int]:
     base_url = settings.comfyui_url
     client_id = uuid.uuid4().hex
@@ -817,12 +916,16 @@ def _render_one_image(
             seed=seed,
         )
     else:
+        # Qwen Edit follows the prompt's orientation; the fixed-size Z-Image
+        # environment path switches to its landscape resolution for 16:9 reels.
+        width = Z_IMAGE_LANDSCAPE_WIDTH if landscape else Z_IMAGE_WIDTH
+        height = Z_IMAGE_LANDSCAPE_HEIGHT if landscape else Z_IMAGE_HEIGHT
         workflow = patch_z_image_workflow(
             load_workflow(Z_IMAGE_WORKFLOW),
             prompt=scene.image_prompt,
             negative_prompt=scene.negative_prompt,
-            width=Z_IMAGE_WIDTH,
-            height=Z_IMAGE_HEIGHT,
+            width=width,
+            height=height,
             seed=seed,
         )
     prompt_id = queue_prompt(client, base_url, workflow, client_id)
@@ -856,6 +959,7 @@ def render_images(
             manifest, status_field="image_status", scene=scene, force=force
         )
     }
+    landscape = manifest.aspect_ratio == "16:9"
     owns_client = client is None
     client = client or default_client()
     results: list[SceneRenderResult] = []
@@ -871,7 +975,9 @@ def render_images(
                 )
                 continue
             try:
-                path, seed = _render_one_image(project_dir, target, settings, client)
+                path, seed = _render_one_image(
+                    project_dir, target, settings, client, landscape
+                )
             except _RENDER_ERRORS as exc:
                 results.append(SceneRenderResult(target.scene_id, "failed", detail=str(exc)))
                 continue
@@ -911,6 +1017,7 @@ def _render_one_clip(
     client: httpx.Client,
     width: int,
     height: int,
+    hq: bool = False,
 ) -> tuple[Path, int]:
     base_url = settings.comfyui_url
     client_id = uuid.uuid4().hex
@@ -927,6 +1034,7 @@ def _render_one_clip(
         height=height,
         duration_sec=scene.duration_sec,
         seed=seed,
+        hq=hq,
     )
     prompt_id = queue_prompt(client, base_url, workflow, client_id)
     entry = wait_for_completion(client, base_url, prompt_id, client_id=client_id)
@@ -937,6 +1045,27 @@ def _render_one_clip(
     return download_view(client, base_url, items[0], dest), seed
 
 
+def _resolve_clip_size(
+    manifest: ProjectManifest,
+    width: int | None,
+    height: int | None,
+    hq: bool,
+) -> tuple[int, int]:
+    """Resolve the Wan clip size: explicit values win, else aspect + hq defaults.
+
+    9:16 stays 576x1024 (fast) / 720x1280 (HQ); 16:9 transposes the pair
+    (1024x576 / 1280x720).
+    """
+    landscape = manifest.aspect_ratio == "16:9"
+    if hq:
+        default_width, default_height = WAN_HQ_WIDTH, WAN_HQ_HEIGHT
+    else:
+        default_width, default_height = WAN_WIDTH, WAN_HEIGHT
+    if landscape:
+        default_width, default_height = default_height, default_width
+    return width or default_width, height or default_height
+
+
 def render_clips(
     project_dir: Path,
     manifest: ProjectManifest,
@@ -945,15 +1074,18 @@ def render_clips(
     client: httpx.Client | None = None,
     scene: int | None = None,
     force: bool = False,
-    width: int = WAN_WIDTH,
-    height: int = WAN_HEIGHT,
+    width: int | None = None,
+    height: int | None = None,
+    hq: bool = False,
 ) -> list[SceneRenderResult]:
     """Render Wan 2.2 I2V clips for scenes that already have a keyframe.
 
     Scenes without ``clip_status`` in ``("pending", "needs_redo")`` are skipped
     unless ``force``; ``scene=N`` processes exactly that scene. Scenes without a
-    keyframe on disk are skipped with a ``no keyframe`` detail. ``manifest.json``
-    is persisted immediately after each clip.
+    keyframe on disk are skipped with a ``no keyframe`` detail. ``width``/
+    ``height`` default to the manifest's aspect ratio (576x1024 or 1024x576;
+    720x1280 or 1280x720 with ``hq=True``). ``manifest.json`` is persisted
+    immediately after each clip.
     """
     settings = settings or get_settings()
     selected = {
@@ -962,6 +1094,7 @@ def render_clips(
             manifest, status_field="clip_status", scene=scene, force=force
         )
     }
+    clip_width, clip_height = _resolve_clip_size(manifest, width, height, hq)
     owns_client = client is None
     client = client or default_client()
     results: list[SceneRenderResult] = []
@@ -988,7 +1121,14 @@ def render_clips(
                 continue
             try:
                 path, seed = _render_one_clip(
-                    project_dir, target, keyframe, settings, client, width, height
+                    project_dir,
+                    target,
+                    keyframe,
+                    settings,
+                    client,
+                    clip_width,
+                    clip_height,
+                    hq,
                 )
             except _RENDER_ERRORS as exc:
                 results.append(SceneRenderResult(target.scene_id, "failed", detail=str(exc)))
@@ -1074,3 +1214,165 @@ def render_music(
     finally:
         if owns_client:
             client.close()
+
+
+# ---------------------------------------------------------------------------
+# Stage E: MMAudio per-clip foley (Bloque 6)
+# ---------------------------------------------------------------------------
+
+
+def foley_asset_filename(scene_id: int, extension: str) -> str:
+    """Zero-padded foley name: ``foley_asset_filename(3, "mp3")`` -> ``scene_03_foley.mp3``."""
+    return f"scene_{scene_id:02d}_foley.{extension}"
+
+
+def _resolve_clip(project_dir: Path, scene: Scene) -> Path | None:
+    if not scene.clip_path:
+        return None
+    candidate = Path(scene.clip_path)
+    if not candidate.is_absolute():
+        candidate = project_dir / candidate
+    return candidate if candidate.is_file() else None
+
+
+def _measure_media_duration(path: Path, fallback: float) -> float:
+    """ffprobe-measured duration of ``path`` in seconds, or ``fallback``.
+
+    Any probe failure (missing ffprobe, unreadable file, unparseable output)
+    silently falls back to the manifest's declared scene duration.
+    """
+    try:
+        result = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "json",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        )
+        duration = float(json.loads(result.stdout)["format"]["duration"])
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return fallback
+    return duration if duration > 0 else fallback
+
+
+def _render_one_foley(
+    project_dir: Path,
+    scene: Scene,
+    clip: Path,
+    settings: Settings,
+    client: httpx.Client,
+    client_id: str,
+) -> Path:
+    base_url = settings.comfyui_url
+    uploaded = upload_image(client, base_url, clip)
+    workflow = patch_mmaudio_workflow(
+        load_workflow(MMAUDIO_WORKFLOW),
+        video=uploaded,
+        prompt=scene.sfx_cue,
+        duration_sec=_measure_media_duration(clip, scene.duration_sec),
+        seed=_new_seed(),
+    )
+    prompt_id = queue_prompt(client, base_url, workflow, client_id)
+    entry = wait_for_completion(client, base_url, prompt_id, client_id=client_id)
+    items = extract_output_items(entry)
+    if not items:
+        raise RuntimeError("ComfyUI returned no output for the foley prompt")
+    item = items[0]
+    extension = Path(str(item.get("filename", ""))).suffix or ".mp3"
+    dest = project_dir / FOLEY_SUBDIR / foley_asset_filename(
+        scene.scene_id, extension.lstrip(".")
+    )
+    return download_view(client, base_url, item, dest)
+
+
+def render_foley(
+    project_dir: Path,
+    *,
+    force: bool = False,
+    scene_ids: list[int] | None = None,
+    settings: Settings | None = None,
+    client: httpx.Client | None = None,
+) -> list[SceneRenderResult]:
+    """Render per-clip MMAudio foley for scenes that already have a clip.
+
+    Returns an empty list when the MMAudio workflow JSON is not installed (the
+    stage is optional). Batch mode selects scenes whose ``foley_status`` is
+    ``"pending"`` or ``"needs_redo"`` AND whose clip is on disk; ``force``
+    re-renders every scene with a clip; ``scene_ids`` restricts processing to
+    exactly those scenes regardless of status. The foley lands in
+    ``03_audio/scene_0X_foley.<ext>`` following the server's real output
+    extension; ``foley_path``/``foley_status`` are updated and ``manifest.json``
+    persisted after each scene.
+    """
+    if mmaudio_workflow_path() is None:
+        return []
+    settings = settings or get_settings()
+    manifest = load_manifest(project_dir)
+    if scene_ids is not None:
+        known = {scene.scene_id for scene in manifest.scenes}
+        unknown = [scene_id for scene_id in scene_ids if scene_id not in known]
+        if unknown:
+            raise ValueError(f"scene(s) {unknown} do not exist in this manifest")
+        selected = set(scene_ids)
+    else:
+        selected = {
+            candidate.scene_id
+            for candidate in select_scenes(
+                manifest,
+                status_field="foley_status",
+                force=force,
+                project_dir=project_dir,
+                path_attr="clip_path",
+            )
+        }
+    owns_client = client is None
+    client = client or default_client()
+    client_id = uuid.uuid4().hex
+    results: list[SceneRenderResult] = []
+    try:
+        for target in manifest.scenes:
+            if target.scene_id not in selected:
+                results.append(
+                    SceneRenderResult(
+                        target.scene_id, "skipped", detail="foley already rendered"
+                    )
+                )
+                continue
+            clip = _resolve_clip(project_dir, target)
+            if clip is None:
+                results.append(
+                    SceneRenderResult(
+                        target.scene_id,
+                        "skipped",
+                        detail="no clip on disk — render clips first",
+                    )
+                )
+                continue
+            try:
+                path = _render_one_foley(
+                    project_dir, target, clip, settings, client, client_id
+                )
+            except _RENDER_ERRORS as exc:
+                results.append(SceneRenderResult(target.scene_id, "failed", detail=str(exc)))
+                continue
+            target.foley_status = "rendered"
+            target.foley_path = f"{FOLEY_SUBDIR}/{path.name}"
+            persist_manifest(project_dir, manifest)
+            results.append(
+                SceneRenderResult(
+                    target.scene_id, "rendered", path=path, detail="MMAudio foley"
+                )
+            )
+    finally:
+        if owns_client:
+            client.close()
+    return results
