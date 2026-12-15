@@ -118,8 +118,9 @@ FFmpeg for the final mix):
    concatenates in order, mixes a music bed (priority: `--music` → the project's
    generated bed `manifest.music_path` → `assets/music/` deterministic pick →
    generated 55 Hz drone + filtered rain fallback) at a present cinematic gain
-   (`MUSIC_VOLUME = 0.90` on real and fallback beds alike) with gentle auto-ducking
-   (`sidechaincompress threshold=0.08:ratio=3.5:release=350` — the score keeps
+   (`MUSIC_VOLUME = 0.70` on real and fallback beds alike) with gentle auto-ducking
+   (`sidechaincompress threshold=0.08:ratio=3.5:release=350` — the music bed is
+   the first input, the voice the discarded trigger, so the score keeps
    breathing behind the voice), normalizes loudness
    (`loudnorm=I=-14:TP=-1.5:LRA=11`),
    burns the subtitles and exports `05_output/draft.mp4`. The default encode is

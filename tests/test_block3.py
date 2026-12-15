@@ -991,7 +991,10 @@ def test_assemble_graph_splits_concat_audio_for_ducking(
     graph = cmd[cmd.index("-filter_complex") + 1]
     # [ca] feeds the sidechain detector and the mix: split it exactly once.
     assert "[ca]asplit=2[ca_sc][ca_mix]" in graph
-    assert "[ca_sc][msc]sidechaincompress=" in graph
+    # FFmpeg sidechaincompress keeps and outputs the FIRST stream and discards
+    # the SECOND (the trigger), so the music bed must be first; reversed, the
+    # bed is dropped and the reel has no music at all.
+    assert "[msc][ca_sc]sidechaincompress=" in graph
     # Bloque 4: the SFX bed rides on top of the ducked mix (scenes 3-4 are
     # voice-less, so they always contribute an impact hit).
     assert "[ca_mix][ducked][sfxbed]amix=inputs=3:duration=first:normalize=0[mixed]" in graph
@@ -999,6 +1002,7 @@ def test_assemble_graph_splits_concat_audio_for_ducking(
     # any extra occurrence would be a second consumer, which ffmpeg rejects.
     assert graph.count("[ca]") == 2
     assert "[ca][msc]sidechaincompress" not in graph
+    assert "[ca_sc][msc]sidechaincompress" not in graph
     assert "[ca][ducked]amix" not in graph
 
 

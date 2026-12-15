@@ -52,10 +52,11 @@ CUT_WHOOSH_LEAD = 0.18
 #: the voice and never repetitive; spaced boundaries in ``_sfx_events``.
 WHOOSH_VOLUME = 0.18
 IMPACT_VOLUME = 0.9
-#: Music bed gain (Bloque 5): present and cinematic (was 0.5 on the fallback
-#: bed, implicit unity on real beds). Combined with the gentle sidechain
-#: ducking below, the score breathes behind the narration instead of hiding.
-MUSIC_VOLUME = 0.90
+#: Music bed gain: with the sidechaincompress input order fixed (the bed is
+#: the first input and now actually survives the mix), 0.70 balances against
+#: the gentle 3.5:1 ducking without masking the narration; the final loudnorm
+#: still targets -14 LUFS on the whole mix.
+MUSIC_VOLUME = 0.70
 #: sfx_cue/motion_prompt keywords that mark a scene as an impact/climax beat.
 _IMPACT_KEYWORDS = (
     "impact",
@@ -315,10 +316,13 @@ def _build_graph(
     # The concatenated audio feeds both the sidechain detector and the final
     # mix, so it must be split once: ffmpeg aborts on a label consumed twice.
     filters.append("[ca]asplit=2[ca_sc][ca_mix]")
-    # Bloque 5: gentle ducking (was threshold=0.05:ratio=8) so the music bed
-    # stays emotionally present behind the voice instead of vanishing under it.
+    # Gentle ducking (was threshold=0.05:ratio=8) so the music bed stays
+    # emotionally present behind the voice. Input order is load-bearing:
+    # sidechaincompress keeps and outputs the FIRST stream and discards the
+    # SECOND (the trigger), so the music bed must come first — reversed, the
+    # bed is dropped entirely and the reel ships without music.
     filters.append(
-        "[ca_sc][msc]sidechaincompress="
+        "[msc][ca_sc]sidechaincompress="
         "threshold=0.08:ratio=3.5:attack=20:release=350[ducked]"
     )
     if sfx_label is not None:

@@ -898,7 +898,7 @@ def test_tts_anti_loop_accepts_with_warning_when_limit_persists(
 
 
 def test_bloque5_mix_constants() -> None:
-    assert assemble.MUSIC_VOLUME == 0.90
+    assert assemble.MUSIC_VOLUME == 0.70
     assert assemble.WHOOSH_VOLUME == 0.18
     assert assemble.IMPACT_VOLUME == 0.9
 
@@ -914,13 +914,13 @@ def test_music_branch_applies_explicit_gain_to_real_and_fallback_beds(
     nxt = assemble._append_music_branch(inputs, filters, 0, 30.0, bed)
     assert nxt == 1
     assert inputs[:3] == ["-stream_loop", "-1", "-i"]
-    assert any("atrim=duration=30.000" in f and "volume=0.9[msc]" in f for f in filters)
+    assert any("atrim=duration=30.000" in f and "volume=0.7[msc]" in f for f in filters)
 
     # FFmpeg fallback drone/rain bed: same explicit gain (was 0.5).
     inputs_fb: list[str] = []
     filters_fb: list[str] = []
     assemble._append_music_branch(inputs_fb, filters_fb, 0, 30.0, None)
-    assert any("volume=0.9[msc]" in f for f in filters_fb)
+    assert any("volume=0.7[msc]" in f for f in filters_fb)
 
 
 def test_sfx_events_place_whoosh_on_spaced_boundaries_only() -> None:

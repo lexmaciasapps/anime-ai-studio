@@ -342,12 +342,14 @@ def test_music_bed_gain_and_soft_ducking(tmp_path: Path, monkeypatch: pytest.Mon
     env = _assemble_env(monkeypatch, audio_durations=_AUDIO_TWO)
     env.assemble.render_final(project_dir)
     graph = _graph_of(env)
-    # Bloque 5: the music bed is explicit and present (0.90 gain) ...
-    assert "volume=0.9[msc]" in graph
+    # Bloque 5: the music bed is explicit and present (0.70 gain) ...
+    assert "volume=0.7[msc]" in graph
     # ... and the ducking is gentle enough for the score to breathe behind
-    # the voice (was threshold=0.05:ratio=8:release=400).
+    # the voice (was threshold=0.05:ratio=8:release=400). The bed is the
+    # FIRST input (it survives); the voice is the second, discarded trigger.
     assert (
-        "sidechaincompress=threshold=0.08:ratio=3.5:attack=20:release=350[ducked]"
+        "[msc][ca_sc]sidechaincompress="
+        "threshold=0.08:ratio=3.5:attack=20:release=350[ducked]"
         in graph
     )
 
