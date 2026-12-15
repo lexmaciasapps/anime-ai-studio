@@ -293,7 +293,7 @@ def refs(
         typer.Argument(exists=True, file_okay=False, help="Project directory (with manifest.json)."),
     ],
 ) -> None:
-    """Download anime character references into 00_refs/ (AniList, then Jikan)."""
+    """Fetch anime references into 00_refs/ (Safebooru settei, Jikan pictures, then AniList/Jikan)."""
     manifest = _load_manifest(project_dir)
     if not manifest.characters:
         console.print("[yellow]manifest.characters is empty - nothing to fetch.[/yellow]")

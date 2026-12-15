@@ -8,7 +8,8 @@ authoritative completion signal and fallback.
 
 Pipeline stages:
 
-- **A. Casting** (:func:`cast_characters`): anime reference -> live-action
+- **A. Casting** (:func:`cast_characters`): anime reference(s) — settei
+  turnaround sheet, multi-angle photos or a single portrait — -> live-action
   portrait via Qwen Edit and the universal casting prompt.
 - **B. Keyframes** (:func:`render_images`): scenes with ``character_refs`` go
   through Qwen Edit (1-3 characters); scenes without references go through
@@ -38,6 +39,7 @@ import websockets.asyncio.client
 from websockets.exceptions import WebSocketException
 
 from studio.config import Settings, get_settings
+from studio.refs import find_character_refs
 from studio.schemas import ProjectManifest, Scene, slugify_name
 
 QWEN_WORKFLOW = "qwen_edit_api.json"
@@ -102,6 +104,28 @@ CASTING_PROMPT = (
     "cel-shaded drawing style with realistic human skin pores, individual real "
     "hair strands, and natural fabric texture, shot on 85mm cinema lens with "
     "crisp neutral lighting."
+)
+
+# Settei casting prefix: when the first reference is an official studio
+# turnaround model sheet, Qwen Edit must cross-reference every angle drawn on
+# it (EXACT wording; negative prompt stays "").
+SETTEI_CASTING_PREFIX = (
+    "Picture 1 is an official anime studio turnaround model sheet (settei) "
+    "showing this exact character from front, profile, and three-quarter "
+    "angles. Cross-reference all facial angles, hair flow, nose bridge, "
+    "jawline, markings, and costume details on the turnaround sheet to "
+    "synthesize one single ultra-photorealistic live-action portrait "
+    "facing forward. "
+)
+
+# Multi-angle casting prefix: 2-3 photos of the SAME character from different
+# camera angles; Qwen Edit must triangulate the true 3D structure instead of
+# hallucinating (EXACT wording; negative prompt stays "").
+MULTI_ANGLE_CASTING_PREFIX = (
+    "Picture 1 and picture 2 show the exact same character from different "
+    "camera angles. Cross-reference all reference pictures to capture "
+    "their true 3D facial bone structure, eyes, nose bridge, and "
+    "hairstyle without hallucinating. "
 )
 
 
@@ -730,13 +754,28 @@ def wait_for_completion(
 # ---------------------------------------------------------------------------
 
 
-def _find_anime_ref(project_dir: Path, slug: str) -> Path | None:
-    refs_dir = project_dir / "00_refs"
-    for extension in (".jpg", ".png"):
-        candidate = refs_dir / f"{slug}{extension}"
-        if candidate.is_file():
-            return candidate
-    return None
+def _is_settei_sheet(path: Path) -> bool:
+    """True when ``path`` is a ``<slug>_settei.*`` turnaround model sheet."""
+    return path.stem.endswith("_settei")
+
+
+def _casting_prompt(refs: list[Path], profile: str = "") -> str:
+    """Compose the casting prompt for the discovered references.
+
+    Settei sheet first -> turnaround cross-reference prefix; 2-3 photos ->
+    multi-angle triangulation prefix; a single photo -> the plain universal
+    casting prompt. A non-empty profile is appended as the ``Character
+    fidelity anchor`` in every case.
+    """
+    prompt = CASTING_PROMPT
+    if refs and _is_settei_sheet(refs[0]):
+        prompt = f"{SETTEI_CASTING_PREFIX}{prompt}"
+    elif len(refs) >= 2:
+        prompt = f"{MULTI_ANGLE_CASTING_PREFIX}{prompt}"
+    profile = (profile or "").strip()
+    if profile:
+        prompt = f"{prompt} Character fidelity anchor: {profile}."
+    return prompt
 
 
 def _find_character_image(project_dir: Path, slug: str) -> Path | None:
@@ -762,16 +801,22 @@ def cast_characters(
     force: bool = False,
     character_profiles: dict[str, str] | None = None,
 ) -> list[CastResult]:
-    """Turn each character's anime reference into a live-action portrait.
+    """Turn each character's references into a live-action portrait.
 
-    For every character with ``00_refs/<slug>.(jpg|png)`` and no existing
-    ``00_refs/<slug>_real.png`` (or ``force=True``, or the anime reference is newer
-    than the portrait — a swapped-in photo auto-refreshes), upload the anime
-    reference to Qwen Edit with :data:`CASTING_PROMPT` (empty negative prompt) and
-    save the result to ``00_refs/<slug>_real.png``. When ``character_profiles[slug]``
-    is non-empty, it is appended as a ``Character fidelity anchor`` so the fixed
-    visual sheet survives the 2D -> live-action translation. The workflow's 25-step
-    non-turbo path is never modified.
+    For every character with references in ``00_refs/`` (settei sheet, numbered
+    multi-angle photos or a plain portrait — see
+    :func:`studio.refs.find_character_refs`) and no existing
+    ``00_refs/<slug>_real.png`` (or ``force=True``, or ANY reference newer than
+    the portrait — a swapped-in photo auto-refreshes), upload the references to
+    Qwen Edit and save the result to ``00_refs/<slug>_real.png``. A settei sheet
+    is fed as picture 1 with the turnaround cross-reference prompt (an optional
+    second close-up joins as picture 2); 2-3 multi-angle photos are uploaded
+    together with the triangulation prompt (cloned ``LoadImage`` nodes wire
+    ``image2``/``image3``); a single photo uses the universal
+    :data:`CASTING_PROMPT` (empty negative prompt). When
+    ``character_profiles[slug]`` is non-empty, it is appended as a ``Character
+    fidelity anchor`` so the fixed visual sheet survives the 2D -> live-action
+    translation. The workflow's 25-step non-turbo path is never modified.
     """
     settings = settings or get_settings()
     base_url = settings.comfyui_url
@@ -783,15 +828,14 @@ def cast_characters(
         for name in characters:
             slug = slugify_name(name)
             real_path = project_dir / "00_refs" / f"{slug}_real.png"
-            anime_path = _find_anime_ref(project_dir, slug)
-            # Auto-refresh: when the anime reference is newer than the existing
-            # live-action portrait, the user swapped the photo ("cambié la foto",
+            refs = find_character_refs(project_dir / "00_refs", slug)
+            # Auto-refresh: when ANY reference (settei sheet, numbered
+            # multi-angle photo or plain portrait) is newer than the existing
+            # live-action portrait, the user swapped it in ("cambié la foto",
             # "re-castea"), so re-cast even without --force. Casting runs when
             # ``force or not real_path.is_file() or stale``.
-            stale = (
-                real_path.is_file()
-                and anime_path is not None
-                and anime_path.stat().st_mtime > real_path.stat().st_mtime
+            stale = real_path.is_file() and any(
+                ref.stat().st_mtime > real_path.stat().st_mtime for ref in refs
             )
             if real_path.is_file() and not force and not stale:
                 results.append(
@@ -800,7 +844,7 @@ def cast_characters(
                     )
                 )
                 continue
-            if anime_path is None:
+            if not refs:
                 results.append(
                     CastResult(
                         name,
@@ -812,15 +856,19 @@ def cast_characters(
                     )
                 )
                 continue
-            prompt = CASTING_PROMPT
-            profile = (character_profiles or {}).get(slug, "").strip()
-            if profile:
-                prompt = f"{prompt} Character fidelity anchor: {profile}."
+            prompt = _casting_prompt(refs, (character_profiles or {}).get(slug, ""))
+            # Settei case: the sheet is picture 1 and at most one extra face
+            # close-up joins as picture 2. Multi-angle case: every numbered
+            # photo (2-3) is uploaded; patch_qwen_edit_workflow clones the
+            # LoadImage nodes and wires image2/image3.
+            upload_refs = refs[:2] if _is_settei_sheet(refs[0]) else refs
             try:
-                uploaded = upload_image(client, base_url, anime_path)
+                uploaded_images = [
+                    upload_image(client, base_url, ref) for ref in upload_refs
+                ]
                 workflow = patch_qwen_edit_workflow(
                     load_workflow(QWEN_WORKFLOW),
-                    uploaded_images=[uploaded],
+                    uploaded_images=uploaded_images,
                     prompt=prompt,
                     # Negative stays empty: any negative token could push Qwen
                     # Edit to erase facial tattoos or "normalize" dyed anime hair.

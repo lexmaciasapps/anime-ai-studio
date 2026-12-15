@@ -59,22 +59,31 @@ agentic pipeline that produces vertical 9:16 "Anime Live-Action / Dark Fantasy" 
 - **Natural-language re-cast intent**: when the user says "cambié la foto", "sustituí la
   referencia", "re-castea", "vuelve a generar el actor" or "rehacer", assume they want
   the live-action portrait refreshed: pass `force=True` / `--force` to `studio cast`, or
-  rely on the automatic mtime detection (`cast_characters` re-casts whenever
-  `00_refs/<slug>.(jpg|png)` is newer than the existing `00_refs/<slug>_real.png`, even
-  without `--force`).
+  rely on the automatic mtime detection (`cast_characters` re-casts whenever ANY
+  reference in `00_refs/` — settei sheet, numbered multi-angle photos or plain portrait —
+  is newer than the existing `00_refs/<slug>_real.png`, even without `--force`).
 
 ## Bloque 2 pipeline: Casting → Keyframes → Human review → Clips
 
 The render pipeline runs fully local through ComfyUI and manages VRAM for you:
 
-1. **References** (`studio refs`): for every name in `manifest.characters`, download a
-   clean anime portrait into `00_refs/<slug>.jpg` (AniList first, Jikan fallback,
-   Pillow-verified). Existing files are NEVER overwritten — drop your own images into
-   `00_refs/` any time.
-2. **Casting** (`studio cast`): turn each `00_refs/<slug>.jpg` into an ultra-photorealistic
-   live-action portrait `00_refs/<slug>_real.png` via Qwen Edit and the universal casting
-   prompt. Handshake order: ComfyUI health check → unload Strata from VRAM → cast →
-   free ComfyUI memory (`--no-unload` skips the Strata step).
+1. **References** (`studio refs`): for every name in `manifest.characters`, fetch official
+   artwork into `00_refs/` with a settei-first chain (Pillow-verified, never overwritten):
+   (1) Safebooru model sheet — the highest-resolution original tagged
+   `<character_tag> model_sheet` (or `settei`) lands as `00_refs/<slug>_settei.jpg`;
+   (2) Jikan character pictures — up to 3 distinct angles land as
+   `00_refs/<slug>_1.jpg` / `_2.jpg` / `_3.jpg`; (3) AniList → Jikan portrait fallback as
+   `00_refs/<slug>.jpg`. Manual files (a settei sheet, numbered multi-angle photos or a
+   plain portrait) are ALWAYS kept — drop your own images into `00_refs/` any time.
+2. **Casting** (`studio cast`): turn the references in `00_refs/` into an
+   ultra-photorealistic live-action portrait `00_refs/<slug>_real.png` via Qwen Edit.
+   Reference detection is automatic (`find_character_refs`, max 3 images, `*_real.*`
+   always excluded): a `<slug>_settei.*` sheet is fed as picture 1 with the turnaround
+   cross-reference prompt (an optional second face close-up joins as picture 2); 2–3
+   numbered `<slug>_1/2/3.*` photos are uploaded together (cloned `LoadImage` nodes wire
+   `image2`/`image3`) with the multi-angle triangulation prompt; a single photo uses the
+   universal casting prompt. Handshake order: ComfyUI health check → unload Strata from
+   VRAM → cast → free ComfyUI memory (`--no-unload` skips the Strata step).
 3. **Keyframes** (`studio render --stage images`): scenes with `character_refs` go through
    Qwen Edit (1–3 characters wired as `picture 1/2/3`); scenes with empty `character_refs`
    are pure environment shots rendered by Z-Image-Turbo at 720×1280. Output:

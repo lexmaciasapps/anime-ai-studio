@@ -1,9 +1,12 @@
 """Automatic anime reference fetching into ``projects/<id>/00_refs/``.
 
-For every character in the manifest, fetch a clean portrait: AniList GraphQL first,
-Jikan API v4 as fallback. Existing files — including images placed manually by the
-user — are NEVER overwritten. Every download is verified with Pillow
-(``Image.verify()``) before being kept, so corrupt bytes never reach the pipeline.
+For every character in the manifest, fetch official artwork with a settei-first
+chain: Safebooru model sheet (``<slug>_settei.jpg``), then Jikan character
+pictures (up to 3 distinct angles as ``<slug>_1/2/3.jpg``), then the AniList ->
+Jikan single-portrait fallback (``<slug>.jpg``). Existing files — including
+images placed manually by the user — are NEVER overwritten. Every download is
+verified with Pillow (``Image.verify()``) before being kept, so corrupt bytes
+never reach the pipeline.
 """
 
 from __future__ import annotations
@@ -20,7 +23,20 @@ from studio.schemas import slugify_name
 
 ANILIST_GRAPHQL_URL = "https://graphql.anilist.co"
 JIKAN_CHARACTERS_URL = "https://api.jikan.moe/v4/characters"
+JIKAN_PICTURES_URL = "https://api.jikan.moe/v4/characters/{mal_id}/pictures"
+SAFEBOORU_DAPI_URL = "https://safebooru.org/index.php"
 REFS_DIRNAME = "00_refs"
+
+# Every reference file family shares these extensions. ``find_character_refs``
+# probes exact filename patterns only, so cast portraits (``<slug>_real.*``)
+# can never be picked up as references.
+_REF_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp")
+
+# Safebooru tag ladder for the model-sheet search: ``model_sheet`` first, then
+# the Japanese production term ``settei``. The tag pair is joined with a
+# literal "+" (the danbooru-family dapi tag separator).
+_SAFEBOORU_TAG_SUFFIXES = ("model_sheet", "settei")
+_SAFEBOORU_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 
 # Page-based query: never answers HTTP 404 when there is no exact match.
 _ANILIST_CHARACTERS_QUERY = """\
@@ -48,7 +64,7 @@ class RefResult:
     slug: str
     status: str  # "kept" | "downloaded" | "failed"
     path: Path | None = None
-    source: str | None = None  # "anilist" | "jikan"
+    source: str | None = None  # "safebooru" | "jikan-pictures" | "anilist" | "jikan"
     detail: str = ""
 
 
@@ -67,8 +83,10 @@ def ensure_character_refs(
 ) -> list[RefResult]:
     """Fetch missing references for ``characters`` into ``00_refs/``; never overwrite.
 
-    For each name: keep any existing ``00_refs/<slug>.jpg|.png`` untouched, otherwise
-    try AniList then Jikan, download to ``00_refs/<slug>.jpg`` and verify with Pillow.
+    For each name: keep any existing reference untouched (settei sheet, numbered
+    multi-angle photos or plain portrait — see :func:`find_character_refs`),
+    otherwise try the Safebooru model sheet, then Jikan character pictures, then
+    AniList -> Jikan single portraits. Every download is verified with Pillow.
     """
     refs_dir = ensure_refs_dir(project_dir)
     owns_client = client is None
@@ -83,25 +101,50 @@ def ensure_character_refs(
     return results
 
 
-def _existing_ref(refs_dir: Path, slug: str) -> Path | None:
-    for ext in (".jpg", ".png"):
-        candidate = refs_dir / f"{slug}{ext}"
+def find_character_refs(refs_dir: Path, slug: str) -> list[Path]:
+    """Return the on-disk reference images for one character, best first.
+
+    Priority: the official settei/turnaround sheet ``<slug>_settei.*`` first
+    (alone or alongside other photos), then numbered multi-angle photos
+    ``<slug>_1.*`` / ``_2.*`` / ``_3.*`` in numeric order, then the plain
+    ``<slug>.*`` portrait. At most 3 paths are returned. Cast portraits
+    (``<slug>_real.*``) are structurally excluded: only exact filename
+    patterns are probed, so ``_real`` files can never match.
+    """
+    refs_dir = Path(refs_dir)
+    selected: list[Path] = []
+    selected += _ref_files(refs_dir, slug, "_settei")
+    for index in (1, 2, 3):
+        selected += _ref_files(refs_dir, slug, f"_{index}")
+    selected += _ref_files(refs_dir, slug, "")
+    return selected[:3]
+
+
+def _ref_files(refs_dir: Path, slug: str, suffix: str) -> list[Path]:
+    """Existing ``<slug><suffix>.<ext>`` files, sorted on disk."""
+    found: list[Path] = []
+    for extension in _REF_EXTENSIONS:
+        candidate = refs_dir / f"{slug}{suffix}{extension}"
         if candidate.is_file():
-            return candidate
-    return None
+            found.append(candidate)
+    return sorted(found)
 
 
 def _ensure_one(name: str, refs_dir: Path, client: httpx.Client) -> RefResult:
     slug = slugify_name(name)
-    existing = _existing_ref(refs_dir, slug)
-    if existing is not None:
+    existing = find_character_refs(refs_dir, slug)
+    if existing:
         return RefResult(
             name,
             slug,
             "kept",
-            path=existing,
+            path=existing[0],
             detail="reference already present; kept untouched",
         )
+    for attempt in (_try_safebooru_settei, _try_jikan_pictures):
+        result = attempt(name, slug, refs_dir, client)
+        if result is not None:
+            return result
     for source, fetch in (
         ("anilist", _fetch_anilist_image_url),
         ("jikan", _fetch_jikan_image_url),
@@ -135,8 +178,139 @@ def _ensure_one(name: str, refs_dir: Path, client: httpx.Client) -> RefResult:
         name,
         slug,
         "failed",
-        detail="no usable portrait found on AniList or Jikan",
+        detail="no usable artwork found on Safebooru, Jikan or AniList",
     )
+
+
+def _try_safebooru_settei(
+    name: str, slug: str, refs_dir: Path, client: httpx.Client
+) -> RefResult | None:
+    """Safebooru model sheet -> ``<slug>_settei.jpg``; None when nothing usable."""
+    try:
+        url = _fetch_safebooru_settei_url(name, client)
+        if not url:
+            return None
+        dest = refs_dir / f"{slug}_settei.jpg"
+        _download_image(client, url, dest)
+    except (httpx.HTTPError, OSError, ValueError) as exc:
+        warnings.warn(f"safebooru model sheet failed for '{name}': {exc}", stacklevel=2)
+        return None
+    return RefResult(
+        name,
+        slug,
+        "downloaded",
+        path=dest,
+        source="safebooru",
+        detail="fetched official model sheet from safebooru",
+    )
+
+
+def _fetch_safebooru_settei_url(name: str, client: httpx.Client) -> str | None:
+    """Safebooru dapi: highest-resolution original for ``<tag> model_sheet``.
+
+    The tag is the slug-normalized character name (``"Itachi Uchiha"`` ->
+    ``itachi_uchiha``); ``model_sheet`` is tried first, then ``settei``. A
+    non-JSON response (Safebooru error pages) raises ``ValueError`` so the
+    caller falls through cleanly to the next source.
+    """
+    tag = slugify_name(name)
+    for suffix in _SAFEBOORU_TAG_SUFFIXES:
+        # The tag pair must stay a literal "+" on the wire: danbooru-family
+        # dapi decodes it as the tag separator.
+        url = (
+            f"{SAFEBOORU_DAPI_URL}?page=dapi&s=post&q=index&json=1&limit=100"
+            f"&tags={tag}+{suffix}"
+        )
+        response = client.get(url)
+        response.raise_for_status()
+        payload = response.json()
+        posts = payload if isinstance(payload, list) else [payload]
+        candidates: list[tuple[int, str]] = []
+        for post in posts:
+            if not isinstance(post, dict):
+                continue
+            file_url = post.get("file_url")
+            if not isinstance(file_url, str) or not file_url:
+                continue
+            if Path(file_url).suffix.lower() not in _SAFEBOORU_IMAGE_EXTENSIONS:
+                continue
+            try:
+                pixels = int(post.get("width") or 0) * int(post.get("height") or 0)
+            except (TypeError, ValueError):
+                pixels = 0
+            candidates.append((pixels, file_url))
+        if candidates:
+            return max(candidates)[1]
+    return None
+
+
+def _try_jikan_pictures(
+    name: str, slug: str, refs_dir: Path, client: httpx.Client
+) -> RefResult | None:
+    """Jikan character pictures -> up to 3 ``<slug>_1/2/3.jpg`` multi-angles."""
+    try:
+        urls = _fetch_jikan_picture_urls(name, client)
+    except (httpx.HTTPError, OSError, ValueError) as exc:
+        warnings.warn(
+            f"jikan pictures lookup failed for '{name}': {exc}", stacklevel=2
+        )
+        return None
+    if not urls:
+        return None
+    paths: list[Path] = []
+    for index, url in enumerate(urls, start=1):
+        dest = refs_dir / f"{slug}_{index}.jpg"
+        try:
+            _download_image(client, url, dest)
+        except (httpx.HTTPError, OSError, ValueError) as exc:
+            warnings.warn(
+                f"jikan picture {index} download failed for '{name}': {exc}",
+                stacklevel=2,
+            )
+            continue
+        paths.append(dest)
+    if not paths:
+        return None
+    return RefResult(
+        name,
+        slug,
+        "downloaded",
+        path=paths[0],
+        source="jikan-pictures",
+        detail=f"fetched {len(paths)} multi-angle pictures from jikan",
+    )
+
+
+def _fetch_jikan_picture_urls(name: str, client: httpx.Client) -> list[str]:
+    """Jikan v4: character search -> mal_id -> up to 3 distinct picture URLs.
+
+    Empty when the character is not found or has no pictures. The explicit
+    20.0s timeout matches the search endpoint (Jikan is slow but tolerant).
+    """
+    response = client.get(JIKAN_CHARACTERS_URL, params={"q": name}, timeout=20.0)
+    response.raise_for_status()
+    entries = response.json().get("data") or []
+    mal_id = None
+    for entry in entries:
+        if isinstance(entry, dict) and entry.get("mal_id"):
+            mal_id = entry["mal_id"]
+            break
+    if mal_id is None:
+        return []
+    response = client.get(JIKAN_PICTURES_URL.format(mal_id=mal_id), timeout=20.0)
+    response.raise_for_status()
+    pictures = response.json().get("data") or []
+    urls: list[str] = []
+    for picture in pictures:
+        if not isinstance(picture, dict):
+            continue
+        jpg = picture.get("jpg") or {}
+        url = jpg.get("url") or jpg.get("large_url") or jpg.get("small_url")
+        if isinstance(url, str) and url and url not in urls:
+            urls.append(url)
+        if len(urls) >= 3:
+            break
+    return urls
 
 
 def _anilist_search_terms(name: str) -> list[str]:
