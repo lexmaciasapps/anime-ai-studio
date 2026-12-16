@@ -186,7 +186,10 @@ def test_multi_angle_prefix_verbatim_wording() -> None:
         "Picture 1 and picture 2 show the exact same character from different "
         "camera angles. Cross-reference all reference pictures to capture "
         "their true 3D facial bone structure, eyes, nose bridge, and "
-        "hairstyle without hallucinating. "
+        "hairstyle without hallucinating. Keep the skin perfectly faithful to "
+        "the references: an even, flawless clear complexion - never add moles, "
+        "freckles, spots, blemishes, or birthmarks; only natural anatomical "
+        "shading such as the deep tear-trough creases under the eyes. "
     )
 
 
