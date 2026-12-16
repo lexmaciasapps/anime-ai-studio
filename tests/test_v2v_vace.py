@@ -513,7 +513,11 @@ def test_segment_source_video_92s_long_source_keeps_segments_within_max(
     monkeypatch.setattr(v2v, "_export_frame", lambda video, dest, at: dest.write_bytes(b"frame"))
     monkeypatch.setattr(v2v, "_transcribe_segment", lambda source, start, length, *, model: "")
 
-    segments = v2v.segment_source_video(project, aspect_ratio="16:9")  # default max_segments=40
+    # describe_visuals=False: these tests cover segmentation mechanics only;
+    # the Bloque 8 vision pass is mocked in tests/test_vision_v2v.py.
+    segments = v2v.segment_source_video(
+        project, aspect_ratio="16:9", describe_visuals=False
+    )  # default max_segments=40
     assert set(aspects) == {"16:9"}  # the project aspect reaches every segment export
     assert len(segments) <= 40
     assert all(segment["duration_sec"] <= 3.2 for segment in segments)
@@ -561,7 +565,9 @@ def test_segment_source_video_exports_segments_and_frames(
         lambda source, start, length, *, model: "hola mundo",
     )
 
-    segments = v2v.segment_source_video(project)
+    # describe_visuals=False: segmentation mechanics only (vision is mocked
+    # in tests/test_vision_v2v.py).
+    segments = v2v.segment_source_video(project, describe_visuals=False)
     assert len(segments) == 4
     assert [segment["index"] for segment in segments] == [1, 2, 3, 4]
     assert all(segment["duration_sec"] == 2.5 for segment in segments)

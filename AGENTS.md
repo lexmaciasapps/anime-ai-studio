@@ -31,6 +31,7 @@ agentic pipeline that produces vertical 9:16 "Anime Live-Action / Dark Fantasy" 
 │   ├── refs.py            # Automatic anime reference fetcher (AniList -> Jikan)
 │   ├── comfy.py           # ComfyUI client: workflow patching, casting, renders
 │   ├── v2v.py             # Bloque 7: source fetch (yt-dlp), scene segmentation, whisper hints
+│   ├── vision.py          # Bloque 8: local VLM frame analysis ("Ojos del Director" -> visual_hint)
 │   ├── tts.py             # Local narration synthesis (Qwen3-TTS voice design)
 │   ├── subtitles.py       # Word-level karaoke subtitles (faster-whisper -> .ass)
 │   ├── assemble.py        # Studio-style FFmpeg assembly (ducking + loudnorm + NVENC)
@@ -266,9 +267,9 @@ without re-imagining its composition:
    The LLM writes the creative fields (`character_profiles`, per-character
    `voice_instruct`, ja-hiragana `narration_text`, `subtitle_text`,
    `image_prompt`, `motion_prompt`); the code stamps every mechanical field
-   (`duration_sec`, `source_clip_path`, `source_frame_path`, `scene_id`,
-   `v2v_mode=True`, `source_video_path`) from the segments on disk, so the
-   manifest can never drift from the cuts.
+   (`duration_sec`, `source_clip_path`, `source_frame_path`, `visual_hint`
+   (Bloque 8), `scene_id`, `v2v_mode=True`, `source_video_path`) from the
+   segments on disk, so the manifest can never drift from the cuts.
 4. **Keyframes** (`studio render --stage images`): in `v2v_mode`, a scene's
    `source_frame_path` is uploaded as `picture 1` of Qwen Edit and the prompt
    transforms its EXACT composition/pose/framing into a 35mm live-action frame;
@@ -283,12 +284,44 @@ without re-imagining its composition:
 
 `studio from-video` needs ffmpeg + ffprobe on PATH and `yt-dlp` only for URLs.
 
+## Bloque 8: "Ojos del Director" — local VLM frame analysis
+
+Before the v2v Director writes the manifest, every representative source frame
+(`00_source/frame_XX.png`) is analyzed by a local vision-language model
+(`src/studio/vision.py`), so the Director never casts from anime-wiki memory:
+
+1. **Vision pass** (`studio.vision.describe_frames`, runs inside
+   `segment_source_video` with `describe_visuals=True`): loads the VLM from
+   `VISION_MODEL` (default `Qwen/Qwen3-VL-4B-Instruct` — needs transformers
+   >= 4.57, which ships it; `Qwen/Qwen2.5-VL-7B-Instruct` is the fallback) in
+   `torch.bfloat16` with SDPA attention, after the same VRAM handshake as
+   `studio tts` (on CUDA: Strata unload + ComfyUI free; `no_unload` skips the
+   Strata step; model/processor/CUDA cache released in `finally`). Each frame
+   gets a strict 2-3 sentence factual description (apparent age, gender
+   appearance, hair/eyes, non-human traits, faceless shadow-specter
+   detection, pose/framing/lighting/background); subtitle text is ignored and
+   the generation is capped at 120 tokens.
+2. **`visual_hint` per scene**: the description is stored as `visual_hint` on
+   each segment and `_finalize_v2v_manifest` stamps it onto the scene as a
+   mechanical field — the LLM never writes it (anything it invents is
+   overridden). Blank hints are omitted, so `VISION_ENABLED=false` or
+   `--no-vision` keeps segments in the exact Bloque 7 shape.
+3. **Director ground-truth rule**: when any `visual_hint` exists, the v2v
+   prompt states it is ground truth observed from the actual pixels: a child
+   stays a child, a feminine figure stays feminine, and a faceless pitch-black
+   shadow silhouette with glowing white eyes and NO visible human face is
+   written as a faceless shadow specter with NO human facial features.
+4. **Opt out**: `studio from-video --no-vision`, MCP `create_from_video` with
+   `no_vision=true`, or `VISION_ENABLED=false` in `.env` skips the VLM pass
+   entirely (no `visual_hint` anywhere; everything else is unchanged).
+
 ## MCP server (OpenCode integration)
 
 `opencode.json` registers the local MCP server `anime-studio` (`uv run studio-mcp`).
 When the user asks to create an episode, fix scenes, or rebuild the video, prefer its
 tools over shell commands: `create_episode` (with `style`/`aspect`/`subtitle_lang`
-options), `create_from_video` (Bloque 7 v2v adaptation of a source video),
+options), `create_from_video` (Bloque 7 v2v adaptation of a source video, with
+Bloque 8 `no_vision` opt-out),
 `inspect_episode`, `revise_scene`, `render_episode` (with `hq`), `generate_music`,
 `generate_foley`, `assemble_episode`, `upload_draft`. All project
 arguments are validated inside `projects/`.
@@ -326,7 +359,8 @@ uv sync                                        # Create .venv (Python 3.12) and 
 uv run studio new --idea "..." --lang en|es|ja --duration 30 [--slug my_slug] [--no-think] \
     [--style story|trailer] [--aspect 9:16|16:9] [--subtitle-lang en|es]         # Director scaffolding
 uv run studio from-video <source> --idea "..." [--slug ...] [--start ...] [--end ...] \
-    [--lang ja] [--subtitle-lang es] [--aspect 9:16] [--style trailer]  # Bloque 7: Wan VACE v2v adaptation
+    [--lang ja] [--subtitle-lang es] [--aspect 9:16] [--style trailer] [--no-vision] \
+    # Bloque 7: Wan VACE v2v adaptation (+ Bloque 8 VLM visual_hint; --no-vision opts out)
 uv run studio validate projects/<slug>
 uv run studio inspect projects/<slug>
 uv run studio refs projects/<slug>             # Download anime refs into 00_refs/

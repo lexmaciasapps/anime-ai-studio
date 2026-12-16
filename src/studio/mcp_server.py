@@ -133,6 +133,7 @@ def create_from_video(
     subtitle_lang: str | None = None,
     aspect: str = "9:16",
     style: str = "story",
+    no_vision: bool = False,
 ) -> dict:
     """Adapt an existing video into a new episode (Bloque 7: Wan VACE v2v).
 
@@ -143,11 +144,15 @@ def create_from_video(
     "00:01:30"). ``lang``: narration language (default "ja").
     ``subtitle_lang``: "en" or "es" subtitle language for "ja" reels.
     ``aspect``: "9:16" or "16:9". ``style``: "story" or "trailer".
+    ``no_vision``: skip the Bloque 8 VLM frame analysis (segments get no
+    ``visual_hint`` and the Director casts from the idea alone).
 
     Fetches the source into ``00_source/``, segments it into clean 16 fps
-    clips with whisper transcript hints, runs the v2v Director (one scene per
-    segment, ``v2v_mode=true``) and scaffolds the project. Keyframes and
-    clips then render through ``render_episode`` (Qwen Edit + Wan VACE).
+    clips with whisper transcript hints, describes every representative frame
+    with the local VLM (Bloque 8 "Ojos del Director"), runs the v2v Director
+    (one scene per segment, ``v2v_mode=true``, ``visual_hint`` stamped as
+    ground truth) and scaffolds the project. Keyframes and clips then render
+    through ``render_episode`` (Qwen Edit + Wan VACE).
     """
     if lang not in ("en", "es", "ja"):
         msg = "lang must be one of: en, es, ja"
@@ -169,7 +174,9 @@ def create_from_video(
         raise ValueError(msg)
     (project_dir / SOURCE_SUBDIR).mkdir(parents=True, exist_ok=True)
     fetch_source_video(project_dir, source, start=start, end=end)
-    segments = segment_source_video(project_dir, aspect_ratio=aspect)
+    segments = segment_source_video(
+        project_dir, aspect_ratio=aspect, describe_visuals=not no_vision
+    )
     manifest = generate_v2v_manifest(
         idea,
         segments,

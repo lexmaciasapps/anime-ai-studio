@@ -292,14 +292,26 @@ def from_video(
             help="Disable Qwen4 thinking mode (faster JSON-only replies).",
         ),
     ] = False,
+    no_vision: Annotated[
+        bool,
+        typer.Option(
+            "--no-vision",
+            help=(
+                "Skip the Bloque 8 VLM frame analysis: segments get no "
+                "visual_hint and the Director casts from the idea alone."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Adapt an existing video into a new episode (Bloque 7: Wan VACE v2v).
 
     Fetches the source into ``00_source/`` (local copy or yt-dlp), segments it
     into clean 16 fps clips with scene-cut detection and whisper transcript
-    hints, runs the v2v Director (one scene per segment) and scaffolds the
-    project. Renders then go through the normal stages: ``studio cast`` ->
-    ``studio render`` (Qwen Edit keyframes + Wan VACE clips).
+    hints, describes every representative frame with the local VLM (Bloque 8
+    "Ojos del Director"; ``--no-vision`` skips that pass), runs the v2v
+    Director (one scene per segment, ``visual_hint`` stamped as ground truth)
+    and scaffolds the project. Renders then go through the normal stages:
+    ``studio cast`` -> ``studio render`` (Qwen Edit keyframes + Wan VACE clips).
     """
     settings = get_settings()
     project_slug = slug or slug_from_idea(idea)
@@ -324,7 +336,11 @@ def from_video(
         with console.status("fetching source video..."):
             fetch_source_video(project_dir, source, start=start, end=end)
         with console.status("segmenting source video (ffmpeg + faster-whisper)..."):
-            segments = segment_source_video(project_dir, aspect_ratio=aspect)
+            segments = segment_source_video(
+                project_dir,
+                aspect_ratio=aspect,
+                describe_visuals=not no_vision,
+            )
     except (FileNotFoundError, RuntimeError, OSError) as exc:
         console.print(f"[red]from-video failed:[/red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc

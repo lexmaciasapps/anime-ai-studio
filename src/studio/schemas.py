@@ -155,6 +155,16 @@ class Scene(BaseModel):
             "source segment (e.g. '00_source/frame_01.png'); None outside v2v_mode."
         ),
     )
+    visual_hint: str | None = Field(
+        default=None,
+        description=(
+            "Bloque 8 ground truth: factual description observed by the local VLM "
+            "directly from this scene's source frame (apparent age, gender "
+            "appearance, faceless shadow-specter silhouettes, non-human traits). "
+            "Stamped mechanically from the segment data — never from the LLM; "
+            "None when vision was skipped or disabled."
+        ),
+    )
 
     @field_validator("character_refs")
     @classmethod

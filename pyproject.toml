@@ -22,16 +22,23 @@ dependencies = [
     "qwen-tts>=0.1.0",
     "soundfile>=0.12.1",
     "faster-whisper>=1.1.0",
+    # Bloque 8 "Ojos del Director": Qwen3-VL / Qwen2.5-VL frame analysis.
+    # qwen-tts pins transformers==4.57.3, which carries Qwen3VL support;
+    # this floor only declares the direct import (resolution stays 4.57.3).
+    "transformers>=4.57",
     "mcp>=1.2.0",
     "torch>=2.6.0",
     "torchaudio>=2.6.0",
+    # Bloque 8: the Qwen3-VL AutoProcessor pulls a video processor whose
+    # backend check requires torchvision (image-only frames still need it).
+    "torchvision>=0.29",
 ]
 
 [project.scripts]
 studio = "studio.cli:app"
 studio-mcp = "studio.mcp_server:main"
 
-# RTX 5090 (Blackwell) on CachyOS: CUDA 13.0 wheels for torch/torchaudio only.
+# RTX 5090 (Blackwell) on CachyOS: CUDA 13.0 wheels for torch/torchaudio/torchvision.
 [[tool.uv.index]]
 name = "pytorch-cu130"
 url = "https://download.pytorch.org/whl/cu130"
@@ -40,6 +47,7 @@ explicit = true
 [tool.uv.sources]
 torch = { index = "pytorch-cu130" }
 torchaudio = { index = "pytorch-cu130" }
+torchvision = { index = "pytorch-cu130" }
 
 [dependency-groups]
 dev = [

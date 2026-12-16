@@ -241,12 +241,26 @@ def _build_v2v_user_prompt(
             f"- segment {segment['index']}: {segment['duration_sec']:.2f}s — "
             f"original audio transcript: \"{hint}\""
         )
+        visual_hint = (segment.get("visual_hint") or "").strip()
+        if visual_hint:
+            lines.append(f"  visual_hint (observed from the frame): \"{visual_hint}\"")
+    if any((segment.get("visual_hint") or "").strip() for segment in segments):
+        # Bloque 8: the VLM observations outrank any anime-wiki memory.
+        lines.append(
+            "The `visual_hint` is ground truth observed directly from the actual "
+            "frame pixels. NEVER contradict it from anime wiki memory: if "
+            "`visual_hint` says a character is a child, keep them a child; if it "
+            "says feminine, keep them feminine; if it says a faceless pitch-black "
+            "shadow silhouette with glowing white eyes and NO visible human face, "
+            "write `image_prompt` as a faceless shadow specter with NO human "
+            "facial features."
+        )
     lines += [
         (
             f"You MUST write exactly {len(segments)} scenes, in the same order, with "
             "scene_id 1..N matching the segments one-to-one. The pipeline stamps every "
-            "scene's duration_sec, source_clip_path and source_frame_path from the "
-            "segments — do NOT write those fields."
+            "scene's duration_sec, source_clip_path, source_frame_path and "
+            "visual_hint from the segments — do NOT write those fields."
         ),
         f"Reel language: {language} (narration in this language).",
         f"Style mode: {style_mode}. Aspect ratio: {aspect_ratio}.",
@@ -306,6 +320,10 @@ def _finalize_v2v_manifest(
         scene["duration_sec"] = float(segment["duration_sec"])
         scene["source_clip_path"] = segment["source_clip_path"]
         scene["source_frame_path"] = segment["source_frame_path"]
+        # Bloque 8: visual_hint is mechanical ground truth from the VLM pass —
+        # stamped from the segment, overriding anything the LLM may have
+        # invented (None when vision was skipped or the hint is blank).
+        scene["visual_hint"] = (segment.get("visual_hint") or "").strip() or None
         stamped.append(scene)
     # The schema enforces a 15-95 s total scene duration; per-segment rounding
     # drift is absorbed by the last scene (nudged 1 ms past the boundary so
@@ -353,7 +371,8 @@ def generate_v2v_manifest(
 
     ``segments`` is the ordered list produced by
     :func:`studio.v2v.segment_source_video`; every segment becomes exactly one
-    scene whose ``duration_sec``, ``source_clip_path`` and ``source_frame_path``
+    scene whose ``duration_sec``, ``source_clip_path``, ``source_frame_path``
+    and ``visual_hint`` (Bloque 8: VLM ground truth observed from the frame)
     are stamped from the segment data (never from the LLM). The Director writes
     the creative fields: ``character_profiles``, per-character ``voice_instruct``,
     ``narration_text`` (hiragana/katakana ja by default), ``subtitle_text``,

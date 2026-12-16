@@ -10,6 +10,11 @@ scene-change detection (``gt(scene,T)``), in-bounds cleaning
 from a temporary mono 16 kHz wav that is deleted immediately after
 transcription. The original audio is used for transcript hints ONLY: segments
 are exported with ``-an`` and the source audio never reaches the final video.
+
+Bloque 8 adds the "Ojos del Director" pass: after segmentation,
+:func:`studio.vision.describe_frames` describes every representative frame
+with a local VLM and the description is stored as the segment's
+``visual_hint`` (ground truth for the v2v Director).
 """
 
 from __future__ import annotations
@@ -356,6 +361,8 @@ def segment_source_video(
     max_segments: int = 40,
     aspect_ratio: str = "9:16",
     settings: Settings | None = None,
+    describe_visuals: bool = True,
+    no_unload: bool = False,
 ) -> list[dict[str, Any]]:
     """Cut ``00_source/source.mp4`` into per-scene v2v segments.
 
@@ -368,9 +375,18 @@ def segment_source_video(
     ``transcript_hint`` from a temporary mono 16 kHz wav that is deleted
     immediately after transcription.
 
+    Bloque 8 ("Ojos del Director"): with ``describe_visuals=True`` (the
+    default) one VLM pass (:func:`studio.vision.describe_frames`) describes
+    every exported frame and stores the factual description as the segment's
+    ``visual_hint`` — ground truth for the v2v Director. Blank hints (vision
+    disabled or an empty description) are omitted so the segments stay
+    Bloque 7-shaped. ``no_unload`` skips the Strata VRAM unload during the
+    vision handshake.
+
     Returns one dict per segment: ``index``, ``duration_sec``,
-    ``source_clip_path``, ``source_frame_path``, ``transcript_hint`` — the
-    paths are project-relative, ready to stamp onto manifest scenes.
+    ``source_clip_path``, ``source_frame_path``, ``transcript_hint`` and —
+    when vision ran and produced a description — ``visual_hint``; the paths
+    are project-relative, ready to stamp onto manifest scenes.
     """
     from studio.config import get_settings
 
@@ -411,4 +427,18 @@ def segment_source_video(
                 "transcript_hint": hint,
             }
         )
+    if describe_visuals:
+        # Bloque 8 "Ojos del Director": one VLM pass over every exported
+        # frame; the factual description becomes the segment's visual_hint
+        # (ground truth for the v2v Director). Blank hints are omitted so
+        # segments stay Bloque 7-shaped when vision is disabled or silent.
+        from studio.vision import describe_frames
+
+        frame_paths = [
+            out_dir / f"frame_{segment['index']:02d}.png" for segment in segments
+        ]
+        hints = describe_frames(frame_paths, settings=settings, no_unload=no_unload)
+        for segment, hint in zip(segments, hints):
+            if hint:
+                segment["visual_hint"] = hint
     return segments

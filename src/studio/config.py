@@ -38,6 +38,15 @@ class Settings(BaseSettings):
     assets_dir: Path = Path("assets")
     subtitle_font: str = "DejaVu Sans"
 
+    # Bloque 8: "Ojos del Director" — local VLM analyzes each source frame
+    # before the v2v Director writes the manifest (visual_hint per scene).
+    # Qwen3-VL needs transformers >= 4.57 (Qwen3VLForConditionalGeneration);
+    # "Qwen/Qwen2.5-VL-7B-Instruct" is the fallback for older transformers.
+    vision_model: str = "Qwen/Qwen3-VL-4B-Instruct"
+    vision_device: str = "cuda:0"
+    # False skips the VLM pass entirely (segments carry no visual_hint).
+    vision_enabled: bool = True
+
     # Bloque 4: TikTok Content Posting API v2 (draft upload to the user inbox).
     # NEVER commit the token file; `.gitignore` covers `.tiktok_token.json`.
     tiktok_client_key: str = ""
