@@ -169,7 +169,7 @@ def create_from_video(
         raise ValueError(msg)
     (project_dir / SOURCE_SUBDIR).mkdir(parents=True, exist_ok=True)
     fetch_source_video(project_dir, source, start=start, end=end)
-    segments = segment_source_video(project_dir)
+    segments = segment_source_video(project_dir, aspect_ratio=aspect)
     manifest = generate_v2v_manifest(
         idea,
         segments,

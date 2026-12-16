@@ -133,6 +133,18 @@ image_prompt instead asks for "widescreen 16:9 anamorphic cinema" framing.
   the same specificity and respect. Use the SAME ethnicity wording in
   character_profiles and in every scene image_prompt where the character
   appears.
+- NEVER DEFAULT TO "JAPANESE" JUST BECAUSE THE SOURCE IS ANIME: an anime
+  design's ethnicity is whatever its visual appearance shows — skin tone, eye
+  color and shape, facial structure. Respect that drawn appearance faithfully
+  (e.g. Gon Freecss: light skin, large expressive amber eyes, black spiky
+  hair — do NOT add "Japanese" as an assumed ethnicity), and NEVER age a
+  youthful character or add a beard, stubble or adult wrinkles the design does
+  not have.
+- NEVER INVENT LIMBS OR ANATOMY THE DESIGN DOES NOT HAVE: the live-action
+  render must show exactly the body the character is drawn with — the same
+  number of arms, legs and any other limbs. Example: Neferpitou has two
+  normal human arms and two legs; never render four arms, extra limbs or any
+  anatomy the original design does not show.
 - The sheet must be 100% faithful to the anime's visual canon. Example (Sukuna in
   Yuji/Shibuya form): young Japanese man with short spiky matte pink-salmon hair
   and dark shaved undercut sides, red eyes, symmetrical black tattoos across the

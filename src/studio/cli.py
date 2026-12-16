@@ -324,7 +324,7 @@ def from_video(
         with console.status("fetching source video..."):
             fetch_source_video(project_dir, source, start=start, end=end)
         with console.status("segmenting source video (ffmpeg + faster-whisper)..."):
-            segments = segment_source_video(project_dir)
+            segments = segment_source_video(project_dir, aspect_ratio=aspect)
     except (FileNotFoundError, RuntimeError, OSError) as exc:
         console.print(f"[red]from-video failed:[/red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
@@ -581,18 +581,33 @@ def render(
     client = comfy.default_client()
     try:
         if manifest.characters:
-            console.print("Ensuring anime references in 00_refs/ ...")
-            ref_results = ensure_character_refs(manifest.characters, project_dir)
-            failures += _print_results("references", _result_rows(ref_results, lambda r: r.name))
-            console.print("Casting characters missing a live-action portrait ...")
-            cast_results = comfy.cast_characters(
-                project_dir,
-                manifest.characters,
-                settings=settings,
-                client=client,
-                character_profiles=manifest.character_profiles,
+            v2v_frames_ready = manifest.v2v_mode and all(
+                scene.source_frame_path
+                and (project_dir / scene.source_frame_path).is_file()
+                for scene in manifest.scenes
             )
-            failures += _print_results("casting", _result_rows(cast_results, lambda r: r.name))
+            if v2v_frames_ready:
+                # Bloque 7: a healthy v2v project is driven entirely by the
+                # source video — never auto-download anime refs or auto-cast
+                # portraits behind the user's back. Portraits that already
+                # exist in 00_refs/ still join v2v keyframes as picture 2/3.
+                console.print(
+                    "[green]v2v project: source frames on disk - "
+                    "skipping refs/cast preflight.[/green]"
+                )
+            else:
+                console.print("Ensuring anime references in 00_refs/ ...")
+                ref_results = ensure_character_refs(manifest.characters, project_dir)
+                failures += _print_results("references", _result_rows(ref_results, lambda r: r.name))
+                console.print("Casting characters missing a live-action portrait ...")
+                cast_results = comfy.cast_characters(
+                    project_dir,
+                    manifest.characters,
+                    settings=settings,
+                    client=client,
+                    character_profiles=manifest.character_profiles,
+                )
+                failures += _print_results("casting", _result_rows(cast_results, lambda r: r.name))
         if stage in ("all", "images"):
             console.print("Rendering keyframes (stage: images) ...")
             image_results = comfy.render_images(

@@ -24,6 +24,8 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import soundfile as sf
+
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from studio.config import Settings
 
@@ -218,8 +220,34 @@ def _clean_boundaries(
     return cleaned
 
 
-def _export_segment(source: Path, dest: Path, start: float, length: float) -> None:
-    """Silent 16 fps re-encode of one source window (``-an``: no source audio)."""
+def _crop_filter(aspect_ratio: str) -> str:
+    """Center-crop video filter landing on the project's exact aspect ratio.
+
+    ``force_original_aspect_ratio=increase`` scales the source up until it
+    covers the target frame, ``crop`` trims the overflow symmetrically and
+    ``setsar=1`` normalizes the pixel aspect: the segment is never stretched
+    or letterboxed, only cropped — vertical 9:16 TikTok-ready from any source.
+    """
+    if aspect_ratio == "9:16":
+        return "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,setsar=1"
+    if aspect_ratio == "16:9":
+        return "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720,setsar=1"
+    raise ValueError(f"unsupported aspect_ratio for segment export: {aspect_ratio!r}")
+
+
+def _export_segment(
+    source: Path,
+    dest: Path,
+    start: float,
+    length: float,
+    *,
+    aspect_ratio: str = "9:16",
+) -> None:
+    """Silent 16 fps re-encode of one source window (``-an``: no source audio).
+
+    The ``-vf`` crop lands every segment (and therefore its representative
+    frame) on the project's exact 9:16 / 16:9 proportions without stretching.
+    """
     command = [
         "ffmpeg",
         "-y",
@@ -230,6 +258,8 @@ def _export_segment(source: Path, dest: Path, start: float, length: float) -> No
         "-i",
         str(source),
         "-an",
+        "-vf",
+        _crop_filter(aspect_ratio),
         "-r",
         str(SEGMENT_FPS),
         "-c:v",
@@ -259,6 +289,11 @@ def _export_frame(video: Path, dest: Path, at: float) -> None:
         str(dest),
     ]
     _run_tool(command, "ffmpeg frame export")
+    if not dest.is_file():
+        # ffmpeg can exit 0 without writing the PNG when the -ss seek lands
+        # past the end of the input; fail loudly instead of silently shipping
+        # a project with missing source frames.
+        raise RuntimeError(f"ffmpeg frame export produced no file at {dest}")
 
 
 def _load_whisper(settings: Settings) -> Any:
@@ -299,7 +334,13 @@ def _transcribe_segment(
             str(wav_path),
         ]
         _run_tool(command, "ffmpeg transcript wav export")
-        segments, _info = model.transcribe(str(wav_path))
+        # faster-whisper's built-in PyAV decoder raises TypeError on
+        # ``av.open(..., metadata_errors=...)`` with the installed av build.
+        # The exported wav is already mono 16 kHz, so decode it with
+        # soundfile and hand the model a ready float32 ndarray — the same
+        # workaround ``subtitles._load_audio_16k_mono`` uses for narration.
+        audio, _sample_rate = sf.read(str(wav_path), dtype="float32")
+        segments, _info = model.transcribe(audio)
         return " ".join(segment.text.strip() for segment in segments).strip()
     finally:
         wav_path.unlink(missing_ok=True)
@@ -313,6 +354,7 @@ def segment_source_video(
     max_seg_sec: float = 3.2,
     scene_threshold: float = 0.28,
     max_segments: int = 40,
+    aspect_ratio: str = "9:16",
     settings: Settings | None = None,
 ) -> list[dict[str, Any]]:
     """Cut ``00_source/source.mp4`` into per-scene v2v segments.
@@ -320,10 +362,11 @@ def segment_source_video(
     Detects scene changes with ffmpeg, cleans the cuts into
     ``[min_seg_sec, max_seg_sec]`` segments capped at ``max_segments`` (even
     stride; the default 40 covers a full 95 s source at ~2.4-3.0 s cuts), then
-    for each segment exports a silent 16 fps ``seg_XX.mp4`` (never more than
-    ~55 frames), a representative ``frame_XX.png`` at 35% and a
-    faster-whisper ``transcript_hint`` from a temporary mono 16 kHz wav that
-    is deleted immediately after transcription.
+    for each segment exports a silent 16 fps ``seg_XX.mp4`` center-cropped to
+    the project's ``aspect_ratio`` (never more than ~55 frames), a
+    representative ``frame_XX.png`` at 35% and a faster-whisper
+    ``transcript_hint`` from a temporary mono 16 kHz wav that is deleted
+    immediately after transcription.
 
     Returns one dict per segment: ``index``, ``duration_sec``,
     ``source_clip_path``, ``source_frame_path``, ``transcript_hint`` — the
@@ -350,8 +393,14 @@ def segment_source_video(
         length = stop - start
         seg_path = out_dir / f"seg_{index:02d}.mp4"
         frame_path = out_dir / f"frame_{index:02d}.png"
-        _export_segment(source, seg_path, start, length)
-        _export_frame(seg_path, frame_path, start + _FRAME_AT_RATIO * length)
+        _export_segment(
+            source, seg_path, start, length, aspect_ratio=aspect_ratio
+        )
+        # The seek runs INSIDE seg_path, whose own timeline starts at 0: the
+        # representative frame must sit at 35% of the SEGMENT, never at the
+        # source time (start + 35%), which lands past the segment's end for
+        # every segment after the first (ffmpeg then exits 0 writing no file).
+        _export_frame(seg_path, frame_path, _FRAME_AT_RATIO * length)
         hint = _transcribe_segment(source, start, length, model=model)
         segments.append(
             {

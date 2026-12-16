@@ -1023,25 +1023,34 @@ def persist_manifest(project_dir: Path, manifest: ProjectManifest) -> None:
     )
 
 
-def _v2v_keyframe_prompt(landscape: bool, portraits: int) -> str:
+def _v2v_keyframe_prompt(
+    landscape: bool, portraits: int, scene_prompt: str = ""
+) -> str:
     """Qwen Edit prompt for the v2v keyframe route (Bloque 7).
 
-    Picture 1 is the source segment's representative frame: the render must be
-    a shot-for-shot 35mm live-action remake of its EXACT composition, pose and
-    framing — never a reinterpretation. When a cast portrait is available it
-    joins as picture 2 (and further portraits as picture 3) so the live-action
-    performer identity is pinned.
+    Picture 1 is the source segment's representative frame. The render is a
+    shot-for-shot 35mm live-action remake that STRICTLY PRESERVES the drawn
+    character — exact youthful age, face, hair, eyes, skin tone, expression,
+    pose, framing and clothing — using the ``CASTING_PROMPT`` preservation
+    formula: never age the character, never replace the face with a generic
+    adult. Burned-in subtitles are erased; only the 2D cel-shaded style is
+    replaced. When a cast portrait is available it joins as picture 2 (and
+    further portraits as picture 3) so identity is pinned, and the scene's
+    own ``image_prompt`` joins at the end as scene/character context.
     """
     framing = "widescreen 16:9 anamorphic" if landscape else "vertical 9:16"
     prompt = (
-        f"Transform picture 1 into an ultra-photorealistic 35mm live-action movie "
-        f"frame in {framing} framing. Preserve the EXACT composition, camera "
-        "angle, framing, character positions, body poses, gestures and sight "
-        "lines of picture 1 — this is a shot-for-shot live-action remake of the "
-        "same moment, not a reinterpretation. Replace every animated character "
-        "with a photorealistic human performer, gritty realistic skin texture, "
-        "cinematic chiaroscuro lighting, shallow depth of field, subtle film "
-        "grain."
+        f"Convert the 2D anime frame in picture 1 into an ultra-photorealistic "
+        f"35mm live-action film still in {framing} framing. Strictly preserve "
+        f"every exact visual detail from picture 1 without aging the character "
+        f"or replacing their face with a generic adult: keep the exact youthful "
+        f"age and facial proportions, exact hairstyle and hair color, exact eye "
+        f"color and shape, exact skin tone, exact facial expression, pose, "
+        f"camera framing, and exact clothing as drawn in picture 1 (NO adult "
+        f"beard or stubble on youthful characters). Remove and cleanly erase "
+        f"any burned-in subtitle text at the bottom of the frame. Only replace "
+        f"the 2D flat cel-shaded drawing style with realistic human skin "
+        f"pores, real individual hair strands, and natural fabric texture."
     )
     if portraits:
         prompt += (
@@ -1049,6 +1058,8 @@ def _v2v_keyframe_prompt(landscape: bool, portraits: int) -> str:
             "match their exact face, hairstyle, build and wardrobe in the "
             "transformed frame."
         )
+    if scene_prompt.strip():
+        prompt += f" Scene and character context: {scene_prompt.strip()}"
     return prompt
 
 
@@ -1083,7 +1094,9 @@ def _render_one_image(
         workflow = patch_qwen_edit_workflow(
             load_workflow(QWEN_WORKFLOW),
             uploaded_images=uploaded_images,
-            prompt=_v2v_keyframe_prompt(landscape, portraits),
+            prompt=_v2v_keyframe_prompt(
+                landscape, portraits, scene_prompt=scene.image_prompt
+            ),
             # Empty negative on the image-edit path: a scene negative could push
             # Qwen Edit to erase tattoos or dye anime hair back to natural colors.
             negative_prompt="",

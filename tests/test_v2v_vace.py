@@ -23,6 +23,7 @@ from typing import Any
 import httpx
 import numpy as np
 import pytest
+import soundfile as sf
 from PIL import Image as PILImage
 
 from studio import assemble, cli, comfy, director, tts, v2v
@@ -499,16 +500,21 @@ def test_segment_source_video_92s_long_source_keeps_segments_within_max(
     monkeypatch.setattr(v2v, "_detect_scene_cuts", lambda p, threshold, d: cuts)
     monkeypatch.setattr(v2v, "_load_whisper", lambda settings: object())
     exported: list[tuple[float, float]] = []
+    aspects: list[str] = []
 
-    def fake_export_segment(source: Path, dest: Path, start: float, length: float) -> None:
+    def fake_export_segment(
+        source: Path, dest: Path, start: float, length: float, *, aspect_ratio: str = "9:16"
+    ) -> None:
         exported.append((start, length))
+        aspects.append(aspect_ratio)
         dest.write_bytes(b"seg")
 
     monkeypatch.setattr(v2v, "_export_segment", fake_export_segment)
     monkeypatch.setattr(v2v, "_export_frame", lambda video, dest, at: dest.write_bytes(b"frame"))
     monkeypatch.setattr(v2v, "_transcribe_segment", lambda source, start, length, *, model: "")
 
-    segments = v2v.segment_source_video(project)  # exercises the default max_segments=40
+    segments = v2v.segment_source_video(project, aspect_ratio="16:9")  # default max_segments=40
+    assert set(aspects) == {"16:9"}  # the project aspect reaches every segment export
     assert len(segments) <= 40
     assert all(segment["duration_sec"] <= 3.2 for segment in segments)
     assert sum(segment["duration_sec"] for segment in segments) == 92.0
@@ -534,9 +540,13 @@ def test_segment_source_video_exports_segments_and_frames(
     monkeypatch.setattr(v2v, "_load_whisper", lambda settings: object())
     exported: list[tuple[float, float]] = []
     frames: list[tuple[str, float]] = []
+    aspects: list[str] = []
 
-    def fake_export_segment(source: Path, dest: Path, start: float, length: float) -> None:
+    def fake_export_segment(
+        source: Path, dest: Path, start: float, length: float, *, aspect_ratio: str = "9:16"
+    ) -> None:
         exported.append((start, length))
+        aspects.append(aspect_ratio)
         dest.write_bytes(b"seg")
 
     def fake_export_frame(video: Path, dest: Path, at: float) -> None:
@@ -559,10 +569,14 @@ def test_segment_source_video_exports_segments_and_frames(
     assert segments[3]["source_frame_path"] == "00_source/frame_04.png"
     assert all(segment["transcript_hint"] == "hola mundo" for segment in segments)
     assert exported == [(0.0, 2.5), (2.5, 2.5), (5.0, 2.5), (7.5, 2.5)]
-    # The representative frame lands at 35% into each segment.
+    assert set(aspects) == {"9:16"}  # default project aspect, no explicit override
+    # The representative frame lands at 35% INTO EACH SEGMENT. The seek runs
+    # inside seg_XX.mp4, whose own timeline starts at 0: passing the source
+    # time (start + 0.35*length) would seek past the segment's end for every
+    # segment after the first (ffmpeg exits 0 writing nothing).
     assert frames[0][0] == "seg_01.mp4"
-    assert frames[0][1] == pytest.approx(0.875)
-    assert frames[3][1] == pytest.approx(8.375)
+    assert all(at == pytest.approx(0.875) for _, at in frames)
+    assert all(at < 2.5 for _, at in frames)
     assert (source_dir / "seg_01.mp4").is_file()
     assert (source_dir / "frame_04.png").is_file()
 
@@ -590,6 +604,33 @@ def test_export_segment_is_silent_16fps(tmp_path: Path, monkeypatch: pytest.Monk
     assert command[command.index("-ss") + 1] == "1.500"
     assert command[command.index("-t") + 1] == "2.500"
     assert command[-1] == "dest.mp4"
+    # Native 9:16 crop by default: no stretching, center-crop to 720x1280.
+    assert command[command.index("-vf") + 1] == (
+        "scale=720:1280:force_original_aspect_ratio=increase,"
+        "crop=720:1280,setsar=1"
+    )
+
+
+def test_export_segment_crops_16_9_and_rejects_unknown_aspect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commands: list[list[str]] = []
+
+    def fake_run(command: list[str], **kwargs: Any) -> Any:
+        commands.append(list(command))
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr(v2v, "subprocess", SimpleNamespace(run=fake_run))
+    v2v._export_segment(
+        Path("src.mp4"), Path("dest.mp4"), 0.0, 2.5, aspect_ratio="16:9"
+    )
+    command = commands[0]
+    assert command[command.index("-vf") + 1] == (
+        "scale=1280:720:force_original_aspect_ratio=increase,"
+        "crop=1280:720,setsar=1"
+    )
+    with pytest.raises(ValueError, match="unsupported aspect_ratio"):
+        v2v._crop_filter("1:1")
 
 
 def test_transcribe_segment_deletes_temp_wav(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -597,14 +638,20 @@ def test_transcribe_segment_deletes_temp_wav(tmp_path: Path, monkeypatch: pytest
 
     def fake_run(command: list[str], **kwargs: Any) -> Any:
         commands.append(list(command))
-        Path(command[-1]).write_bytes(b"RIFFfake")
+        # A real silent mono 16 kHz wav so the soundfile decode path works.
+        sf.write(command[-1], np.zeros(1600, dtype=np.float32), 16000)
         return SimpleNamespace(returncode=0, stderr="")
 
     monkeypatch.setattr(v2v, "subprocess", SimpleNamespace(run=fake_run))
 
     class _FakeModel:
-        def transcribe(self, path: str) -> tuple[Any, Any]:
-            assert Path(path).is_file()
+        def transcribe(self, audio: Any) -> tuple[Any, Any]:
+            # Regression: faster-whisper must receive a decoded float32
+            # ndarray, never a file path — its built-in PyAV decoder raises
+            # TypeError on av.open(..., metadata_errors=...) with the
+            # installed av build (same workaround as subtitles.py).
+            assert isinstance(audio, np.ndarray)
+            assert audio.dtype == np.float32
             return (
                 iter([SimpleNamespace(text="  hola mundo "), SimpleNamespace(text="que tal")]),
                 None,
@@ -619,6 +666,26 @@ def test_transcribe_segment_deletes_temp_wav(tmp_path: Path, monkeypatch: pytest
     wav = Path(command[-1])
     assert not wav.exists()
     assert not wav.parent.exists()
+
+
+def test_export_frame_raises_when_ffmpeg_writes_no_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # ffmpeg can exit 0 without writing the PNG when the -ss seek lands past
+    # the end of the input. A silent no-op here once shipped a project with 35
+    # missing source frames (every keyframe fell back to the cast-portrait
+    # path), so a missing output file must fail loudly instead.
+    monkeypatch.setattr(
+        v2v,
+        "subprocess",
+        SimpleNamespace(
+            run=lambda command, **kwargs: SimpleNamespace(returncode=0, stderr="")
+        ),
+    )
+    dest = tmp_path / "frame_01.png"
+    with pytest.raises(RuntimeError, match="no file"):
+        v2v._export_frame(tmp_path / "seg_01.mp4", dest, 0.875)
+    assert not dest.exists()
 
 
 # ---------------------------------------------------------------------------
@@ -707,6 +774,47 @@ def test_resolve_vace_clip_size_aspect_and_hq() -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_v2v_keyframe_prompt_uses_strict_youth_preservation_formula() -> None:
+    prompt = comfy._v2v_keyframe_prompt(landscape=False, portraits=0)
+    # The CASTING_PROMPT-style preservation formula, never a replacement.
+    assert (
+        "Convert the 2D anime frame in picture 1 into an ultra-photorealistic "
+        "35mm live-action film still in vertical 9:16 framing" in prompt
+    )
+    assert "Replace every animated character" not in prompt
+    assert (
+        "without aging the character or replacing their face with a generic adult"
+        in prompt
+    )
+    assert "(NO adult beard or stubble on youthful characters)" in prompt
+    # Subtitle erasure comes BEFORE the style-replacement sentence (order matters:
+    # erase the burned-in text, then restyle the drawing).
+    assert prompt.index("Remove and cleanly erase any burned-in subtitle") < prompt.index(
+        "Only replace the 2D flat cel-shaded"
+    )
+    # No portraits, no scene context: neither anchor is appended.
+    assert "Picture 2" not in prompt
+    assert "Scene and character context" not in prompt
+
+
+def test_v2v_keyframe_prompt_landscape_and_portrait_anchor() -> None:
+    prompt = comfy._v2v_keyframe_prompt(landscape=True, portraits=1)
+    assert "widescreen 16:9 anamorphic framing" in prompt
+    assert "Picture 2 shows the live-action performer" in prompt
+
+
+def test_v2v_keyframe_prompt_injects_scene_context_at_the_end() -> None:
+    prompt = comfy._v2v_keyframe_prompt(
+        landscape=False, portraits=0, scene_prompt="  Gon vs Pitou, dark forest  "
+    )
+    assert prompt.endswith("Scene and character context: Gon vs Pitou, dark forest")
+    # Blank scene prompts are not injected.
+    blank = comfy._v2v_keyframe_prompt(
+        landscape=False, portraits=0, scene_prompt="   "
+    )
+    assert "Scene and character context" not in blank
+
+
 def test_render_images_v2v_uses_source_frame_and_portrait(tmp_path: Path) -> None:
     project = tmp_path / "proj"
     (project / "00_source").mkdir(parents=True)
@@ -722,7 +830,7 @@ def test_render_images_v2v_uses_source_frame_and_portrait(tmp_path: Path) -> Non
                 duration_sec=4.0,
                 character_refs=["pain"],
                 source_frame_path="00_source/frame_01.png",
-                image_prompt="THIS PROMPT MUST NOT BE USED in v2v mode",
+                image_prompt="Pain Madara hovering over ruined Konoha at night",
             ),
             make_scene(scene_id=2, duration_sec=4.0),
             make_scene(scene_id=3, duration_sec=4.0),
@@ -746,11 +854,13 @@ def test_render_images_v2v_uses_source_frame_and_portrait(tmp_path: Path) -> Non
     positive, negative = comfy.qwen_text_encode_nodes(workflow)
     text = workflow[positive]["inputs"]["prompt"]
     assert (
-        "Transform picture 1 into an ultra-photorealistic 35mm live-action movie frame"
-        in text
+        "Convert the 2D anime frame in picture 1 into an ultra-photorealistic "
+        "35mm live-action film still in vertical 9:16 framing" in text
     )
+    assert "Replace every animated character" not in text
     assert "Picture 2 shows the live-action performer" in text
-    assert "THIS PROMPT MUST NOT BE USED" not in text
+    # The scene's own image_prompt joins at the end as scene/character context.
+    assert "Scene and character context: Pain Madara hovering over ruined Konoha at night" in text
     # Picture 2 is the cast portrait (the second upload), so picture 1 — the
     # primary LoadImage feeding FluxKontextImageScale — is the source frame.
     picture2 = workflow[positive]["inputs"]["image2"]
@@ -1090,7 +1200,13 @@ def test_cli_from_video_end_to_end(
             or (project_dir / "00_source" / "source.mp4")
         ),
     )
-    monkeypatch.setattr(cli, "segment_source_video", lambda project_dir: _two_segments())
+    segment_aspects: list[str | None] = []
+
+    def fake_segment(project_dir: Path, **kwargs: Any) -> list[dict[str, Any]]:
+        segment_aspects.append(kwargs.get("aspect_ratio"))
+        return _two_segments()
+
+    monkeypatch.setattr(cli, "segment_source_video", fake_segment)
     monkeypatch.setattr(
         cli, "generate_v2v_manifest", lambda *args, **kwargs: _v2v_manifest_stub()
     )
@@ -1102,6 +1218,8 @@ def test_cli_from_video_end_to_end(
     project_dir = projects / "pain_returns_to_konoha"
     # The source dir is pre-created and fetch receives it.
     assert fetched == [(project_dir, "/videos/source.mp4")]
+    # The project aspect reaches segmentation (CLI default: 9:16).
+    assert segment_aspects == ["9:16"]
     assert (project_dir / "00_source").is_dir()
     manifest = json.loads((project_dir / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["project_id"] == "pain_returns_to_konoha"
@@ -1125,6 +1243,83 @@ def test_cli_from_video_refuses_existing_project(
     )
     assert result.exit_code == 1
     assert "already exists" in result.output
+
+
+def _render_cli_mocks(
+    monkeypatch: pytest.MonkeyPatch, projects: Path, calls: dict[str, int]
+) -> None:
+    """Wire a render CLI invocation so no real ComfyUI/VRAM call happens."""
+    monkeypatch.setattr(cli, "get_settings", lambda: make_settings(projects_dir=projects))
+    monkeypatch.setattr(cli, "_comfy_preflight", lambda settings: None)
+    monkeypatch.setattr(cli.comfy, "default_client", lambda: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(cli.vram, "free_comfyui", lambda **kwargs: None)
+
+    def _count(key: str):
+        def _record(*args: Any, **kwargs: Any) -> list[Any]:
+            calls[key] += 1
+            return []
+
+        return _record
+
+    monkeypatch.setattr(cli, "ensure_character_refs", _count("refs"))
+    monkeypatch.setattr(cli.comfy, "cast_characters", _count("cast"))
+    monkeypatch.setattr(cli.comfy, "render_images", _count("images"))
+
+
+def test_cli_render_v2v_with_frames_skips_refs_and_cast_preflight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+
+    projects = tmp_path / "projects"
+    project = projects / "gon_vs_pitou"
+    (project / "00_source").mkdir(parents=True)
+    for index in range(1, 5):
+        (project / "00_source" / f"frame_{index:02d}.png").write_bytes(png_bytes())
+    data = make_manifest(
+        v2v_mode=True,
+        characters=["gon"],
+        scenes=[
+            make_scene(
+                scene_id=index,
+                duration_sec=4.0,
+                character_refs=["gon"],
+                source_frame_path=f"00_source/frame_{index:02d}.png",
+            )
+            for index in range(1, 5)
+        ],
+    )
+    (project / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+    calls = {"refs": 0, "cast": 0, "images": 0}
+    _render_cli_mocks(monkeypatch, projects, calls)
+    result = CliRunner().invoke(
+        cli.app, ["render", str(project), "--stage", "images", "--no-unload"]
+    )
+    assert result.exit_code == 0, result.output
+    # A healthy v2v project (source frames on disk) must NOT trigger the
+    # anime-refs download or the cast preflight: the source video is the only
+    # input the user authorized for the episode.
+    assert calls == {"refs": 0, "cast": 0, "images": 1}
+
+
+def test_cli_render_non_v2v_keeps_refs_and_cast_preflight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+
+    projects = tmp_path / "projects"
+    project = projects / "story_reel"
+    project.mkdir(parents=True)
+    data = make_manifest(characters=["Ryomen Sukuna"])
+    (project / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+    calls = {"refs": 0, "cast": 0, "images": 0}
+    _render_cli_mocks(monkeypatch, projects, calls)
+    result = CliRunner().invoke(
+        cli.app, ["render", str(project), "--stage", "images", "--no-unload"]
+    )
+    assert result.exit_code == 0, result.output
+    # Non-v2v projects keep the classic refs -> cast -> images preflight.
+    assert calls == {"refs": 1, "cast": 1, "images": 1}
 
 
 # ---------------------------------------------------------------------------
@@ -1178,19 +1373,25 @@ def test_mcp_create_from_video_end_to_end(
             project_dir / "00_source" / "source.mp4"
         ),
     )
-    monkeypatch.setattr(
-        mcp_server, "segment_source_video", lambda project_dir: _two_segments()
-    )
+    mcp_aspects: list[str | None] = []
+
+    def fake_segment_mcp(project_dir: Path, **kwargs: Any) -> list[dict[str, Any]]:
+        mcp_aspects.append(kwargs.get("aspect_ratio"))
+        return _two_segments()
+
+    monkeypatch.setattr(mcp_server, "segment_source_video", fake_segment_mcp)
     monkeypatch.setattr(
         mcp_server, "generate_v2v_manifest", lambda *args, **kwargs: _v2v_manifest_stub()
     )
     result = mcp_server.create_from_video(
-        "/videos/source.mp4", "Pain returns to Konoha", subtitle_lang="es"
+        "/videos/source.mp4", "Pain returns to Konoha", subtitle_lang="es", aspect="16:9"
     )
     assert result["project_id"] == "pain_returns_to_konoha"
     assert result["v2v_mode"] is True
     assert result["segment_count"] == 2
     assert result["scene_count"] == 4
+    # The project aspect reaches segmentation.
+    assert mcp_aspects == ["16:9"]
     manifest_path = projects / "pain_returns_to_konoha" / "manifest.json"
     assert manifest_path.is_file()
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
