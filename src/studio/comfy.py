@@ -1023,35 +1023,66 @@ def persist_manifest(project_dir: Path, manifest: ProjectManifest) -> None:
     )
 
 
+# Scene prompts that explicitly declare the absence of a normal human face
+# (faceless specters, pure aura shots, torso-only/headless frames). Forcing
+# the youth-facial preservation formula on these made Qwen Edit invent a
+# human head with cartoon eyes on top of a dark torso.
+_FACELESS_SHOT_MARKERS = (
+    "no visible human face",
+    "no human facial features",
+    "faceless",
+    "no face",
+    "torso-only",
+    "no head",
+)
+
+
 def _v2v_keyframe_prompt(
     landscape: bool, portraits: int, scene_prompt: str = ""
 ) -> str:
     """Qwen Edit prompt for the v2v keyframe route (Bloque 7).
 
-    Picture 1 is the source segment's representative frame. The render is a
-    shot-for-shot 35mm live-action remake that STRICTLY PRESERVES the drawn
-    character — exact youthful age, face, hair, eyes, skin tone, expression,
-    pose, framing and clothing — using the ``CASTING_PROMPT`` preservation
-    formula: never age the character, never replace the face with a generic
-    adult. Burned-in subtitles are erased; only the 2D cel-shaded style is
-    replaced. When a cast portrait is available it joins as picture 2 (and
-    further portraits as picture 3) so identity is pinned, and the scene's
-    own ``image_prompt`` joins at the end as scene/character context.
+    Picture 1 is the source segment's representative frame. Normal character
+    shots are a shot-for-shot 35mm live-action remake that STRICTLY PRESERVES
+    the drawn character — exact youthful age, face, hair, eyes, skin tone,
+    expression, pose, framing and clothing — using the ``CASTING_PROMPT``
+    preservation formula: never age the character, never replace the face with
+    a generic adult. Faceless/aura/torso-only shots (when ``scene_prompt``
+    explicitly says so via ``_FACELESS_SHOT_MARKERS``) instead preserve
+    silhouettes, darkness and glowing aura highlights WITHOUT any facial
+    formula, so no extra human head is invented. Burned-in subtitles are
+    erased; only the 2D cel-shaded style is replaced. When a cast portrait is
+    available it joins as picture 2 (and further portraits as picture 3) so
+    identity is pinned, and the scene's own ``image_prompt`` joins at the end
+    as scene/character context.
     """
     framing = "widescreen 16:9 anamorphic" if landscape else "vertical 9:16"
-    prompt = (
-        f"Convert the 2D anime frame in picture 1 into an ultra-photorealistic "
-        f"35mm live-action film still in {framing} framing. Strictly preserve "
-        f"every exact visual detail from picture 1 without aging the character "
-        f"or replacing their face with a generic adult: keep the exact youthful "
-        f"age and facial proportions, exact hairstyle and hair color, exact eye "
-        f"color and shape, exact skin tone, exact facial expression, pose, "
-        f"camera framing, and exact clothing as drawn in picture 1 (NO adult "
-        f"beard or stubble on youthful characters). Remove and cleanly erase "
-        f"any burned-in subtitle text at the bottom of the frame. Only replace "
-        f"the 2D flat cel-shaded drawing style with realistic human skin "
-        f"pores, real individual hair strands, and natural fabric texture."
-    )
+    lowered = scene_prompt.lower()
+    if any(marker in lowered for marker in _FACELESS_SHOT_MARKERS):
+        prompt = (
+            "Convert the 2D anime frame in picture 1 into an "
+            "ultra-photorealistic 35mm dark fantasy live-action film still in "
+            f"{framing} framing. Strictly preserve the exact silhouettes, "
+            "darkness, shadows, glowing aura highlights, framing and "
+            "composition from picture 1 without inventing extra human heads "
+            "or cartoon eyes. Remove and cleanly erase any burned-in subtitle "
+            "text at the bottom of the frame. Render realistic volumetric "
+            "smoke, dark energy, lighting and film grain."
+        )
+    else:
+        prompt = (
+            f"Convert the 2D anime frame in picture 1 into an ultra-photorealistic "
+            f"35mm live-action film still in {framing} framing. Strictly preserve "
+            f"every exact visual detail from picture 1 without aging the character "
+            f"or replacing their face with a generic adult: keep the exact youthful "
+            f"age and facial proportions, exact hairstyle and hair color, exact eye "
+            f"color and shape, exact skin tone, exact facial expression, pose, "
+            f"camera framing, and exact clothing as drawn in picture 1 (NO adult "
+            f"beard or stubble on youthful characters). Remove and cleanly erase "
+            f"any burned-in subtitle text at the bottom of the frame. Only replace "
+            f"the 2D flat cel-shaded drawing style with realistic human skin "
+            f"pores, real individual hair strands, and natural fabric texture."
+        )
     if portraits:
         prompt += (
             " Picture 2 shows the live-action performer(s) cast for this scene: "

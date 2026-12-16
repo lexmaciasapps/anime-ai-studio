@@ -507,14 +507,14 @@ def test_mcp_render_episode_frees_vram_on_failure(
 # ---------------------------------------------------------------------------
 
 
-def test_unload_strata_settle_sec_defaults_to_1_5() -> None:
+def test_unload_strata_settle_sec_defaults_to_4_0() -> None:
     import inspect
 
     from studio import vram
 
     param = inspect.signature(vram.unload_strata).parameters["settle_sec"]
     assert param.kind is inspect.Parameter.KEYWORD_ONLY
-    assert param.default == 1.5
+    assert param.default == 4.0
 
 
 def test_unload_strata_sleeps_settle_sec_after_success(

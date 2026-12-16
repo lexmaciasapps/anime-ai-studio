@@ -273,7 +273,12 @@ without re-imagining its composition:
 4. **Keyframes** (`studio render --stage images`): in `v2v_mode`, a scene's
    `source_frame_path` is uploaded as `picture 1` of Qwen Edit and the prompt
    transforms its EXACT composition/pose/framing into a 35mm live-action frame;
-   cast `*_real.png` portraits join as `picture 2`/`3`.
+   cast `*_real.png` portraits join as `picture 2`/`3`. Faceless/aura/torso-only
+   shots (scene `image_prompt` containing markers like `faceless`, `no human
+   facial features`, `torso-only` or `no head`) take a silhouette branch that
+   preserves darkness, shadows and glowing aura WITHOUT the youth-facial
+   formula, so Qwen Edit never invents a human head with cartoon eyes on a dark
+   torso.
 5. **Clips** (`studio render --stage clips`): scenes whose `source_clip_path`
    segment is on disk animate through Wan VACE (`workflows/wan_vace_v2v_api.json`):
    the segment loads into `LoadVideo`, the keyframe into `LoadImage`
@@ -298,9 +303,12 @@ Before the v2v Director writes the manifest, every representative source frame
    `studio tts` (on CUDA: Strata unload + ComfyUI free; `no_unload` skips the
    Strata step; model/processor/CUDA cache released in `finally`). Each frame
    gets a strict 2-3 sentence factual description (apparent age, gender
-   appearance, hair/eyes, non-human traits, faceless shadow-specter
-   detection, pose/framing/lighting/background); subtitle text is ignored and
-   the generation is capped at 120 tokens.
+   appearance, hair/eyes, non-human traits, pose/framing/lighting/background);
+   subtitle text is ignored, white glowing eyes are reported ONLY when bright
+   white orbs are literally drawn in place of normal eyes (the old
+   "faceless pitch-black shadow silhouette with glowing white eyes" worked
+   example made the 4B VLM echo it into every dark frame), and the generation
+   is capped at 120 tokens.
 2. **`visual_hint` per scene**: the description is stored as `visual_hint` on
    each segment and `_finalize_v2v_manifest` stamps it onto the scene as a
    mechanical field — the LLM never writes it (anything it invents is
@@ -310,7 +318,12 @@ Before the v2v Director writes the manifest, every representative source frame
    prompt states it is ground truth observed from the actual pixels: a child
    stays a child, a feminine figure stays feminine, and a faceless pitch-black
    shadow silhouette with glowing white eyes and NO visible human face is
-   written as a faceless shadow specter with NO human facial features.
+   written as a faceless shadow specter with NO human facial features. The
+   same block carries the aura rules: "flat opaque milky-white oval
+   eye-lights" is FORBIDDEN (cartoon doll eyes) — confirmed glowing eyes are
+   written as "piercing blinding white light flares blazing inside deep
+   shadowed eye sockets" — and torso-only/no-face hints forbid inventing eyes
+   or a face in `image_prompt` at all.
 4. **Opt out**: `studio from-video --no-vision`, MCP `create_from_video` with
    `no_vision=true`, or `VISION_ENABLED=false` in `.env` skips the VLM pass
    entirely (no `visual_hint` anywhere; everything else is unchanged).
@@ -337,7 +350,9 @@ blocking until they finish and free the GPU, before the next reply that wakes St
 
 Why: in the background, OpenCode answers the user immediately, which wakes Strata and reloads
 ~30 GB of weights into VRAM exactly when ComfyUI is trying to allocate its models — a real
-OOM race. As a second layer, `vram.unload_strata()` waits `settle_sec` seconds (default 1.5)
+OOM race. As a second layer, `vram.unload_strata()` waits `settle_sec` seconds (default 4.0 —
+real RTX 5090 runs: 1.5 s left ComfyUI's `QwenImageTEModel_` OOMing after Strata's ~30 GB
+unload; 4.0 s settles cleanly)
 after freeing Strata so the CUDA driver releases the buffers before ComfyUI allocates.
 
 ## Security rules (non-negotiable)

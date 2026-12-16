@@ -28,21 +28,25 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from studio.config import Settings
 
 #: Strict analytical prompt for the VLM: literal visibility only, subtitle
-#: text ignored, explicit shadow-specter detection, 2-3 concise factual
-#: sentences (~100-120 generated tokens maximum).
+#: text ignored, 2-3 short factual sentences (~100-120 generated tokens
+#: maximum). Glowing eyes are reported ONLY when bright white orbs are
+#: literally drawn in place of normal eyes: the old prompt's worked example
+#: ("faceless pitch-black shadow silhouette with glowing white eyes") made
+#: the 4B VLM echo it into every dark frame, and torso-only/headless shots
+#: must never grow invented eyes.
 VISION_PROMPT = (
     "Describe ONLY what is literally visible in this anime frame for a "
-    "live-action cinematographer. Ignore any subtitle text at the bottom. "
-    "Be strictly factual about: (1) who is visible — exact apparent age "
-    "(child/teen/adult), clearly feminine or masculine appearance, hair "
-    "color/style, eye color/shape, non-human traits (cat ears, tail), "
-    "exact number of limbs; (2) CRITICAL: if a figure is a faceless dark "
-    "shadow silhouette or energy specter with obscured face and glowing "
-    "white eyes (NO visible human face), state that explicitly ('faceless "
-    "pitch-black shadow silhouette with glowing white eyes, NO visible "
-    "human face'); (3) exact pose, framing (extreme close-up, medium, "
-    "wide), clothing/colors, lighting/aura effects, and background. "
-    "2-3 concise factual sentences."
+    "live-action film director. Ignore any subtitle text at the bottom. "
+    "State factually in 2-3 short sentences: (1) who or what is visible — "
+    "apparent age (child/teen/adult), clearly feminine or masculine "
+    "appearance, hair color/style, eye color, non-human traits (cat ears, "
+    "tail), or state if NO face or person is visible; (2) if a face or body "
+    "is in shadow, describe the visible skin, hair, or lighting honestly — "
+    "only mention white glowing eyes if bright white glowing orbs are "
+    "literally drawn in place of normal eyes, and never invent eyes in "
+    "torso-only or headless shots; (3) framing (extreme close-up, close-up, "
+    "torso, medium, wide), pose, clothing colors, lighting/aura, and "
+    "background."
 )
 
 #: Hard cap on the generated description: 2-3 sentences fit comfortably in

@@ -18,8 +18,10 @@ from studio.config import Settings, get_settings
 _DEFAULT_TIMEOUT = httpx.Timeout(15.0, connect=5.0)
 # After a successful /unload, wait this long so the CUDA driver can fully release
 # Strata's VRAM buffers before ComfyUI allocates its own models (avoids the OOM
-# race when Strata wakes up while ComfyUI is still allocating).
-_DEFAULT_SETTLE_SEC = 1.5
+# race when Strata wakes up while ComfyUI is still allocating). Real RTX 5090
+# runs: 1.5 s left ComfyUI's QwenImageTEModel_ OOMing after ~30 GB of Strata
+# weights were freed; 4.0 s settled cleanly every time.
+_DEFAULT_SETTLE_SEC = 4.0
 
 
 def _client(client: httpx.Client | None) -> tuple[httpx.Client, bool]:

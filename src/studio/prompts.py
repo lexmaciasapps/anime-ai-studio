@@ -221,6 +221,18 @@ TRAILER_STYLE_RULES = """\
   shouting the line.
 """
 
+V2V_AURA_EYE_RULES = """\
+# AURA AND GLOWING-EYE RULES (v2v — ZERO CARTOON EYES, ZERO INVENTED FACES)
+- NEVER write "flat opaque milky-white oval eye-lights" in any image_prompt:
+  that phrasing draws flat doll-like cartoon eyes. When a `visual_hint`
+  confirms bright glowing eyes in the dark, describe them instead as
+  "piercing blinding white light flares blazing inside deep shadowed eye sockets".
+- When a `visual_hint` describes ONLY a torso, legs, or a frame with NO
+  visible face, it is FORBIDDEN to invent eyes or a face in `image_prompt`:
+  describe the darkness, the silhouette, the aura and whatever is literally
+  visible instead.
+"""
+
 DIRECTOR_SYSTEM_PROMPT = DIRECTOR_SYSTEM_PROMPT + CINEMATIC_CONTINUITY_RULES + """\
 # OUTPUT FORMAT
 - Reply with ONE single valid JSON object and nothing else: no markdown, no code

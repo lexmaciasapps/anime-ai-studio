@@ -181,8 +181,15 @@ def test_describe_frames_cuda_handshake_sdpa_and_cleanup(
     assert tokenize is False and add_prompt is True
     assert messages[0]["content"][0] == {"type": "image"}
     assert messages[0]["content"][1]["text"] == vision.VISION_PROMPT
-    assert "faceless" in vision.VISION_PROMPT  # shadow-specter detection rule
-    assert "2-3 concise factual sentences." in vision.VISION_PROMPT
+    # The old prompt's worked example ("faceless pitch-black shadow silhouette
+    # with glowing white eyes") made the 4B VLM echo glowing eyes into every
+    # dark frame; glowing eyes are now reported only when literally drawn.
+    assert (
+        "faceless pitch-black shadow silhouette with glowing white eyes"
+        not in vision.VISION_PROMPT
+    )
+    assert "never invent eyes in torso-only or headless shots" in vision.VISION_PROMPT
+    assert "2-3 short sentences" in vision.VISION_PROMPT
     # Generation is capped and deterministic.
     gen = model.generate_calls[0]
     assert gen["max_new_tokens"] == 120
@@ -486,6 +493,28 @@ def test_v2v_prompt_injects_visual_hints_and_ground_truth_rule() -> None:
     assert "invented" not in (manifest.scenes[0].visual_hint or "")
     # Segments without a hint stamp None (the LLM invention never leaks).
     assert manifest.scenes[2].visual_hint is None
+
+
+def test_v2v_prompt_injects_aura_and_real_glowing_eye_rules() -> None:
+    segments = _v2v_segments_with_hints()
+    client = _FakeOpenAIClient([json.dumps(_v2v_payload(6))])
+    director.generate_v2v_manifest(
+        "Gon vs Pitou",
+        segments,
+        language="ja",
+        settings=make_settings(),
+        client=client,
+        subtitle_language="es",
+    )
+    user_prompt = client.chat.completions.calls[0]["messages"][1]["content"]
+    # Cartoon doll eyes are banned; confirmed glowing eyes get the flare wording.
+    assert "flat opaque milky-white oval eye-lights" in user_prompt
+    assert (
+        "piercing blinding white light flares blazing inside deep shadowed eye sockets"
+        in user_prompt
+    )
+    # Torso-only / no-face hints forbid inventing eyes or a face.
+    assert "FORBIDDEN to invent eyes or a face" in user_prompt
 
 
 def test_v2v_prompt_without_visual_hints_omits_rule() -> None:

@@ -12,7 +12,11 @@ from pydantic import ValidationError
 
 from studio.comfy import load_manifest, persist_manifest
 from studio.config import Settings, get_settings
-from studio.prompts import DIRECTOR_SYSTEM_PROMPT, TRAILER_STYLE_RULES
+from studio.prompts import (
+    DIRECTOR_SYSTEM_PROMPT,
+    TRAILER_STYLE_RULES,
+    V2V_AURA_EYE_RULES,
+)
 from studio.schemas import ProjectManifest, Scene
 
 #: Maximum LLM attempts: the first generation plus up to 2 self-correction retries.
@@ -255,6 +259,8 @@ def _build_v2v_user_prompt(
             "write `image_prompt` as a faceless shadow specter with NO human "
             "facial features."
         )
+        # Real glowing eyes, zero cartoon doll eyes, zero invented faces.
+        lines.append(V2V_AURA_EYE_RULES)
     lines += [
         (
             f"You MUST write exactly {len(segments)} scenes, in the same order, with "

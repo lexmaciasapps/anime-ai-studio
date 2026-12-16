@@ -821,6 +821,60 @@ def test_v2v_keyframe_prompt_injects_scene_context_at_the_end() -> None:
     assert "Scene and character context" not in blank
 
 
+def test_v2v_keyframe_prompt_faceless_shot_skips_facial_formula() -> None:
+    # A faceless specter image_prompt must NOT trigger the youth-facial
+    # preservation formula: that made Qwen Edit invent a human head with
+    # cartoon eyes on top of a dark torso.
+    scene_prompt = (
+        "a faceless pitch-black shadow specter with no human facial features, "
+        "white light whipping outward from the body"
+    )
+    prompt = comfy._v2v_keyframe_prompt(
+        landscape=False, portraits=0, scene_prompt=scene_prompt
+    )
+    assert (
+        "Convert the 2D anime frame in picture 1 into an ultra-photorealistic "
+        "35mm dark fantasy live-action film still in vertical 9:16 framing"
+        in prompt
+    )
+    assert (
+        "Strictly preserve the exact silhouettes, darkness, shadows, glowing "
+        "aura highlights, framing and composition from picture 1 without "
+        "inventing extra human heads or cartoon eyes" in prompt
+    )
+    assert (
+        "Render realistic volumetric smoke, dark energy, lighting and film grain."
+        in prompt
+    )
+    # Zero facial-preservation vocabulary in the faceless branch.
+    assert "facial proportions" not in prompt
+    assert "eye color" not in prompt
+    assert "NO adult beard or stubble" not in prompt
+    # The scene context still joins at the end.
+    assert prompt.endswith(f"Scene and character context: {scene_prompt}")
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "no visible human face",
+        "no human facial features",
+        "faceless",
+        "no face",
+        "torso-only",
+        "no head",
+    ],
+)
+def test_v2v_keyframe_prompt_detects_every_faceless_marker(marker: str) -> None:
+    scene_prompt = f"extreme close-up: {marker}, dark aura only"
+    prompt = comfy._v2v_keyframe_prompt(
+        landscape=False, portraits=0, scene_prompt=scene_prompt
+    )
+    assert "Strictly preserve the exact silhouettes" in prompt
+    assert "facial proportions" not in prompt
+    assert "eye color" not in prompt
+
+
 def test_render_images_v2v_uses_source_frame_and_portrait(tmp_path: Path) -> None:
     project = tmp_path / "proj"
     (project / "00_source").mkdir(parents=True)
