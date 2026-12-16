@@ -32,6 +32,10 @@ SOURCE_SUBDIR = "00_source"
 #: Segments are exported at 16 fps (Wan VACE's native rate); max_seg_sec 3.2
 #: keeps every segment under ~55 frames.
 SEGMENT_FPS = 16
+#: Wan VACE clamps the clip length to 25-81 frames at 16 fps (~5.06 s): a
+#: segment longer than this would be truncated by the sampler, so it is a hard
+#: cap on top of ``max_seg_sec`` no matter what the caller passes.
+VACE_HARD_MAX_SEGMENT_SEC = 5.0
 #: The representative frame is taken at 35% into each segment.
 _FRAME_AT_RATIO = 0.35
 _URL_RE = re.compile(r"^https?://", re.IGNORECASE)
@@ -154,7 +158,10 @@ def _clean_boundaries(
 
     Short segments merge forward (a trailing remainder merges backward), long
     segments split evenly, and when more than ``max_segments`` survive, an even
-    stride keeps a representative spread across the whole source.
+    stride keeps a representative spread across the whole source. The stride
+    stretch-to-the-end never yields a segment longer than the effective cap
+    (``min(max_seg_sec, VACE_HARD_MAX_SEGMENT_SEC)``): an oversized tail is
+    split into equal parts instead.
     """
     bounds = sorted({0.0, duration, *[t for t in cuts if 0.0 < t < duration]})
     raw = [(a, b) for a, b in itertools.pairwise(bounds) if b - a > 1e-3]
@@ -175,14 +182,15 @@ def _clean_boundaries(
             merged[-1] = (merged[-1][0], duration)
         else:
             merged.append((0.0, duration))
-    # Split segments longer than max_seg_sec into equal parts.
+    # Split segments longer than the effective cap into equal parts.
+    split_max = min(max_seg_sec, VACE_HARD_MAX_SEGMENT_SEC)
     cleaned: list[tuple[float, float]] = []
     for a, b in merged:
         length = b - a
-        if length <= max_seg_sec:
+        if length <= split_max:
             cleaned.append((a, b))
             continue
-        parts = math.ceil(length / max_seg_sec)
+        parts = math.ceil(length / split_max)
         step = length / parts
         for i in range(parts):
             cleaned.append((a + i * step, a + (i + 1) * step))
@@ -192,8 +200,21 @@ def _clean_boundaries(
         cleaned = sorted(
             {cleaned[min(int(i * stride), len(cleaned) - 1)] for i in range(max_segments)}
         )
-        # Keep full source coverage: the last kept segment reaches the end.
-        cleaned[-1] = (cleaned[-1][0], duration)
+        # Keep full source coverage: the last kept segment reaches the end. When
+        # stretching it would exceed the effective cap, split the tail into
+        # equal parts instead of leaving one oversized segment.
+        tail_start = cleaned[-1][0]
+        span = duration - tail_start
+        if span > split_max + 1e-9:
+            parts = math.ceil(span / split_max)
+            step = span / parts
+            cleaned[-1] = (tail_start, tail_start + step)
+            cleaned += [
+                (tail_start + i * step, tail_start + (i + 1) * step)
+                for i in range(1, parts)
+            ]
+        else:
+            cleaned[-1] = (tail_start, duration)
     return cleaned
 
 
@@ -291,16 +312,17 @@ def segment_source_video(
     min_seg_sec: float = 1.6,
     max_seg_sec: float = 3.2,
     scene_threshold: float = 0.28,
-    max_segments: int = 14,
+    max_segments: int = 40,
     settings: Settings | None = None,
 ) -> list[dict[str, Any]]:
     """Cut ``00_source/source.mp4`` into per-scene v2v segments.
 
     Detects scene changes with ffmpeg, cleans the cuts into
     ``[min_seg_sec, max_seg_sec]`` segments capped at ``max_segments`` (even
-    stride), then for each segment exports a silent 16 fps ``seg_XX.mp4``
-    (never more than ~55 frames), a representative ``frame_XX.png`` at 35% and
-    a faster-whisper ``transcript_hint`` from a temporary mono 16 kHz wav that
+    stride; the default 40 covers a full 95 s source at ~2.4-3.0 s cuts), then
+    for each segment exports a silent 16 fps ``seg_XX.mp4`` (never more than
+    ~55 frames), a representative ``frame_XX.png`` at 35% and a
+    faster-whisper ``transcript_hint`` from a temporary mono 16 kHz wav that
     is deleted immediately after transcription.
 
     Returns one dict per segment: ``index``, ``duration_sec``,

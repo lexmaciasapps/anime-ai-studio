@@ -12,6 +12,7 @@ and the MCP ``create_from_video`` tool.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import io
 import json
 import shutil as real_shutil
@@ -468,9 +469,55 @@ def test_clean_boundaries_folds_trailing_remainder_back() -> None:
 def test_clean_boundaries_caps_at_max_segments() -> None:
     cuts = [2.0 * i for i in range(1, 12)]  # 11 cuts -> 12 raw segments
     bounds = v2v._clean_boundaries(cuts, 25.0, 1.6, 3.2, 8)
-    assert len(bounds) == 8
     assert bounds[0][0] == 0.0
     assert bounds[-1][1] == 25.0
+    # The stride stretch-to-the-end must never yield an oversized segment: the
+    # 5 s tail is split into two 2.5 s parts instead of one giant segment, so
+    # the cap may keep 9 segments but none exceeds max_seg_sec.
+    assert len(bounds) == 9
+    assert all(stop - start <= 3.2 for start, stop in bounds)
+
+
+def test_segment_source_video_92s_long_source_keeps_segments_within_max(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Bloque 7 (Gon vs Pitou, 1:32): a full 92 s source must segment with the
+    # DEFAULT cap (40) into short cuts only - never a segment longer than
+    # max_seg_sec, even where the trailing remainder or the stride cap would
+    # be tempted to stretch one.
+    assert inspect.signature(v2v.segment_source_video).parameters["max_segments"].default == 40
+    project = tmp_path / "proj"
+    source_dir = project / "00_source"
+    source_dir.mkdir(parents=True)
+    (source_dir / "source.mp4").write_bytes(b"x")
+    duration = 92.0
+    # Cuts every 2.75 s (binary-exact, inside the 2.4-3.0 s band): 33 cuts.
+    # The trailing 1.25 s remainder folds back into the last 2.75 s segment
+    # (4.0 s) and is split into two 2.0 s parts instead of staying oversized.
+    cuts = [2.75 * i for i in range(1, 34)]  # 2.75 .. 90.75
+    monkeypatch.setattr(v2v, "_probe_duration", lambda p: duration)
+    monkeypatch.setattr(v2v, "_detect_scene_cuts", lambda p, threshold, d: cuts)
+    monkeypatch.setattr(v2v, "_load_whisper", lambda settings: object())
+    exported: list[tuple[float, float]] = []
+
+    def fake_export_segment(source: Path, dest: Path, start: float, length: float) -> None:
+        exported.append((start, length))
+        dest.write_bytes(b"seg")
+
+    monkeypatch.setattr(v2v, "_export_segment", fake_export_segment)
+    monkeypatch.setattr(v2v, "_export_frame", lambda video, dest, at: dest.write_bytes(b"frame"))
+    monkeypatch.setattr(v2v, "_transcribe_segment", lambda source, start, length, *, model: "")
+
+    segments = v2v.segment_source_video(project)  # exercises the default max_segments=40
+    assert len(segments) <= 40
+    assert all(segment["duration_sec"] <= 3.2 for segment in segments)
+    assert sum(segment["duration_sec"] for segment in segments) == 92.0
+    # Full source coverage, in order: the exported windows chain without gaps.
+    cursor = 0.0
+    for start, length in exported:
+        assert start == cursor
+        cursor += length
+    assert cursor == 92.0
 
 
 def test_segment_source_video_exports_segments_and_frames(
@@ -912,6 +959,25 @@ def test_generate_v2v_manifest_stamps_mechanical_fields() -> None:
     assert "You MUST write exactly 6 scenes" in user_prompt
     assert 'hint 1' in user_prompt
     assert "Subtitle language: es" in user_prompt
+
+
+def test_generate_v2v_manifest_supports_95s_38_scene_long_source() -> None:
+    # A full 95 s source (within the default cap of 40 segments) must flow
+    # through the Director with 38 short scenes: the pre-check accepts the
+    # boundary total and the stamped target_duration_sec reflects the real
+    # cut total instead of whatever the LLM payload advertised.
+    segments = _segments(38, duration=2.5)  # 95.0 s total, binary-exact
+    client = _FakeOpenAIClient([json.dumps(_v2v_llm_payload(38))])
+    manifest = director.generate_v2v_manifest(
+        "Gon vs Pitou",
+        segments,
+        language="ja",
+        settings=make_settings(),
+        client=client,
+    )
+    assert len(manifest.scenes) == 38
+    assert all(scene.duration_sec == 2.5 for scene in manifest.scenes)
+    assert manifest.target_duration_sec == 95.0
 
 
 def test_generate_v2v_manifest_rejects_empty_segments() -> None:

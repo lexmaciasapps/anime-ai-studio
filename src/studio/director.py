@@ -250,6 +250,12 @@ def _build_v2v_user_prompt(
         ),
         f"Reel language: {language} (narration in this language).",
         f"Style mode: {style_mode}. Aspect ratio: {aspect_ratio}.",
+        (
+            "Each scene covers one short source window (typically 1.6-3.2 s) and "
+            "long sources can yield up to ~40 scenes: keep narration_text to "
+            "7-10 words or empty it for pure-action scenes with a descriptive "
+            "sfx_cue, and never truncate, merge or renumber the scene list."
+        ),
     ]
     for extra in (_trailer_line(style_mode), _subtitle_language_line(language, subtitle_language)):
         if extra:
@@ -301,6 +307,17 @@ def _finalize_v2v_manifest(
         scene["source_clip_path"] = segment["source_clip_path"]
         scene["source_frame_path"] = segment["source_frame_path"]
         stamped.append(scene)
+    # The schema enforces a 15-95 s total scene duration; per-segment rounding
+    # drift is absorbed by the last scene (nudged 1 ms past the boundary so
+    # float noise can never leave the total exactly on the failing side) so a
+    # legitimate source always validates.
+    for _ in range(3):
+        total = sum(scene["duration_sec"] for scene in stamped)
+        if 15.0 <= total <= 95.0:
+            break
+        delta = (15.0 - total) if total < 15.0 else (95.0 - total)
+        nudge = 0.001 if delta > 0 else -0.001
+        stamped[-1]["duration_sec"] = round(stamped[-1]["duration_sec"] + delta + nudge, 3)
     data = dict(payload)
     data["scenes"] = stamped
     data["language"] = language
@@ -308,6 +325,11 @@ def _finalize_v2v_manifest(
     data["style_mode"] = style_mode
     data["subtitle_language"] = subtitle_language
     data["v2v_mode"] = True
+    # The real cut total is a mechanical field: stamp it so the manifest can
+    # never advertise a target the stamped scenes do not add up to.
+    data["target_duration_sec"] = round(
+        sum(scene["duration_sec"] for scene in stamped), 1
+    )
     if source_video_path is not None:
         data["source_video_path"] = source_video_path
     return ProjectManifest.model_validate(data)
@@ -340,7 +362,10 @@ def generate_v2v_manifest(
     if not segments:
         raise DirectorError("v2v generation needs at least one source segment")
     total = sum(float(segment["duration_sec"]) for segment in segments)
-    if not 15.0 <= total <= 95.0:
+    # Segment durations are rounded to 3 decimals; with up to ~40 segments the
+    # accumulated rounding drift (~0.02 s) must not reject a source that sits
+    # exactly on the 15-95 s boundary (e.g. a full 95.0 s clip).
+    if not 15.0 - 0.05 <= total <= 95.0 + 0.05:
         raise DirectorError(
             f"the source segments sum to {total:.1f}s; a manifest needs 15-95s of "
             "total scene duration — pick a longer source clip or a wider section"
