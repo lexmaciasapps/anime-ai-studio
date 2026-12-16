@@ -64,7 +64,10 @@ WAN_HQ_HEIGHT = 1280
 
 # MMAudio per-clip foley (Bloque 6): the negative guard keeps any music/voice
 # out of the foley bed; the foley lands next to the narration in 03_audio/.
-MMAUDIO_NEGATIVE_PROMPT = "music, voice, speech, talking, singing"
+MMAUDIO_NEGATIVE_PROMPT = (
+    "music, voice, speech, talking, singing, bird chirps, chirping, tweeting, "
+    "whistling, screeching, high-pitched tonal artifacts"
+)
 FOLEY_SUBDIR = "03_audio"
 
 # HQ Wan route pinned by :func:`patch_wan_i2v_workflow` (harness node titles):
@@ -120,12 +123,17 @@ SETTEI_CASTING_PREFIX = (
 
 # Multi-angle casting prefix: 2-3 photos of the SAME character from different
 # camera angles; Qwen Edit must triangulate the true 3D structure instead of
-# hallucinating (EXACT wording; negative prompt stays "").
+# hallucinating (EXACT wording; negative prompt stays ""). The skin-fidelity
+# clause is load-bearing: anime references never carry moles/freckles, and
+# without it Qwen Edit mints blemish artifacts on the cheeks.
 MULTI_ANGLE_CASTING_PREFIX = (
     "Picture 1 and picture 2 show the exact same character from different "
     "camera angles. Cross-reference all reference pictures to capture "
     "their true 3D facial bone structure, eyes, nose bridge, and "
-    "hairstyle without hallucinating. "
+    "hairstyle without hallucinating. Keep the skin perfectly faithful to "
+    "the references: an even, flawless clear complexion - never add moles, "
+    "freckles, spots, blemishes, or birthmarks; only natural anatomical "
+    "shading such as the deep tear-trough creases under the eyes. "
 )
 
 

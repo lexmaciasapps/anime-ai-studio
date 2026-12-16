@@ -14,7 +14,7 @@
   "91": {
     "inputs": {
       "video": "scene_08.mp4",
-      "force_rate": 0,
+      "force_rate": 25,
       "custom_width": 0,
       "custom_height": 0,
       "frame_load_cap": 0,

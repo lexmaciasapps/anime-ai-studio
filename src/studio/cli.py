@@ -23,7 +23,7 @@ from studio.director import (
     scaffold_project_dir,
 )
 from studio.refs import ensure_character_refs
-from studio.schemas import AssetStatus, ProjectManifest
+from studio.schemas import AssetStatus, ProjectManifest, slugify_name
 from studio.subtitles import render_subtitles
 from studio.tts import render_audio
 
@@ -321,6 +321,13 @@ def cast(
         bool,
         typer.Option("--force", help="Re-cast even if *_real.png already exists."),
     ] = False,
+    character: Annotated[
+        str | None,
+        typer.Option(
+            "--character",
+            help="Cast only this character (display name or slug); default: all.",
+        ),
+    ] = None,
     no_unload: Annotated[
         bool,
         typer.Option("--no-unload", help="Skip the Strata VRAM unload handshake."),
@@ -331,6 +338,16 @@ def cast(
     if not manifest.characters:
         console.print("[red]manifest.characters is empty - nothing to cast.[/red]")
         raise typer.Exit(code=1)
+    characters = manifest.characters
+    if character:
+        target = slugify_name(character)
+        characters = [c for c in characters if slugify_name(c) == target]
+        if not characters:
+            console.print(
+                f"[red]no character matching '{character}' in manifest.characters "
+                f"(available: {', '.join(manifest.characters)}).[/red]"
+            )
+            raise typer.Exit(code=1)
     settings = get_settings()
     _comfy_preflight(settings)
     if not no_unload:
@@ -340,7 +357,7 @@ def cast(
     try:
         results = comfy.cast_characters(
             project_dir,
-            manifest.characters,
+            characters,
             settings=settings,
             client=client,
             force=force,
