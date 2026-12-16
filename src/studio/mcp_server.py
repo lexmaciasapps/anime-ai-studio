@@ -1,11 +1,12 @@
-"""Native MCP server for OpenCode (Bloque 3 + Bloque 4 + Bloque 6).
+"""Native MCP server for OpenCode (Bloque 3 + Bloque 4 + Bloque 6 + Bloque 7).
 
 Exposes the studio pipeline as MCP tools so OpenCode can create episodes,
-inspect state, apply creative feedback, render, generate foley and soundtracks,
-assemble and upload TikTok drafts without shell commands. Every tool delegates
-to the real pipeline functions (:mod:`studio.director`, :mod:`studio.comfy`,
-:mod:`studio.tts`, :mod:`studio.subtitles`, :mod:`studio.assemble`,
-:mod:`studio.tiktok`); project arguments are always resolved inside the
+adapt source videos (Bloque 7 v2v), inspect state, apply creative feedback,
+render, generate foley and soundtracks, assemble and upload TikTok drafts
+without shell commands. Every tool delegates to the real pipeline functions
+(:mod:`studio.director`, :mod:`studio.comfy`, :mod:`studio.tts`,
+:mod:`studio.subtitles`, :mod:`studio.assemble`, :mod:`studio.tiktok`,
+:mod:`studio.v2v`); project arguments are always resolved inside the
 configured ``projects/`` directory.
 """
 
@@ -20,10 +21,13 @@ from studio.comfy import load_manifest
 from studio.config import get_settings
 from studio.director import (
     generate_manifest,
+    generate_v2v_manifest,
     revise_scenes,
     scaffold_project_dir,
 )
 from studio.refs import ensure_character_refs
+from studio.schemas import ProjectManifest, slug_from_idea
+from studio.v2v import SOURCE_SUBDIR, fetch_source_video, segment_source_video
 
 try:  # mcp < 2.0
     from mcp.server.fastmcp import FastMCP as _FastMCPServer
@@ -79,20 +83,26 @@ def create_episode(
     slug: str | None = None,
     style: str = "story",
     aspect: str = "9:16",
+    subtitle_lang: str | None = None,
 ) -> dict:
     """Create a new episode project with the Director agent (manifest + scaffold).
 
     ``idea``: creative brief. ``lang``: "en", "es" or "ja" ("ja" = Japanese
-    narration with English ``subtitle_text`` per scene). ``duration``: target
-    seconds (15-95). ``slug``: optional project folder slug. ``style``:
-    "story" (default) or "trailer" (35mm action-driven cuts). ``aspect``:
-    "9:16" vertical (default) or "16:9" widescreen.
+    narration with ``subtitle_text`` per scene). ``duration``: target seconds
+    (15-95). ``slug``: optional project folder slug. ``style``: "story"
+    (default) or "trailer" (35mm action-driven cuts). ``aspect``: "9:16"
+    vertical (default) or "16:9" widescreen. ``subtitle_lang``: "en" or "es"
+    subtitle language for "ja" reels (all audience-facing text in that
+    language); ignored for en/es reels.
     """
     if style not in ("story", "trailer"):
         msg = "style must be one of: story, trailer"
         raise ValueError(msg)
     if aspect not in ("9:16", "16:9"):
         msg = "aspect must be one of: 9:16, 16:9"
+        raise ValueError(msg)
+    if subtitle_lang is not None and subtitle_lang not in ("en", "es"):
+        msg = "subtitle_lang must be one of: en, es (or null)"
         raise ValueError(msg)
     manifest = generate_manifest(
         idea,
@@ -101,6 +111,7 @@ def create_episode(
         slug=slug,
         style_mode=style,
         aspect_ratio=aspect,
+        subtitle_language=subtitle_lang,
     )
     project_dir = scaffold_project_dir(get_settings().projects_dir, manifest)
     return {
@@ -108,6 +119,78 @@ def create_episode(
         "project_dir": str(project_dir),
         "title": manifest.title,
         "scene_count": len(manifest.scenes),
+    }
+
+
+@server.tool()
+def create_from_video(
+    source: str,
+    idea: str,
+    slug: str | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    lang: str = "ja",
+    subtitle_lang: str | None = None,
+    aspect: str = "9:16",
+    style: str = "story",
+) -> dict:
+    """Adapt an existing video into a new episode (Bloque 7: Wan VACE v2v).
+
+    ``source``: local video path or http(s) URL (downloaded with yt-dlp).
+    ``idea``: creative brief for the live-action adaptation. ``slug``:
+    optional project folder slug (derived from the idea when omitted).
+    ``start``/``end``: optional source section bounds for URLs (e.g.
+    "00:01:30"). ``lang``: narration language (default "ja").
+    ``subtitle_lang``: "en" or "es" subtitle language for "ja" reels.
+    ``aspect``: "9:16" or "16:9". ``style``: "story" or "trailer".
+
+    Fetches the source into ``00_source/``, segments it into clean 16 fps
+    clips with whisper transcript hints, runs the v2v Director (one scene per
+    segment, ``v2v_mode=true``) and scaffolds the project. Keyframes and
+    clips then render through ``render_episode`` (Qwen Edit + Wan VACE).
+    """
+    if lang not in ("en", "es", "ja"):
+        msg = "lang must be one of: en, es, ja"
+        raise ValueError(msg)
+    if subtitle_lang is not None and subtitle_lang not in ("en", "es"):
+        msg = "subtitle_lang must be one of: en, es (or null)"
+        raise ValueError(msg)
+    if aspect not in ("9:16", "16:9"):
+        msg = "aspect must be one of: 9:16, 16:9"
+        raise ValueError(msg)
+    if style not in ("story", "trailer"):
+        msg = "style must be one of: story, trailer"
+        raise ValueError(msg)
+    settings = get_settings()
+    project_slug = slug or slug_from_idea(idea)
+    project_dir = settings.projects_dir / project_slug
+    if (project_dir / "manifest.json").exists():
+        msg = f"project already exists: {project_dir} — pick another slug"
+        raise ValueError(msg)
+    (project_dir / SOURCE_SUBDIR).mkdir(parents=True, exist_ok=True)
+    fetch_source_video(project_dir, source, start=start, end=end)
+    segments = segment_source_video(project_dir)
+    manifest = generate_v2v_manifest(
+        idea,
+        segments,
+        language=lang,
+        slug=project_slug,
+        source_video_path=f"{SOURCE_SUBDIR}/source.mp4",
+        style_mode=style,
+        aspect_ratio=aspect,
+        subtitle_language=subtitle_lang,
+    )
+    # The folder was pre-created for the source assets: force the slug.
+    manifest.project_id = project_slug
+    manifest = ProjectManifest.model_validate(manifest.model_dump(mode="json"))
+    project_dir = scaffold_project_dir(settings.projects_dir, manifest)
+    return {
+        "project_id": manifest.project_id,
+        "project_dir": str(project_dir),
+        "title": manifest.title,
+        "scene_count": len(manifest.scenes),
+        "segment_count": len(segments),
+        "v2v_mode": manifest.v2v_mode,
     }
 
 

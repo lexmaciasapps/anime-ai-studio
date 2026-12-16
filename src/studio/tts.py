@@ -1,15 +1,16 @@
 """Local narration synthesis with Qwen3-TTS (Bloque 3).
 
 Renders ``03_audio/scene_0X.wav`` for every scene that has narration text, using
-the manifest's ``voice_instruct`` voice-design prompt. Runs fully local on the
-RTX 5090: Strata is unloaded from VRAM first (``no_unload=True`` skips that
-step), the model always loads with SDPA attention (flash_attention_2 is not
-installed in this environment), and the manifest is saved after every scene so
-an interrupted run never loses completed audio. Every take is trimmed of
-excessive leading/trailing silence (numpy amplitude detection, Bloque 5) and
-guarded against TTS runaway loops: takes longer than
-``max(7.0, scene.duration_sec * 3.0)`` seconds are retried up to twice and,
-if still too long, accepted with a warning.
+the manifest's ``voice_instruct`` voice-design prompt — or the scene's own
+``voice_instruct`` when set (Bloque 7: distinct voices per character). Runs
+fully local on the RTX 5090: Strata is unloaded from VRAM first
+(``no_unload=True`` skips that step), the model always loads with SDPA
+attention (flash_attention_2 is not installed in this environment), and the
+manifest is saved after every scene so an interrupted run never loses completed
+audio. Every take is trimmed of excessive leading/trailing silence (numpy
+amplitude detection, Bloque 5) and guarded against TTS runaway loops: takes
+longer than ``max(7.0, scene.duration_sec * 3.0)`` seconds are retried up to
+twice and, if still too long, accepted with a warning.
 """
 
 from __future__ import annotations
@@ -134,10 +135,13 @@ def _render_one(
     audio = np.zeros(0, dtype=np.float32)
     sample_rate = 24000
     for attempt in range(1 + LOOP_MAX_RETRIES):
+        # Bloque 7: a scene-level voice_instruct overrides the manifest voice
+        # (distinct voices per character); None falls back to the reel voice.
+        instruct = scene.voice_instruct or manifest.voice_instruct
         wavs, sample_rate = model.generate_voice_design(
             text=scene.narration_text,
             language=language,
-            instruct=manifest.voice_instruct,
+            instruct=instruct,
         )
         waveform = np.asarray(wavs[0], dtype=np.float32).reshape(-1)
         audio = _trim_silence(waveform, sample_rate)

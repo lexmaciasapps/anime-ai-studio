@@ -496,7 +496,7 @@ def _make_assemble_project(
     return project_dir
 
 
-def test_assemble_foley_layer_replaces_synthetic_whooshes(
+def test_assemble_foley_layer_replaces_entire_synthetic_bed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     project_dir = _make_assemble_project(
@@ -513,12 +513,13 @@ def test_assemble_foley_layer_replaces_synthetic_whooshes(
     assert "adelay=5000:all=1" in graph
     assert "adelay=10000:all=1" in graph
     assert "adelay=15000:all=1" in graph
-    # The repetitive synthetic cut whooshes are GONE (foley owns the cuts) ...
+    # Bloque 7 "Audio Limpio": when foley exists the WHOLE synthetic bed is
+    # dropped — no cut whooshes AND no 55 Hz impacts (foley owns the design).
     assert "volume=0.18," not in graph
-    # ... while the sub-bass impacts (voice-less scenes) survive.
-    assert "volume=0.9," in graph
-    # 4-way final mix: voice + ducked music + foley bed + impact SFX bed.
-    assert "[ca_mix][ducked][foleybed][sfxbed]amix=inputs=4" in graph
+    assert "volume=0.9," not in graph
+    assert "[sfxbed]" not in graph
+    # 3-way final mix: voice + ducked music + foley bed.
+    assert "[ca_mix][ducked][foleybed]amix=inputs=3" in graph
 
 
 def test_assemble_without_foley_keeps_synthetic_whooshes(

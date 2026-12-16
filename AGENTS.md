@@ -11,11 +11,12 @@ agentic pipeline that produces vertical 9:16 "Anime Live-Action / Dark Fantasy" 
 ├── AGENTS.md              # This file: operating rules for agents
 ├── pyproject.toml         # uv project (Python 3.12, hatchling)
 ├── .env.example           # Template for local configuration (copy to .env)
-├── workflows/             # ComfyUI workflow JSONs (qwen_edit, wan22_i2v, z_image_turbo, ace_step_music, mmaudio)
+├── workflows/             # ComfyUI workflow JSONs (qwen_edit, wan22_i2v, wan_vace_v2v, z_image_turbo, ace_step_music, mmaudio)
 ├── projects/              # One folder per episode project (heavy assets gitignored)
 │   └── <slug>/
 │       ├── manifest.json  # The single source of truth for the episode
 │       ├── 00_refs/       # Anime references + live-action cast portraits (gitignored)
+│       ├── 00_source/     # Bloque 7: source video, segments and frames (gitignored)
 │       ├── 01_images/     # Generated keyframes (gitignored)
 │       ├── 02_clips/      # Generated image-to-video clips (gitignored)
 │       ├── 03_audio/      # Narration and music (gitignored)
@@ -29,6 +30,7 @@ agentic pipeline that produces vertical 9:16 "Anime Live-Action / Dark Fantasy" 
 │   ├── vram.py            # Strata <-> ComfyUI VRAM handshake (unload/free/health)
 │   ├── refs.py            # Automatic anime reference fetcher (AniList -> Jikan)
 │   ├── comfy.py           # ComfyUI client: workflow patching, casting, renders
+│   ├── v2v.py             # Bloque 7: source fetch (yt-dlp), scene segmentation, whisper hints
 │   ├── tts.py             # Local narration synthesis (Qwen3-TTS voice design)
 │   ├── subtitles.py       # Word-level karaoke subtitles (faster-whisper -> .ass)
 │   ├── assemble.py        # Studio-style FFmpeg assembly (ducking + loudnorm + NVENC)
@@ -122,7 +124,7 @@ FFmpeg for the final mix):
    the first 2.8 s plus 2–4 word karaoke blocks (yellow base, cyan active word).
    Offsets reuse the assembly effective-duration rule, so they stay frame-accurate.
    Scenes with `subtitle_text` set (Japanese reels) use whisper only to detect the
-   real speech window and spread the English `subtitle_text` uniformly inside it.
+   real speech window and spread the `subtitle_text` uniformly inside it.
 4. **Assembly** (`studio assemble projects/<slug> [--music PATH] [--fast-nvenc]`): FFmpeg normalizes
    every clip to 1080×1920@24, extends scenes whose audio runs long (`setpts`),
    concatenates in order, mixes a music bed (priority: `--music` → the project's
@@ -148,15 +150,21 @@ re-processing.
   Japanese `narration_text` in **hiragana/katakana phonetic script only, never
   kanji** (Qwen3-TTS can mispronounce ambiguous kanji — e.g. `神羅天征` is written
   `しんらてんせい！`), synthesized with the "Japanese" voice language, plus a
-  per-scene `subtitle_text`: the exact punchy ENGLISH translation shown as
-  karaoke subtitles, synced to the real Japanese speech window. For ja reels,
-  ALL audience-facing metadata is also ENGLISH (`hook_text_overlay`, `caption`,
-  `cta_comment_question`, `hashtags`); Japanese appears only in the narration.
-  `subtitle_language` records the subtitle language (`"en"` for ja reels; null for
-  en/es, where `subtitle_text` stays null and subtitles come from the whisper
-  transcript). Character ethnicity in `character_profiles`/`image_prompt` is
-  flexible — the Director never forces "young Japanese man" as a template; it
-  follows the idea/user canon instead.
+  per-scene `subtitle_text`: the exact punchy translation shown as karaoke
+  subtitles, synced to the real Japanese speech window. The subtitle language is
+  picked with `--subtitle-lang en|es` (Bloque 7): with `"en"` (default) ALL
+  audience-facing metadata is ENGLISH (`hook_text_overlay`, `caption`,
+  `cta_comment_question`, `hashtags`); with `"es"` it is NATURAL SPANISH.
+  Japanese appears only in the narration. `subtitle_language` records the
+  subtitle language (`"en"`/`"es"` for ja reels; null for en/es reels, where
+  `subtitle_text` stays null and subtitles come from the whisper transcript).
+  Character ethnicity in `character_profiles`/`image_prompt` is flexible — the
+  Director never forces "young Japanese man" as a template; it follows the
+  idea/user canon instead.
+- **Per-scene voices** (Bloque 7): narrated scenes may carry their own
+  `voice_instruct` (timbre/pitch/cadence) giving that scene a distinct voice
+  (e.g. a raspy villain vs. the calm narrator); `studio tts` uses
+  `scene.voice_instruct or manifest.voice_instruct` per scene.
 - **Original soundtracks** (`studio music projects/<slug> [--tags "..."] [--lyrics "..."]
   [--force] [--no-unload]`): ACE-Step 1.5 in ComfyUI renders an episode-original
   music bed from `manifest.music_mood` (style tags) and `manifest.music_lyrics`
@@ -218,7 +226,10 @@ Cinema-quality upgrades on top of Bloque 4 (all local; the foley stage needs
    persisted per scene. `studio build` runs it automatically after render when
    the workflow JSON is present. In assembly the foley bed (volume 0.65,
    limited to each scene's effective duration) replaces the synthetic cut
-   whooshes; the sub-bass impacts stay.
+   whooshes; Bloque 7 ("Audio Limpio") extends this: when ANY scene has a foley
+   track the WHOLE synthetic bed is dropped — whooshes AND 55 Hz impacts — the
+   foley owns the full sound design (the synthetic events only survive on
+   projects with no foley at all).
 3. **16:9 format** (`studio new --aspect 16:9`): widescreen manifests render
    Z-Image keyframes at 1280×720, assemble at 1920×1080 and use landscape ASS
    geometry (PlayRes 1920×1080, Hook MarginV=90, Captions Fontsize=58
@@ -232,11 +243,52 @@ Cinema-quality upgrades on top of Bloque 4 (all local; the foley stage needs
    applied before the subtitle burn; `--no-cinema-grade` opts out. The voice
    gets a clarity EQ (`highpass=f=85` + 3 kHz presence lift) before ducking.
 
+## Bloque 7: Anime video → live-action con Wan VACE
+
+The video-to-video route adapts an existing source video into a live-action reel
+without re-imagining its composition:
+
+1. **Source ingestion** (`studio from-video <source> --idea "..." [--slug ...]
+   [--start ...] [--end ...] [--lang ja] [--subtitle-lang es] [--aspect 9:16]
+   [--style trailer]`): local files are copied to `00_source/source.mp4`;
+   http(s) URLs are downloaded with the system `yt-dlp` binary (≤1080p mp4,
+   `--download-sections` + `--force-keyframes-at-cuts` when `--start`/`--end`
+   are given). The original audio is NEVER mixed into the final video — it is
+   used in-memory for transcript hints only.
+2. **Segmentation** (`studio.v2v.segment_source_video`): ffmpeg scene-change
+   detection (`gt(scene,0.28)`) produces clean segments in [1.6, 3.2] s capped
+   at 14 (even stride across the source); each segment is exported silent
+   (`-an`) at 16 fps as `00_source/seg_XX.mp4` (never >~55 frames), a
+   representative frame lands at 35% as `frame_XX.png`, and a faster-whisper
+   transcript hint per segment comes from a temporary mono 16 kHz wav that is
+   deleted immediately after transcription.
+3. **v2v Director** (`generate_v2v_manifest`): one scene per segment, in order.
+   The LLM writes the creative fields (`character_profiles`, per-character
+   `voice_instruct`, ja-hiragana `narration_text`, `subtitle_text`,
+   `image_prompt`, `motion_prompt`); the code stamps every mechanical field
+   (`duration_sec`, `source_clip_path`, `source_frame_path`, `scene_id`,
+   `v2v_mode=True`, `source_video_path`) from the segments on disk, so the
+   manifest can never drift from the cuts.
+4. **Keyframes** (`studio render --stage images`): in `v2v_mode`, a scene's
+   `source_frame_path` is uploaded as `picture 1` of Qwen Edit and the prompt
+   transforms its EXACT composition/pose/framing into a 35mm live-action frame;
+   cast `*_real.png` portraits join as `picture 2`/`3`.
+5. **Clips** (`studio render --stage clips`): scenes whose `source_clip_path`
+   segment is on disk animate through Wan VACE (`workflows/wan_vace_v2v_api.json`):
+   the segment loads into `LoadVideo`, the keyframe into `LoadImage`
+   (`reference_image`), sizes 544×960 fast / 720×1280 HQ (16:9 transposes),
+   `length = clamp(round(seg_dur*16)+1, 25, 81)`. `--hq` disables the CausVid
+   LoRA (strengths zeroed) and runs 20 steps / CFG 6.0; the fast route keeps
+   4 steps / CFG 1.0. Scenes without a segment keep the Wan 2.2 I2V route.
+
+`studio from-video` needs ffmpeg + ffprobe on PATH and `yt-dlp` only for URLs.
+
 ## MCP server (OpenCode integration)
 
 `opencode.json` registers the local MCP server `anime-studio` (`uv run studio-mcp`).
 When the user asks to create an episode, fix scenes, or rebuild the video, prefer its
-tools over shell commands: `create_episode` (with `style`/`aspect` options),
+tools over shell commands: `create_episode` (with `style`/`aspect`/`subtitle_lang`
+options), `create_from_video` (Bloque 7 v2v adaptation of a source video),
 `inspect_episode`, `revise_scene`, `render_episode` (with `hq`), `generate_music`,
 `generate_foley`, `assemble_episode`, `upload_draft`. All project
 arguments are validated inside `projects/`.
@@ -272,7 +324,9 @@ after freeing Strata so the CUDA driver releases the buffers before ComfyUI allo
 ```bash
 uv sync                                        # Create .venv (Python 3.12) and install deps
 uv run studio new --idea "..." --lang en|es|ja --duration 30 [--slug my_slug] [--no-think] \
-    [--style story|trailer] [--aspect 9:16|16:9]                            # Director scaffolding
+    [--style story|trailer] [--aspect 9:16|16:9] [--subtitle-lang en|es]         # Director scaffolding
+uv run studio from-video <source> --idea "..." [--slug ...] [--start ...] [--end ...] \
+    [--lang ja] [--subtitle-lang es] [--aspect 9:16] [--style trailer]  # Bloque 7: Wan VACE v2v adaptation
 uv run studio validate projects/<slug>
 uv run studio inspect projects/<slug>
 uv run studio refs projects/<slug>             # Download anime refs into 00_refs/

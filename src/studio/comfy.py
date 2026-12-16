@@ -16,6 +16,9 @@ Pipeline stages:
   Z-Image-Turbo text-to-image.
 - **C. Clips** (:func:`render_clips`): Wan 2.2 image-to-video animation, with
   an optional HQ mode (``hq=True``: 20 steps, CFG 3.5, no 4-step LoRAs).
+- **C2. VACE v2v clips** (:func:`render_clips` + :func:`patch_vace_workflow`):
+  in ``v2v_mode`` projects, scenes whose source segment is on disk animate
+  through Wan VACE over the source segment (Bloque 7).
 - **D. Soundtrack** (:func:`render_music`): original ACE-Step 1.5 music bed.
 - **E. Foley** (:func:`render_foley`): per-clip MMAudio sound design (Bloque 6).
 """
@@ -47,6 +50,8 @@ Z_IMAGE_WORKFLOW = "z_image_turbo_api.json"
 WAN_WORKFLOW = "wan22_i2v_api.json"
 ACE_STEP_WORKFLOW = "ace_step_music_api.json"
 MMAUDIO_WORKFLOW = "mmaudio_api.json"
+#: Bloque 7: Wan VACE video-to-video workflow (source segment -> live-action clip).
+WAN_VACE_WORKFLOW = "wan_vace_v2v_api.json"
 
 # Z-Image-Turbo native keyframe resolution (the spec pins environment shots to it).
 Z_IMAGE_WIDTH = 720
@@ -61,6 +66,25 @@ WAN_HEIGHT = 1024
 # transposes the pair (1280x720).
 WAN_HQ_WIDTH = 720
 WAN_HQ_HEIGHT = 1280
+
+#: Bloque 7: Wan VACE v2v clip sizes. 9:16 stays 544x960 (fast) / 720x1280
+#: (HQ); 16:9 transposes the pair (960x544 / 1280x720).
+VACE_WIDTH = 544
+VACE_HEIGHT = 960
+VACE_HQ_WIDTH = 720
+VACE_HQ_HEIGHT = 1280
+
+#: Bloque 7: Wan VACE latent length bounds at 16 fps (25-81 frames).
+VACE_MIN_FRAMES = 25
+VACE_MAX_FRAMES = 81
+
+#: Bloque 7: 35mm live-action reinforcement prepended to every scene's
+#: motion_prompt on the VACE positive text encoder.
+VACE_MOTION_PREFIX = (
+    "35mm live-action movie footage, photorealistic human performers, gritty "
+    "realistic skin texture, cinematic chiaroscuro lighting, shot for shot over "
+    "the source segment's exact motion: "
+)
 
 # MMAudio per-clip foley (Bloque 6): the negative guard keeps any music/voice
 # out of the foley bed; the foley lands next to the narration in 03_audio/.
@@ -187,6 +211,12 @@ def music_workflow_path() -> Path | None:
 def mmaudio_workflow_path() -> Path | None:
     """Path to the MMAudio foley workflow JSON, or None when not installed."""
     path = _workflow_dir() / MMAUDIO_WORKFLOW
+    return path if path.is_file() else None
+
+
+def vace_workflow_path() -> Path | None:
+    """Path to the Wan VACE v2v workflow JSON, or None when not installed."""
+    path = _workflow_dir() / WAN_VACE_WORKFLOW
     return path if path.is_file() else None
 
 
@@ -440,6 +470,61 @@ def patch_wan_i2v_workflow(
             f"found {len(active)}"
         )
     patched[active[0]]["inputs"]["noise_seed"] = seed
+    return patched
+
+
+def vace_frame_length(duration_sec: float) -> int:
+    """Wan VACE latent length for a segment: 16 fps, clamped to 25-81 frames."""
+    return max(VACE_MIN_FRAMES, min(VACE_MAX_FRAMES, round(duration_sec * 16) + 1))
+
+
+def patch_vace_workflow(
+    workflow: dict[str, Any],
+    *,
+    video: str,
+    image: str,
+    motion_prompt: str,
+    width: int,
+    height: int,
+    duration_sec: float,
+    seed: int,
+    hq: bool = False,
+) -> dict[str, Any]:
+    """Patch the Wan VACE v2v workflow for one source-segment clip (Bloque 7).
+
+    ``LoadVideo`` receives the uploaded source segment (``seg_XX.mp4``),
+    ``LoadImage`` the rendered keyframe (fed to ``WanVaceToVideo`` as
+    ``reference_image``), the positive ``CLIPTextEncode`` the scene's
+    ``motion_prompt`` with the 35mm live-action reinforcement prefix, and
+    ``WanVaceToVideo`` the target size and the 16 fps frame count
+    (:func:`vace_frame_length`, clamped to 25-81 frames).
+
+    ``hq=True`` disables the CausVid 4-step acceleration LoRA (both strengths
+    zeroed — this workflow has no master-switch primitive) and runs the
+    ``KSampler`` at 20 steps / CFG 6.0; ``hq=False`` keeps the workflow's fast
+    defaults untouched (4 steps, CFG 1.0, CausVid LoRA active).
+    """
+    patched = copy.deepcopy(workflow)
+    patched[_require_single(patched, "LoadVideo")]["inputs"]["file"] = video
+    patched[_require_single(patched, "LoadImage")]["inputs"]["image"] = image
+
+    vace = _require_single(patched, "WanVaceToVideo")
+    patched[vace]["inputs"]["width"] = width
+    patched[vace]["inputs"]["height"] = height
+    patched[vace]["inputs"]["length"] = vace_frame_length(duration_sec)
+    positive = _link_target((patched[vace].get("inputs") or {}).get("positive"))
+    if positive is None:
+        raise ValueError("WanVaceToVideo has no positive conditioning link")
+    patched[positive]["inputs"]["text"] = VACE_MOTION_PREFIX + motion_prompt
+
+    ksampler = _require_single(patched, "KSampler")
+    patched[ksampler]["inputs"]["seed"] = seed
+    if hq:
+        patched[ksampler]["inputs"]["steps"] = 20
+        patched[ksampler]["inputs"]["cfg"] = 6.0
+        for node_id in find_nodes_by_class(patched, "LoraLoader"):
+            patched[node_id]["inputs"]["strength_model"] = 0.0
+            patched[node_id]["inputs"]["strength_clip"] = 0.0
     return patched
 
 
@@ -938,12 +1023,42 @@ def persist_manifest(project_dir: Path, manifest: ProjectManifest) -> None:
     )
 
 
+def _v2v_keyframe_prompt(landscape: bool, portraits: int) -> str:
+    """Qwen Edit prompt for the v2v keyframe route (Bloque 7).
+
+    Picture 1 is the source segment's representative frame: the render must be
+    a shot-for-shot 35mm live-action remake of its EXACT composition, pose and
+    framing — never a reinterpretation. When a cast portrait is available it
+    joins as picture 2 (and further portraits as picture 3) so the live-action
+    performer identity is pinned.
+    """
+    framing = "widescreen 16:9 anamorphic" if landscape else "vertical 9:16"
+    prompt = (
+        f"Transform picture 1 into an ultra-photorealistic 35mm live-action movie "
+        f"frame in {framing} framing. Preserve the EXACT composition, camera "
+        "angle, framing, character positions, body poses, gestures and sight "
+        "lines of picture 1 — this is a shot-for-shot live-action remake of the "
+        "same moment, not a reinterpretation. Replace every animated character "
+        "with a photorealistic human performer, gritty realistic skin texture, "
+        "cinematic chiaroscuro lighting, shallow depth of field, subtle film "
+        "grain."
+    )
+    if portraits:
+        prompt += (
+            " Picture 2 shows the live-action performer(s) cast for this scene: "
+            "match their exact face, hairstyle, build and wardrobe in the "
+            "transformed frame."
+        )
+    return prompt
+
+
 def _render_one_image(
     project_dir: Path,
     scene: Scene,
     settings: Settings,
     client: httpx.Client,
     landscape: bool = False,
+    v2v_mode: bool = False,
 ) -> tuple[Path, int]:
     base_url = settings.comfyui_url
     client_id = uuid.uuid4().hex
@@ -951,7 +1066,30 @@ def _render_one_image(
     if seed is None:
         seed = _new_seed()
         scene.seed = seed
-    if scene.character_refs:
+    source_frame = (
+        (project_dir / scene.source_frame_path) if scene.source_frame_path else None
+    )
+    if v2v_mode and source_frame is not None and source_frame.is_file():
+        # Bloque 7 v2v: picture 1 is the source segment's representative frame;
+        # cast live-action portraits (*_real.png) join as picture 2/3 so the
+        # performer identity is pinned while Qwen Edit remakes the composition.
+        uploaded_images = [upload_image(client, base_url, source_frame)]
+        portraits = 0
+        for ref in scene.character_refs:
+            real_path = project_dir / "00_refs" / f"{ref}_real.png"
+            if real_path.is_file() and len(uploaded_images) < _MAX_REF_IMAGES:
+                uploaded_images.append(upload_image(client, base_url, real_path))
+                portraits += 1
+        workflow = patch_qwen_edit_workflow(
+            load_workflow(QWEN_WORKFLOW),
+            uploaded_images=uploaded_images,
+            prompt=_v2v_keyframe_prompt(landscape, portraits),
+            # Empty negative on the image-edit path: a scene negative could push
+            # Qwen Edit to erase tattoos or dye anime hair back to natural colors.
+            negative_prompt="",
+            seed=seed,
+        )
+    elif scene.character_refs:
         uploaded_images = []
         for ref in scene.character_refs:
             ref_path = _find_character_image(project_dir, ref)
@@ -1005,8 +1143,11 @@ def render_images(
     """Render keyframes for every selected scene (stage ``images``).
 
     Scenes with ``character_refs`` go through Qwen Edit (1-3 characters); scenes
-    without references go through Z-Image-Turbo text-to-image. ``manifest.json``
-    is persisted immediately after each scene.
+    without references go through Z-Image-Turbo text-to-image. In ``v2v_mode``
+    manifests, a scene whose ``source_frame_path`` is on disk instead renders
+    through Qwen Edit over that source frame (Bloque 7: shot-for-shot live-action
+    remake of the source composition). ``manifest.json`` is persisted
+    immediately after each scene.
     """
     settings = settings or get_settings()
     selected = {
@@ -1032,7 +1173,7 @@ def render_images(
                 continue
             try:
                 path, seed = _render_one_image(
-                    project_dir, target, settings, client, landscape
+                    project_dir, target, settings, client, landscape, manifest.v2v_mode
                 )
             except _RENDER_ERRORS as exc:
                 results.append(SceneRenderResult(target.scene_id, "failed", detail=str(exc)))
@@ -1063,6 +1204,82 @@ def _resolve_keyframe(project_dir: Path, scene: Scene) -> Path | None:
     if not candidate.is_absolute():
         candidate = project_dir / candidate
     return candidate if candidate.is_file() else None
+
+
+def _resolve_source_segment(project_dir: Path, scene: Scene) -> Path | None:
+    """The scene's v2v source segment on disk, or None (Bloque 7)."""
+    if not scene.source_clip_path:
+        return None
+    candidate = Path(scene.source_clip_path)
+    if not candidate.is_absolute():
+        candidate = project_dir / candidate
+    return candidate if candidate.is_file() else None
+
+
+def _resolve_vace_clip_size(
+    manifest: ProjectManifest,
+    width: int | None,
+    height: int | None,
+    hq: bool,
+) -> tuple[int, int]:
+    """Resolve the Wan VACE clip size: explicit values win, else aspect + hq.
+
+    9:16 stays 544x960 (fast) / 720x1280 (HQ); 16:9 transposes the pair
+    (960x544 / 1280x720).
+    """
+    landscape = manifest.aspect_ratio == "16:9"
+    if hq:
+        default_width, default_height = VACE_HQ_WIDTH, VACE_HQ_HEIGHT
+    else:
+        default_width, default_height = VACE_WIDTH, VACE_HEIGHT
+    if landscape:
+        default_width, default_height = default_height, default_width
+    return width or default_width, height or default_height
+
+
+def _render_one_vace_clip(
+    project_dir: Path,
+    scene: Scene,
+    segment: Path,
+    keyframe: Path,
+    settings: Settings,
+    client: httpx.Client,
+    width: int,
+    height: int,
+    hq: bool = False,
+) -> tuple[Path, int]:
+    """Render one Bloque 7 VACE clip over a source segment.
+
+    The segment is uploaded through ``/upload/image`` (ComfyUI stores it in
+    ``input/`` for ``LoadVideo``) and the rendered keyframe joins as the
+    ``reference_image``; the result lands in ``02_clips/scene_XX.mp4``.
+    """
+    base_url = settings.comfyui_url
+    client_id = uuid.uuid4().hex
+    seed = scene.seed
+    if seed is None:
+        seed = _new_seed()
+        scene.seed = seed
+    uploaded_video = upload_image(client, base_url, segment)
+    uploaded_image = upload_image(client, base_url, keyframe)
+    workflow = patch_vace_workflow(
+        load_workflow(WAN_VACE_WORKFLOW),
+        video=uploaded_video,
+        image=uploaded_image,
+        motion_prompt=scene.motion_prompt,
+        width=width,
+        height=height,
+        duration_sec=scene.duration_sec,
+        seed=seed,
+        hq=hq,
+    )
+    prompt_id = queue_prompt(client, base_url, workflow, client_id)
+    entry = wait_for_completion(client, base_url, prompt_id, client_id=client_id)
+    items = extract_output_items(entry)
+    if not items:
+        raise RuntimeError("ComfyUI returned no output for the VACE prompt")
+    dest = project_dir / "02_clips" / scene_asset_filename(scene.scene_id, "mp4")
+    return download_view(client, base_url, items[0], dest), seed
 
 
 def _render_one_clip(
@@ -1142,6 +1359,11 @@ def render_clips(
     ``height`` default to the manifest's aspect ratio (576x1024 or 1024x576;
     720x1280 or 1280x720 with ``hq=True``). ``manifest.json`` is persisted
     immediately after each clip.
+
+    Bloque 7: in ``v2v_mode`` manifests (with the VACE workflow installed),
+    scenes whose ``source_clip_path`` segment is on disk instead render through
+    Wan VACE over the source segment at the VACE sizes (544x960 / 720x1280;
+    16:9 transposes); scenes without a segment keep the I2V route.
     """
     settings = settings or get_settings()
     selected = {
@@ -1151,6 +1373,11 @@ def render_clips(
         )
     }
     clip_width, clip_height = _resolve_clip_size(manifest, width, height, hq)
+    # Bloque 7: when the manifest is in v2v_mode and the VACE workflow is
+    # installed, scenes whose source segment is on disk animate through Wan
+    # VACE (source segment + keyframe); everything else keeps the I2V route.
+    use_vace = manifest.v2v_mode and vace_workflow_path() is not None
+    vace_width, vace_height = _resolve_vace_clip_size(manifest, width, height, hq)
     owns_client = client is None
     client = client or default_client()
     results: list[SceneRenderResult] = []
@@ -1166,6 +1393,34 @@ def render_clips(
                 )
                 continue
             keyframe = _resolve_keyframe(project_dir, target)
+            segment = _resolve_source_segment(project_dir, target) if use_vace else None
+            if segment is not None and keyframe is not None:
+                try:
+                    path, seed = _render_one_vace_clip(
+                        project_dir,
+                        target,
+                        segment,
+                        keyframe,
+                        settings,
+                        client,
+                        vace_width,
+                        vace_height,
+                        hq,
+                    )
+                except _RENDER_ERRORS as exc:
+                    results.append(
+                        SceneRenderResult(target.scene_id, "failed", detail=str(exc))
+                    )
+                    continue
+                target.clip_status = "rendered"
+                target.clip_path = f"02_clips/{path.name}"
+                persist_manifest(project_dir, manifest)
+                results.append(
+                    SceneRenderResult(
+                        target.scene_id, "rendered", path=path, detail=f"seed {seed} (vace)"
+                    )
+                )
+                continue
             if keyframe is None:
                 results.append(
                     SceneRenderResult(

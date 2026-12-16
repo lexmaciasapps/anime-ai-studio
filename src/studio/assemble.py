@@ -16,6 +16,10 @@ Bloque 6 ("Calidad Cine Pro"): optional 35mm cinema grade
 (``cinema_grade=True``: contrast/saturation shaping, vignette and film grain
 before the subtitle burn), a clarity EQ on the voice layer, and per-clip MMAudio
 foley that replaces the synthetic cut SFX whenever foley tracks exist on disk.
+Bloque 7 ("Audio Limpio"): when ANY scene has a foley track, the synthetic SFX
+bed is dropped ENTIRELY (both the spaced cut whooshes and the 55 Hz impacts) —
+the MMAudio foley bed owns the full sound design; the synthetic events only
+survive on projects with no foley at all.
 libx264 HQ (slow/CRF 16) is the default encode for the Ryzen 9950X3D;
 ``fast_nvenc`` opts into h264_nvenc with a libx264 fallback.
 """
@@ -367,13 +371,11 @@ def _build_graph(
     )
     filters.append(f"{segments}concat=n={count}:v=1:a=1[cv][ca]")
     idx = _append_music_branch(inputs, filters, idx, total, music)
-    # Bloque 6: per-clip MMAudio foley replaces the repetitive synthetic cut
-    # whooshes whenever at least one foley track exists on disk.
-    has_foley = any(item.foley is not None for item in plan)
+    # Bloque 6/7: per-clip MMAudio foley owns the sound design whenever at
+    # least one foley track exists on disk; _sfx_events then returns no
+    # synthetic hits at all (no whooshes, no impacts).
     idx, foley_label = _append_foley_branch(inputs, filters, idx, plan, total)
-    idx, sfx_label = _append_sfx_branch(
-        inputs, filters, idx, plan, settings, total, omit_whoosh=has_foley
-    )
+    idx, sfx_label = _append_sfx_branch(inputs, filters, idx, plan, settings, total)
     # Bloque 6: subtle voice clarity (rumble cut + presence lift) applied once
     # to the concatenated voice track, before it feeds ducking detection.
     filters.append(f"[ca]{VOICE_CLARITY_FILTERS}[ca_eq]")
@@ -489,10 +491,8 @@ def _append_music_branch(
     return idx
 
 
-def _sfx_events(
-    plan: list[_ScenePlan], omit_whoosh: bool = False
-) -> list[tuple[str, float]]:
-    """(kind, start-seconds) for every sound-design hit (Bloque 4/5/6).
+def _sfx_events(plan: list[_ScenePlan]) -> list[tuple[str, float]]:
+    """(kind, start-seconds) for every sound-design hit (Bloque 4/5/6/7).
 
     A whoosh is placed on every OTHER scene boundary (Bloque 5: a whoosh on
     every single cut turned repetitive; spaced odd boundaries keep the
@@ -502,14 +502,18 @@ def _sfx_events(
     total duration — and therefore every ``captions.ass`` offset — is
     untouched.
 
-    Bloque 6: ``omit_whoosh=True`` (MMAudio foley exists) drops the synthetic
-    cut whooshes entirely — the foley bed owns the scene transitions — while
-    the impact hits stay as the low-end accent.
+    Bloque 7 ("Audio Limpio"): when ANY scene carries a real MMAudio foley
+    track, the synthetic bed is dropped ENTIRELY — no whooshes AND no 55 Hz
+    impacts. The foley bed owns the full sound design; layering synthetic hits
+    on top double-punctuated every cut. The synthetic events only survive on
+    projects with no foley at all (the Bloque 4 fallback).
     """
+    if any(item.foley is not None for item in plan):
+        return []
     events: list[tuple[str, float]] = []
     offset = 0.0
     for index, item in enumerate(plan):
-        if not omit_whoosh and index > 0 and index % 2 == 1:
+        if index > 0 and index % 2 == 1:
             events.append(("whoosh", max(0.0, offset - CUT_WHOOSH_LEAD)))
         if item.impact:
             events.append(("impact", offset))
@@ -539,11 +543,9 @@ def _append_sfx_branch(
     plan: list[_ScenePlan],
     settings: Settings,
     total: float,
-    *,
-    omit_whoosh: bool = False,
 ) -> tuple[int, str | None]:
     """Add the SFX inputs/branch and return ``(next_idx, sfxbed-label-or-None)``."""
-    events = _sfx_events(plan, omit_whoosh=omit_whoosh)
+    events = _sfx_events(plan)
     if not events:
         return idx, None
     custom = {

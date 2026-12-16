@@ -51,6 +51,42 @@ def _extract_json(raw: str) -> str:
     return text.strip()
 
 
+def _subtitle_language_line(language: str, subtitle_language: str | None) -> str | None:
+    """Audience-language directive for 'ja' reels with an explicit subtitle language."""
+    if language != "ja" or not subtitle_language:
+        return None
+    target = "SPANISH (neutral Latin-American reel register)" if subtitle_language == "es" else "ENGLISH"
+    return (
+        f"Subtitle language: {subtitle_language}. Every audience-facing field must be "
+        f"written in natural {target} — never Japanese, never kanji: subtitle_text "
+        "(the punchy translation of each Japanese narration line), hook_text_overlay, "
+        f"caption, cta_comment_question and hashtags. Set \"subtitle_language\": "
+        f"\"{subtitle_language}\" in the JSON. Japanese appears ONLY inside "
+        "narration_text (hiragana/katakana phonetics)."
+    )
+
+
+def _aspect_line(aspect_ratio: str) -> str | None:
+    if aspect_ratio != "16:9":
+        return None
+    return (
+        "Aspect ratio: 16:9 widescreen. Set \"aspect_ratio\": \"16:9\" in the JSON "
+        "and every image_prompt must request \"widescreen 16:9 anamorphic cinema\" "
+        "framing instead of vertical 9:16 framing."
+    )
+
+
+def _trailer_line(style_mode: str) -> str | None:
+    if style_mode != "trailer":
+        return None
+    return (
+        "Style mode: trailer. Set \"style_mode\": \"trailer\" in the JSON and follow "
+        "the TRAILER STYLE MODE rules: gritty 35mm Seedance-style action trailer, "
+        "50-70% pure-action scenes with empty narration_text and concrete MMAudio "
+        "sfx_cue, only 2-5 iconic voice-over phrases."
+    )
+
+
 def _build_user_prompt(
     idea: str,
     language: str,
@@ -58,25 +94,16 @@ def _build_user_prompt(
     slug: str | None,
     style_mode: str = "story",
     aspect_ratio: str = "9:16",
+    subtitle_language: str | None = None,
 ) -> str:
     lines = [
         f"IDEA: {idea}",
         f"Reel language: {language} (narration, caption, hook and CTA in this language).",
         f"Target duration: about {duration} seconds (scene durations must sum to 15-95 seconds).",
     ]
-    if aspect_ratio == "16:9":
-        lines.append(
-            "Aspect ratio: 16:9 widescreen. Set \"aspect_ratio\": \"16:9\" in the JSON "
-            "and every image_prompt must request \"widescreen 16:9 anamorphic cinema\" "
-            "framing instead of vertical 9:16 framing."
-        )
-    if style_mode == "trailer":
-        lines.append(
-            "Style mode: trailer. Set \"style_mode\": \"trailer\" in the JSON and follow "
-            "the TRAILER STYLE MODE rules: gritty 35mm Seedance-style action trailer, "
-            "50-70% pure-action scenes with empty narration_text and concrete MMAudio "
-            "sfx_cue, only 2-5 iconic voice-over phrases."
-        )
+    for extra in (_aspect_line(aspect_ratio), _trailer_line(style_mode), _subtitle_language_line(language, subtitle_language)):
+        if extra:
+            lines.append(extra)
     if slug:
         lines.append(f"Suggested project_id slug: {slug}")
     lines.append(
@@ -120,6 +147,7 @@ def generate_manifest(
     thinking: bool | None = None,
     style_mode: str = "story",
     aspect_ratio: str = "9:16",
+    subtitle_language: str | None = None,
 ) -> ProjectManifest:
     """Generate a validated :class:`ProjectManifest` from a raw idea.
 
@@ -131,6 +159,10 @@ def generate_manifest(
     ``style_mode`` ("story" or "trailer") and ``aspect_ratio`` ("9:16" or
     "16:9") steer the Director: trailer mode appends the Seedance-style action
     trailer rules to the system prompt and asks for a mostly-silent 35mm reel.
+
+    ``subtitle_language`` (Bloque 7) selects the subtitle language for "ja"
+    reels ("en" or "es"); the Director writes all audience-facing text in that
+    language while narration stays hiragana/katakana Japanese.
     """
     settings = settings or get_settings()
     client = client or OpenAI(base_url=settings.llm_base_url, api_key=settings.llm_api_key)
@@ -144,7 +176,7 @@ def generate_manifest(
         {
             "role": "user",
             "content": _build_user_prompt(
-                idea, language, duration, slug, style_mode, aspect_ratio
+                idea, language, duration, slug, style_mode, aspect_ratio, subtitle_language
             ),
         },
     ]
@@ -161,6 +193,196 @@ def generate_manifest(
         try:
             return ProjectManifest.model_validate(json.loads(_extract_json(raw)))
         except (json.JSONDecodeError, ValidationError) as exc:
+            last_error = str(exc)
+            messages.append({"role": "assistant", "content": raw})
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "Your previous JSON failed validation with this exact error:\n"
+                        f"{last_error}\n\n"
+                        "Fix every reported problem and reply again with the corrected "
+                        "JSON object only."
+                    ),
+                }
+            )
+
+    raise DirectorError(
+        f"The Director failed after {MAX_ATTEMPTS} attempts. Last error:\n{last_error}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Bloque 7: video-to-video Director (source segments -> v2v_mode manifest)
+# ---------------------------------------------------------------------------
+
+
+def _build_v2v_user_prompt(
+    idea: str,
+    segments: list[dict[str, Any]],
+    language: str,
+    slug: str | None,
+    style_mode: str,
+    aspect_ratio: str,
+    subtitle_language: str | None,
+) -> str:
+    """Director prompt for the v2v route: one scene per source segment."""
+    lines = [
+        f"IDEA: {idea}",
+        (
+            "This episode is adapted from an existing source video. The video was "
+            "cut into these segments (in order); each segment becomes exactly ONE "
+            "scene of the reel:"
+        ),
+    ]
+    for segment in segments:
+        hint = segment.get("transcript_hint") or "(no speech detected)"
+        lines.append(
+            f"- segment {segment['index']}: {segment['duration_sec']:.2f}s — "
+            f"original audio transcript: \"{hint}\""
+        )
+    lines += [
+        (
+            f"You MUST write exactly {len(segments)} scenes, in the same order, with "
+            "scene_id 1..N matching the segments one-to-one. The pipeline stamps every "
+            "scene's duration_sec, source_clip_path and source_frame_path from the "
+            "segments — do NOT write those fields."
+        ),
+        f"Reel language: {language} (narration in this language).",
+        f"Style mode: {style_mode}. Aspect ratio: {aspect_ratio}.",
+    ]
+    for extra in (_trailer_line(style_mode), _subtitle_language_line(language, subtitle_language)):
+        if extra:
+            lines.append(extra)
+    if slug:
+        lines.append(f"Suggested project_id slug: {slug}")
+    lines.append(
+        "Write the complete manifest JSON now. Remember: image_prompt and motion_prompt "
+        "are always in English, motion_prompt must describe how the live-action render "
+        "moves over the source segment's exact composition and pose, and the reply must "
+        "contain the JSON object only."
+    )
+    return "\n".join(lines)
+
+
+def _finalize_v2v_manifest(
+    payload: Any,
+    segments: list[dict[str, Any]],
+    *,
+    language: str,
+    aspect_ratio: str,
+    style_mode: str,
+    subtitle_language: str | None,
+    source_video_path: str | None,
+) -> ProjectManifest:
+    """Stamp the mechanical v2v fields onto the Director's JSON and validate.
+
+    The LLM writes the creative fields; the durations, source paths, ``v2v_mode``
+    and ``source_video_path`` are stamped here from the real segment data so the
+    manifest can never drift from the cuts on disk.
+    """
+    if not isinstance(payload, dict):
+        raise TypeError("the manifest must be a JSON object")
+    scenes_raw = payload.get("scenes")
+    if not isinstance(scenes_raw, list):
+        raise TypeError("'scenes' must be a list of scene objects")
+    if len(scenes_raw) != len(segments):
+        raise ValueError(
+            f"the source video produced {len(segments)} segments; the manifest must "
+            f"have exactly {len(segments)} scenes (one per segment)"
+        )
+    stamped: list[dict[str, Any]] = []
+    for index, (entry, segment) in enumerate(zip(scenes_raw, segments), start=1):
+        if not isinstance(entry, dict):
+            raise TypeError("each scene must be a JSON object")
+        scene = dict(entry)
+        scene["scene_id"] = index
+        scene["duration_sec"] = float(segment["duration_sec"])
+        scene["source_clip_path"] = segment["source_clip_path"]
+        scene["source_frame_path"] = segment["source_frame_path"]
+        stamped.append(scene)
+    data = dict(payload)
+    data["scenes"] = stamped
+    data["language"] = language
+    data["aspect_ratio"] = aspect_ratio
+    data["style_mode"] = style_mode
+    data["subtitle_language"] = subtitle_language
+    data["v2v_mode"] = True
+    if source_video_path is not None:
+        data["source_video_path"] = source_video_path
+    return ProjectManifest.model_validate(data)
+
+
+def generate_v2v_manifest(
+    idea: str,
+    segments: list[dict[str, Any]],
+    language: str = "ja",
+    *,
+    slug: str | None = None,
+    source_video_path: str | None = None,
+    settings: Settings | None = None,
+    client: OpenAI | None = None,
+    thinking: bool | None = None,
+    style_mode: str = "story",
+    aspect_ratio: str = "9:16",
+    subtitle_language: str | None = None,
+) -> ProjectManifest:
+    """Generate a v2v-mode :class:`ProjectManifest` from source-video segments.
+
+    ``segments`` is the ordered list produced by
+    :func:`studio.v2v.segment_source_video`; every segment becomes exactly one
+    scene whose ``duration_sec``, ``source_clip_path`` and ``source_frame_path``
+    are stamped from the segment data (never from the LLM). The Director writes
+    the creative fields: ``character_profiles``, per-character ``voice_instruct``,
+    ``narration_text`` (hiragana/katakana ja by default), ``subtitle_text``,
+    ``image_prompt`` and ``motion_prompt``.
+    """
+    if not segments:
+        raise DirectorError("v2v generation needs at least one source segment")
+    total = sum(float(segment["duration_sec"]) for segment in segments)
+    if not 15.0 <= total <= 95.0:
+        raise DirectorError(
+            f"the source segments sum to {total:.1f}s; a manifest needs 15-95s of "
+            "total scene duration — pick a longer source clip or a wider section"
+        )
+    settings = settings or get_settings()
+    client = client or OpenAI(base_url=settings.llm_base_url, api_key=settings.llm_api_key)
+    if thinking is None:
+        thinking = settings.llm_thinking
+    system_prompt = DIRECTOR_SYSTEM_PROMPT
+    if style_mode == "trailer":
+        system_prompt = system_prompt + "\n" + TRAILER_STYLE_RULES
+    messages: list[dict[str, str]] = [
+        {"role": "system", "content": system_prompt},
+        {
+            "role": "user",
+            "content": _build_v2v_user_prompt(
+                idea, segments, language, slug, style_mode, aspect_ratio, subtitle_language
+            ),
+        },
+    ]
+
+    last_error = ""
+    for attempt in range(MAX_ATTEMPTS):
+        params = _sampling_params(thinking if attempt == 0 else False)
+        response = client.chat.completions.create(
+            model=settings.llm_model,
+            messages=messages,
+            **params,
+        )
+        raw = response.choices[0].message.content or ""
+        try:
+            payload = json.loads(_extract_json(raw))
+            return _finalize_v2v_manifest(
+                payload,
+                segments,
+                language=language,
+                aspect_ratio=aspect_ratio,
+                style_mode=style_mode,
+                subtitle_language=subtitle_language,
+                source_video_path=source_video_path,
+            )
+        except (json.JSONDecodeError, ValidationError, ValueError, TypeError) as exc:
             last_error = str(exc)
             messages.append({"role": "assistant", "content": raw})
             messages.append(

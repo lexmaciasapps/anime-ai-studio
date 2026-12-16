@@ -46,6 +46,19 @@ def slugify_name(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", name.strip().lower()).strip("_")
 
 
+def slug_from_idea(idea: str, max_words: int = 5, fallback: str = "from_video") -> str:
+    """Derive a short project slug from a free-form idea (Bloque 7 from-video).
+
+    ``"Pain destroys Konoha again"`` -> ``"pain_destroys_konoha_again"``
+    (capped at ``max_words`` words). Returns ``fallback`` when the idea yields
+    no alphanumeric words at all.
+    """
+    slug = slugify_name(idea)
+    if not slug:
+        return fallback
+    return "_".join(slug.split("_")[:max_words])
+
+
 class Scene(BaseModel):
     """One shot of the vertical reel, from script to final clip."""
 
@@ -117,6 +130,29 @@ class Scene(BaseModel):
         description=(
             "Project-relative path of the MMAudio-generated foley track for this "
             "clip (e.g. '03_audio/scene_01_foley.mp3'); None until it is rendered."
+        ),
+    )
+    voice_instruct: str | None = Field(
+        default=None,
+        description=(
+            "Per-scene voice-design instruction for Qwen3-TTS (Bloque 7): overrides "
+            "manifest.voice_instruct for this scene's narration (distinct voices per "
+            "character); None falls back to the manifest-level voice."
+        ),
+    )
+    source_clip_path: str | None = Field(
+        default=None,
+        description=(
+            "Project-relative path of this scene's source-video segment for the "
+            "Bloque 7 Wan VACE v2v route (e.g. '00_source/seg_01.mp4'); None on "
+            "text-to-image keyframe projects."
+        ),
+    )
+    source_frame_path: str | None = Field(
+        default=None,
+        description=(
+            "Project-relative path of the representative frame of this scene's "
+            "source segment (e.g. '00_source/frame_01.png'); None outside v2v_mode."
         ),
     )
 
@@ -224,7 +260,23 @@ class ProjectManifest(BaseModel):
         ),
         description=(
             "Voice-design instruction for Qwen3-TTS narration (Bloque 3): timbre, "
-            "cadence and delivery; never names a real voice actor."
+            "cadence and delivery; never names a real voice actor. Scenes may "
+            "override it per scene with their own voice_instruct (Bloque 7)."
+        ),
+    )
+    source_video_path: str | None = Field(
+        default=None,
+        description=(
+            "Project-relative path of the source video this episode is adapted "
+            "from (e.g. '00_source/source.mp4'); None on text-to-video projects."
+        ),
+    )
+    v2v_mode: bool = Field(
+        default=False,
+        description=(
+            "Bloque 7 video-to-video mode: keyframes come from source segments "
+            "(Qwen Edit transforms the frame) and clips from Wan VACE animated "
+            "over the source segment. Old manifests load unchanged (default False)."
         ),
     )
     final_video_path: str | None = Field(

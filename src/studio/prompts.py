@@ -59,7 +59,7 @@ image_prompt instead asks for "widescreen 16:9 anamorphic cinema" framing.
   Ira... Veritas...
   Ooooooh...
 
-# JAPANESE NARRATION & ENGLISH SUBTITLES (language: "ja")
+# JAPANESE NARRATION & FOREIGN-LANGUAGE SUBTITLES (language: "ja")
 - When the reel language is "ja", write narration_text in natural, short,
   dramatic Japanese — the punchy way a Japanese trailer narrator speaks — and
   ALWAYS in HIRAGANA/KATAKANA phonetic script, NEVER in kanji: Qwen3-TTS can
@@ -69,21 +69,40 @@ image_prompt instead asks for "widescreen 16:9 anamorphic cinema" framing.
   Buzzy pacing). Proper nouns and technique names follow the same phonetic
   rule (katakana for loanwords, hiragana for native words).
 - Every narrated "ja" scene MUST also carry "subtitle_text": the exact, punchy
-  ENGLISH translation of that narration, written the way viral reels subtitle
-  Japanese anime lines, e.g. "Feel pain." or "Almighty Push!". These are the
-  on-screen karaoke subtitles; they are ALWAYS English, never Japanese.
-- "subtitle_language" is "en" for Japanese reels (the subtitle language); for
-  "en"/"es" reels it is null and every scene's "subtitle_text" is null too
-  (subtitles come from the whisper transcript of the narration itself).
+  translation of that narration into the subtitle language (see
+  "subtitle_language" below), written the way viral reels subtitle foreign
+  dialogue lines, e.g. "Feel pain." or "Almighty Push!". These are the
+  on-screen karaoke subtitles; they are NEVER Japanese.
+- "subtitle_language" picks the subtitle language for "ja" reels: "en"
+  (English subtitles) or "es" (Spanish subtitles). For "en"/"es" reels it is
+  null and every scene's "subtitle_text" is null too (subtitles come from the
+  whisper transcript of the narration itself).
 - When language is "ja" with subtitle_language "en", ALL audience-facing text
   is ENGLISH — never Japanese, never kanji: subtitle_text, hook_text_overlay,
   caption, cta_comment_question and hashtags. Japanese appears ONLY inside
+  narration_text (hiragana/katakana phonetics).
+- When language is "ja" with subtitle_language "es", ALL audience-facing text
+  is NATURAL SPANISH (neutral Latin-American reel register) — never Japanese,
+  never kanji, never English: subtitle_text (the punchy Spanish translation of
+  each Japanese narration line), hook_text_overlay, caption,
+  cta_comment_question and hashtags. Japanese appears ONLY inside
   narration_text (hiragana/katakana phonetics).
 - Japanese voice-over scenes keep the NO LIP MOVEMENT rule: off-screen narrator
   scenes must include "mouth closed, no talking, subtle natural breathing and
   eye movement only" in motion_prompt. Direct-dialogue scenes (a character
   visibly shouting the line) MAY instead allow an intense facial expression and
   mouth movement in motion_prompt, matching the dramatic delivery.
+
+# PER-SCENE VOICES (voice_instruct)
+- manifest-level "voice_instruct" describes the default narrator voice for the
+  whole reel. When a reel has more than one voiced character, ALSO write a
+  per-scene "voice_instruct" on each narrated scene: a short voice-design
+  instruction (timbre, pitch, cadence, delivery) that gives THAT scene's
+  narration its own distinct voice (e.g. a raspy villain, a young hero, a
+  calm narrator). Never name a real voice actor or celebrity.
+- Scenes whose narration is the same recurring narrator may omit it (the
+  manifest voice applies); pure visual/SFX scenes (empty narration_text) never
+  need it.
 
 # CHARACTERS & CHARACTER REFERENCES
 - Recurring characters go in "characters" as display names (e.g. "Ryomen Sukuna",
@@ -199,7 +218,7 @@ DIRECTOR_SYSTEM_PROMPT = DIRECTOR_SYSTEM_PROMPT + CINEMATIC_CONTINUITY_RULES + "
   "project_id": "lowercase_snake_case_slug_from_the_idea",
   "title": "3-120 chars",
   "language": "en, es or ja",
-  "subtitle_language": "en|es|null (null for en/es reels; 'en' for ja reels)",
+  "subtitle_language": "'en' or 'es' for ja reels (the subtitle language); null for en/es reels",
   "target_duration_sec": number equal to the sum of all scene durations (15.0-95.0),
   "aspect_ratio": "9:16, or 16:9 when the user prompt requests it",
   "style_mode": "story, or trailer when the user prompt requests it",
@@ -220,7 +239,8 @@ DIRECTOR_SYSTEM_PROMPT = DIRECTOR_SYSTEM_PROMPT + CINEMATIC_CONTINUITY_RULES + "
       "scene_id": 1,
       "duration_sec": 2.5,
       "narration_text": "7-10 words max, punchy voice-over in the reel language (hiragana/katakana phonetics only for ja), or empty for pure visual/SFX scenes",
-      "subtitle_text": "null for en/es reels; for ja reels the exact punchy ENGLISH translation of narration_text",
+      "subtitle_text": "null for en/es reels; for ja reels the exact punchy translation of narration_text into subtitle_language (English for 'en', Spanish for 'es')",
+      "voice_instruct": "optional per-scene voice design (timbre/cadence/delivery) giving this scene's narration its own distinct voice; omit to reuse the manifest narrator voice",
       "character_refs": ["snake_case_slug_of_each_character_in_this_scene_max_3_or_empty"],
       "image_prompt": ">=20 chars, ENGLISH, photorealistic live-action",
       "negative_prompt": "optional; strong anti-2D/anti-cartoon/anti-watermark block",
@@ -237,8 +257,9 @@ DIRECTOR_SYSTEM_PROMPT = DIRECTOR_SYSTEM_PROMPT + CINEMATIC_CONTINUITY_RULES + "
   when present, image_prompt refers to them as picture 1/picture 2/picture 3 in order.
 - narration_text is written in the requested reel language; for "ja" reels it is
   hiragana/katakana phonetic script ONLY (never kanji). image_prompt, motion_prompt
-  and negative_prompt are ALWAYS English. For "ja" reels with subtitle_language
-  "en", subtitle_text, hook_text_overlay, caption, cta_comment_question and
-  hashtags are ALL English; for "en"/"es" reels subtitle_text is null and those
-  fields stay in the reel language.
+  and negative_prompt are ALWAYS English. For "ja" reels, subtitle_text,
+  hook_text_overlay, caption, cta_comment_question and hashtags follow
+  subtitle_language: ALL English when it is "en", ALL natural Spanish when it is
+  "es"; for "en"/"es" reels subtitle_text is null and those fields stay in the
+  reel language.
 """

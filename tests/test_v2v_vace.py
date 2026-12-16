@@ -1,0 +1,1132 @@
+"""Unit tests for Bloque 7 (mocked only: no GPU, no ffmpeg/yt-dlp/whisper, no network).
+
+Covers: Audio Limpio (the whole synthetic SFX bed is dropped when any foley
+track exists), per-scene ``voice_instruct`` in TTS, the subtitle-language
+directive for "ja" reels, v2v source ingestion (local copy, yt-dlp flags,
+ffmpeg segmentation, temporary whisper wav), ``patch_vace_workflow`` against
+the real workflow JSON, the v2v keyframe/clip render routes through
+httpx.MockTransport, the CLI ``from-video`` command + ``--subtitle-lang``,
+and the MCP ``create_from_video`` tool.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import shutil as real_shutil
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import httpx
+import numpy as np
+import pytest
+from PIL import Image as PILImage
+
+from studio import assemble, cli, comfy, director, tts, v2v
+from studio.config import Settings
+from studio.schemas import ProjectManifest, Scene, slug_from_idea
+
+DEAD_COMFYUI_URL = "http://127.0.0.1:9"
+
+
+# ---------------------------------------------------------------------------
+# Shared fixtures (same patterns as test_block2/test_block3)
+# ---------------------------------------------------------------------------
+
+
+def make_settings(**overrides: Any) -> Settings:
+    """Settings that never read the repo .env file."""
+    values: dict[str, Any] = {"_env_file": None}
+    values.update(overrides)
+    return Settings(**values)
+
+
+def make_scene(**overrides: Any) -> dict:
+    """Return a valid scene dict, applying any overrides."""
+    scene: dict = {
+        "scene_id": 1,
+        "duration_sec": 3.0,
+        "narration_text": "",
+        "image_prompt": (
+            "Photorealistic cinematic portrait in the rain, 85mm lens, detailed "
+            "skin texture, dark fantasy live-action film still"
+        ),
+        "negative_prompt": "cartoon, anime, watermark",
+        "motion_prompt": "Slow push-in on the face as rain droplets fall",
+        "camera_movement": "push_in",
+        "sfx_cue": "heavy rain, distant thunder",
+    }
+    scene.update(overrides)
+    return scene
+
+
+def make_manifest(**overrides: Any) -> dict:
+    """Return a valid manifest dict (4 scenes summing to 15.0s)."""
+    manifest: dict = {
+        "project_id": "test_reel",
+        "title": "Test Reel",
+        "language": "en",
+        "target_duration_sec": 15.0,
+        "hook_text_overlay": "Rain never stopped",
+        "caption": "Dark fantasy short shot in 1989 Shibuya.",
+        "hashtags": ["darkfantasy", "liveaction", "aigc"],
+        "music_mood": "slow dark orchestral, royalty-free",
+        "cta_comment_question": "Would you walk past him?",
+        "characters": ["Ryomen Sukuna"],
+        "scenes": [
+            make_scene(scene_id=1, duration_sec=4.0),
+            make_scene(scene_id=2, duration_sec=4.0),
+            make_scene(scene_id=3, duration_sec=4.0),
+            make_scene(scene_id=4, duration_sec=3.0),
+        ],
+    }
+    manifest.update(overrides)
+    return manifest
+
+
+def png_bytes() -> bytes:
+    buffer = io.BytesIO()
+    PILImage.new("RGB", (8, 8), (140, 20, 20)).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+class _FakeCompletions:
+    def __init__(self, responses: list[str]) -> None:
+        self._responses = responses
+        self._index = 0
+        self.calls: list[dict[str, Any]] = []
+
+    def create(self, **kwargs: Any) -> SimpleNamespace:
+        self.calls.append(kwargs)
+        content = self._responses[min(self._index, len(self._responses) - 1)]
+        self._index += 1
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=content))]
+        )
+
+
+class _FakeOpenAIClient:
+    def __init__(self, responses: list[str]) -> None:
+        self.chat = SimpleNamespace(completions=_FakeCompletions(responses))
+
+
+def make_comfy_mock(
+    *, view_content: bytes, save_key: str = "images", save_node: str = "195"
+) -> tuple[httpx.Client, dict[str, Any]]:
+    """MockTransport simulating upload/prompt/history/view; records every
+    workflow submitted to /prompt and the upload order."""
+    state: dict[str, Any] = {"uploads": 0, "prompts": 0, "workflows": []}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/upload/image":
+            state["uploads"] += 1
+            return httpx.Response(
+                200,
+                json={
+                    "name": f"upload_{state['uploads']}.png",
+                    "subfolder": "",
+                    "type": "input",
+                },
+            )
+        if path == "/prompt":
+            state["prompts"] += 1
+            state["workflows"].append(json.loads(request.content)["prompt"])
+            return httpx.Response(200, json={"prompt_id": f"pid-{state['prompts']}"})
+        if path.startswith("/history/"):
+            prompt_id = path.rsplit("/", 1)[-1]
+            return httpx.Response(
+                200,
+                json={
+                    prompt_id: {
+                        "outputs": {
+                            save_node: {
+                                save_key: [
+                                    {
+                                        "filename": "result.bin",
+                                        "subfolder": "",
+                                        "type": "output",
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                },
+            )
+        if path == "/view":
+            return httpx.Response(200, content=view_content)
+        return httpx.Response(404, json={"error": f"unexpected {path}"})
+
+    return httpx.Client(transport=httpx.MockTransport(handler)), state
+
+
+def _single(workflow: dict[str, Any], class_type: str) -> str:
+    """The single node id of ``class_type`` in ``workflow`` (asserts uniqueness)."""
+    ids = comfy.find_nodes_by_class(workflow, class_type)
+    assert len(ids) == 1, f"expected one {class_type} node, got {ids}"
+    return ids[0]
+
+
+# ---------------------------------------------------------------------------
+# Bloque 7 "Audio Limpio": the synthetic bed dies entirely with any foley
+# ---------------------------------------------------------------------------
+
+
+def _plan_item(
+    foley: Path | None = None, impact: bool = False, dur: float = 2.0
+) -> assemble._ScenePlan:
+    return assemble._ScenePlan(
+        clip=Path("02_clips/scene_01.mp4"),
+        audio=None,
+        clip_dur=dur,
+        eff_dur=dur,
+        impact=impact,
+        foley=foley,
+    )
+
+
+def test_sfx_events_keep_synthetic_bed_without_foley() -> None:
+    plan = [_plan_item(), _plan_item(), _plan_item(impact=True), _plan_item()]
+    events = assemble._sfx_events(plan)
+    kinds = [kind for kind, _ in events]
+    # Bloque 5 spacing: a whoosh on every OTHER boundary (indices 1 and 3).
+    assert kinds.count("whoosh") == 2
+    assert "impact" in kinds
+
+
+def test_sfx_events_drop_entire_synthetic_bed_when_any_foley_present() -> None:
+    plan = [
+        _plan_item(),
+        _plan_item(),
+        _plan_item(impact=True),
+        _plan_item(foley=Path("03_audio/scene_04_foley.mp3")),
+    ]
+    assert assemble._sfx_events(plan) == []
+
+
+def test_sfx_events_drop_bed_even_when_foley_is_on_the_first_scene() -> None:
+    plan = [_plan_item(foley=Path("03_audio/scene_01_foley.mp3")), _plan_item(impact=True)]
+    assert assemble._sfx_events(plan) == []
+
+
+# ---------------------------------------------------------------------------
+# Bloque 7: per-scene voice_instruct in TTS
+# ---------------------------------------------------------------------------
+
+
+class _FakeTTSModel:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    def generate_voice_design(self, **kwargs: Any) -> tuple[list[np.ndarray], int]:
+        self.calls.append(kwargs)
+        # A loud 1s tone: nothing to trim, far below any loop-guard limit.
+        return ([np.full(24000, 0.25, dtype=np.float32)], 24000)
+
+
+def _tts_project(tmp_path: Path, manifest_dict: dict) -> Path:
+    project_dir = tmp_path / "proj"
+    project_dir.mkdir()
+    (project_dir / "manifest.json").write_text(
+        json.dumps(manifest_dict), encoding="utf-8"
+    )
+    return project_dir
+
+
+def test_tts_scene_voice_instruct_overrides_manifest_voice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = make_manifest(language="ja", voice_instruct="calm documentary narrator")
+    project_dir = _tts_project(tmp_path, data)
+    manifest = ProjectManifest.model_validate(data)
+    scene = Scene.model_validate(
+        make_scene(
+            narration_text="pain ga kaeru.",
+            voice_instruct="raspy old villain voice",
+        )
+    )
+    monkeypatch.setattr(
+        tts, "sf", SimpleNamespace(write=lambda path, data, sr: None)
+    )
+    model = _FakeTTSModel()
+    tts._render_one(project_dir, manifest, scene, "ja", model)
+    assert model.calls[0]["text"] == "pain ga kaeru."
+    assert model.calls[0]["language"] == "ja"
+    assert model.calls[0]["instruct"] == "raspy old villain voice"
+    assert scene.audio_status == "rendered"
+
+
+def test_tts_falls_back_to_manifest_voice_when_scene_has_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = make_manifest(language="ja", voice_instruct="calm documentary narrator")
+    project_dir = _tts_project(tmp_path, data)
+    manifest = ProjectManifest.model_validate(data)
+    scene = Scene.model_validate(make_scene(narration_text="konnichiwa."))
+    monkeypatch.setattr(
+        tts, "sf", SimpleNamespace(write=lambda path, data, sr: None)
+    )
+    model = _FakeTTSModel()
+    tts._render_one(project_dir, manifest, scene, "ja", model)
+    assert model.calls[0]["instruct"] == "calm documentary narrator"
+
+
+# ---------------------------------------------------------------------------
+# Bloque 7: subtitle language for "ja" reels
+# ---------------------------------------------------------------------------
+
+
+def test_subtitle_language_line_only_for_ja_reels() -> None:
+    assert director._subtitle_language_line("en", "es") is None
+    assert director._subtitle_language_line("es", "es") is None
+    assert director._subtitle_language_line("ja", None) is None
+    es = director._subtitle_language_line("ja", "es")
+    assert es is not None
+    assert "Subtitle language: es" in es
+    assert "SPANISH" in es
+    assert "never Japanese, never kanji" in es
+    en = director._subtitle_language_line("ja", "en")
+    assert en is not None
+    assert "Subtitle language: en" in en
+    assert "ENGLISH" in en
+
+
+def ja_manifest_dict(**overrides: Any) -> dict:
+    """A valid 'ja' reel with Spanish audience-facing metadata."""
+    data = make_manifest(
+        language="ja",
+        subtitle_language="es",
+        hook_text_overlay="El dolor nunca muere",
+        caption="Cortometraje de fantasía oscura en Shibuya.",
+        cta_comment_question="¿Caminarías pasado de largo?",
+    )
+    data["scenes"] = [
+        make_scene(
+            scene_id=index,
+            duration_sec=duration,
+            narration_text="pain ga kaeru.",
+            subtitle_text="El dolor regresa.",
+        )
+        for index, duration in ((1, 4.0), (2, 4.0), (3, 4.0), (4, 3.0))
+    ]
+    data.update(overrides)
+    return data
+
+
+def test_generate_manifest_ja_es_asks_spanish_audience_fields() -> None:
+    client = _FakeOpenAIClient([json.dumps(ja_manifest_dict())])
+    manifest = director.generate_manifest(
+        "idea",
+        language="ja",
+        subtitle_language="es",
+        settings=make_settings(),
+        client=client,
+    )
+    assert manifest.language == "ja"
+    assert manifest.subtitle_language == "es"
+    user_prompt = client.chat.completions.calls[0]["messages"][1]["content"]
+    assert "Subtitle language: es" in user_prompt
+    assert "SPANISH" in user_prompt
+    assert "never Japanese, never kanji" in user_prompt
+
+
+def test_generate_manifest_en_reel_has_no_subtitle_directive() -> None:
+    client = _FakeOpenAIClient([json.dumps(make_manifest())])
+    director.generate_manifest("idea", settings=make_settings(), client=client)
+    user_prompt = client.chat.completions.calls[0]["messages"][1]["content"]
+    assert "Subtitle language" not in user_prompt
+
+
+# ---------------------------------------------------------------------------
+# Bloque 7: slug derivation from the idea
+# ---------------------------------------------------------------------------
+
+
+def test_slug_from_idea_caps_words_and_falls_back() -> None:
+    assert slug_from_idea("Pain destroys Konoha again") == "pain_destroys_konoha_again"
+    assert slug_from_idea("!!! ???") == "from_video"
+    assert slug_from_idea("", max_words=3) == "from_video"
+    assert slug_from_idea("one two three four five six", max_words=3) == "one_two_three"
+
+
+# ---------------------------------------------------------------------------
+# Bloque 7: fetch_source_video (local copy + yt-dlp, all mocked)
+# ---------------------------------------------------------------------------
+
+
+def _fake_tools_shutil(which_path: str | None) -> SimpleNamespace:
+    return SimpleNamespace(
+        which=lambda name: which_path,
+        copy2=real_shutil.copy2,
+        rmtree=real_shutil.rmtree,
+    )
+
+
+def test_fetch_source_video_copies_local_file(tmp_path: Path) -> None:
+    src = tmp_path / "source.mkv"
+    src.write_bytes(b"fake-video-bytes")
+    project = tmp_path / "proj"
+    dest = v2v.fetch_source_video(project, str(src))
+    assert dest == project / "00_source" / "source.mp4"
+    assert dest.read_bytes() == b"fake-video-bytes"
+
+
+def test_fetch_source_video_missing_local_raises(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError):
+        v2v.fetch_source_video(tmp_path / "proj", str(tmp_path / "nope.mp4"))
+
+
+def test_fetch_source_video_url_requires_yt_dlp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(v2v, "shutil", _fake_tools_shutil(None))
+    with pytest.raises(FileNotFoundError, match="yt-dlp"):
+        v2v.fetch_source_video(tmp_path / "proj", "https://example.com/v.mp4")
+
+
+def test_fetch_source_video_url_uses_yt_dlp_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commands: list[list[str]] = []
+
+    def fake_run(command: list[str], **kwargs: Any) -> Any:
+        commands.append(list(command))
+        Path(command[command.index("-o") + 1]).write_bytes(b"downloaded")
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr(v2v, "shutil", _fake_tools_shutil("/usr/bin/yt-dlp"))
+    monkeypatch.setattr(v2v, "subprocess", SimpleNamespace(run=fake_run))
+    project = tmp_path / "proj"
+    dest = v2v.fetch_source_video(project, "https://example.com/watch?v=1")
+    assert dest.is_file()
+    command = commands[0]
+    assert command[0] == "/usr/bin/yt-dlp"
+    assert v2v._YTDLP_FORMAT in command
+    assert command[command.index("--merge-output-format") + 1] == "mp4"
+    assert "--download-sections" not in command
+    assert "--force-keyframes-at-cuts" not in command
+    assert command[-1] == "https://example.com/watch?v=1"
+
+
+def test_fetch_source_video_url_section_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commands: list[list[str]] = []
+
+    def fake_run(command: list[str], **kwargs: Any) -> Any:
+        commands.append(list(command))
+        Path(command[command.index("-o") + 1]).write_bytes(b"downloaded")
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr(v2v, "shutil", _fake_tools_shutil("/usr/bin/yt-dlp"))
+    monkeypatch.setattr(v2v, "subprocess", SimpleNamespace(run=fake_run))
+    v2v.fetch_source_video(
+        tmp_path / "proj",
+        "https://example.com/watch?v=1",
+        start="00:01:30",
+        end="00:02:00",
+    )
+    command = commands[0]
+    assert command[command.index("--download-sections") + 1] == "*00:01:30-00:02:00"
+    assert "--force-keyframes-at-cuts" in command
+
+
+def test_fetch_source_video_yt_dlp_failure_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fake_run(command: list[str], **kwargs: Any) -> Any:
+        return SimpleNamespace(returncode=1, stderr="ERROR: boom")
+
+    monkeypatch.setattr(v2v, "shutil", _fake_tools_shutil("/usr/bin/yt-dlp"))
+    monkeypatch.setattr(v2v, "subprocess", SimpleNamespace(run=fake_run))
+    with pytest.raises(RuntimeError, match="yt-dlp failed"):
+        v2v.fetch_source_video(tmp_path / "proj", "https://example.com/v.mp4")
+
+
+# ---------------------------------------------------------------------------
+# Bloque 7: segmentation (boundary cleaning, exports, whisper temp wav)
+# ---------------------------------------------------------------------------
+
+
+def test_clean_boundaries_splits_long_span_without_cuts() -> None:
+    bounds = v2v._clean_boundaries([], 10.0, 1.6, 3.2, 14)
+    assert bounds == [(0.0, 2.5), (2.5, 5.0), (5.0, 7.5), (7.5, 10.0)]
+
+
+def test_clean_boundaries_merges_short_leading_segment() -> None:
+    bounds = v2v._clean_boundaries([0.5], 5.0, 1.6, 3.2, 14)
+    assert bounds == [(0.0, 2.5), (2.5, 5.0)]
+
+
+def test_clean_boundaries_folds_trailing_remainder_back() -> None:
+    bounds = v2v._clean_boundaries([4.7], 5.0, 1.6, 3.2, 14)
+    assert bounds == [(0.0, 2.5), (2.5, 5.0)]
+
+
+def test_clean_boundaries_caps_at_max_segments() -> None:
+    cuts = [2.0 * i for i in range(1, 12)]  # 11 cuts -> 12 raw segments
+    bounds = v2v._clean_boundaries(cuts, 25.0, 1.6, 3.2, 8)
+    assert len(bounds) == 8
+    assert bounds[0][0] == 0.0
+    assert bounds[-1][1] == 25.0
+
+
+def test_segment_source_video_exports_segments_and_frames(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "proj"
+    source_dir = project / "00_source"
+    source_dir.mkdir(parents=True)
+    (source_dir / "source.mp4").write_bytes(b"x")
+    monkeypatch.setattr(v2v, "_probe_duration", lambda p: 10.0)
+    monkeypatch.setattr(
+        v2v, "_detect_scene_cuts", lambda p, threshold, duration: [2.5, 5.0, 7.5]
+    )
+    monkeypatch.setattr(v2v, "_load_whisper", lambda settings: object())
+    exported: list[tuple[float, float]] = []
+    frames: list[tuple[str, float]] = []
+
+    def fake_export_segment(source: Path, dest: Path, start: float, length: float) -> None:
+        exported.append((start, length))
+        dest.write_bytes(b"seg")
+
+    def fake_export_frame(video: Path, dest: Path, at: float) -> None:
+        frames.append((video.name, at))
+        dest.write_bytes(b"frame")
+
+    monkeypatch.setattr(v2v, "_export_segment", fake_export_segment)
+    monkeypatch.setattr(v2v, "_export_frame", fake_export_frame)
+    monkeypatch.setattr(
+        v2v,
+        "_transcribe_segment",
+        lambda source, start, length, *, model: "hola mundo",
+    )
+
+    segments = v2v.segment_source_video(project)
+    assert len(segments) == 4
+    assert [segment["index"] for segment in segments] == [1, 2, 3, 4]
+    assert all(segment["duration_sec"] == 2.5 for segment in segments)
+    assert segments[0]["source_clip_path"] == "00_source/seg_01.mp4"
+    assert segments[3]["source_frame_path"] == "00_source/frame_04.png"
+    assert all(segment["transcript_hint"] == "hola mundo" for segment in segments)
+    assert exported == [(0.0, 2.5), (2.5, 2.5), (5.0, 2.5), (7.5, 2.5)]
+    # The representative frame lands at 35% into each segment.
+    assert frames[0][0] == "seg_01.mp4"
+    assert frames[0][1] == pytest.approx(0.875)
+    assert frames[3][1] == pytest.approx(8.375)
+    assert (source_dir / "seg_01.mp4").is_file()
+    assert (source_dir / "frame_04.png").is_file()
+
+
+def test_segment_source_video_requires_fetched_source(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError, match="fetch_source_video"):
+        v2v.segment_source_video(tmp_path / "proj")
+
+
+def test_export_segment_is_silent_16fps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    commands: list[list[str]] = []
+
+    def fake_run(command: list[str], **kwargs: Any) -> Any:
+        commands.append(list(command))
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr(v2v, "subprocess", SimpleNamespace(run=fake_run))
+    v2v._export_segment(Path("src.mp4"), Path("dest.mp4"), 1.5, 2.5)
+    command = commands[0]
+    assert command[0] == "ffmpeg"
+    # Bloque 7: the source audio NEVER reaches the segment (-an) and the
+    # export runs at Wan VACE's native 16 fps.
+    assert "-an" in command
+    assert command[command.index("-r") + 1] == "16"
+    assert command[command.index("-ss") + 1] == "1.500"
+    assert command[command.index("-t") + 1] == "2.500"
+    assert command[-1] == "dest.mp4"
+
+
+def test_transcribe_segment_deletes_temp_wav(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    commands: list[list[str]] = []
+
+    def fake_run(command: list[str], **kwargs: Any) -> Any:
+        commands.append(list(command))
+        Path(command[-1]).write_bytes(b"RIFFfake")
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr(v2v, "subprocess", SimpleNamespace(run=fake_run))
+
+    class _FakeModel:
+        def transcribe(self, path: str) -> tuple[Any, Any]:
+            assert Path(path).is_file()
+            return (
+                iter([SimpleNamespace(text="  hola mundo "), SimpleNamespace(text="que tal")]),
+                None,
+            )
+
+    hint = v2v._transcribe_segment(Path("src.mp4"), 0.0, 2.0, model=_FakeModel())
+    assert hint == "hola mundo que tal"
+    command = commands[0]
+    # The transcript hint wav is mono 16 kHz (whisper's native rate).
+    assert command[command.index("-ac") + 1] == "1"
+    assert command[command.index("-ar") + 1] == "16000"
+    wav = Path(command[-1])
+    assert not wav.exists()
+    assert not wav.parent.exists()
+
+
+# ---------------------------------------------------------------------------
+# Bloque 7: Wan VACE workflow patching (against the REAL workflow JSON)
+# ---------------------------------------------------------------------------
+
+
+def test_vace_frame_length_clamps_to_25_81() -> None:
+    assert comfy.vace_frame_length(2.5) == 41  # round(2.5*16)+1
+    assert comfy.vace_frame_length(0.5) == 25  # 9 frames -> clamped up
+    assert comfy.vace_frame_length(10.0) == 81  # 161 frames -> clamped down
+
+
+def test_patch_vace_workflow_fast_route_keeps_causvid_defaults() -> None:
+    original = comfy.load_workflow("wan_vace_v2v_api.json")
+    original_snapshot = json.dumps(original, sort_keys=True)
+    patched = comfy.patch_vace_workflow(
+        original,
+        video="seg_01.mp4",
+        image="frame_01.png",
+        motion_prompt="slow push-in on the face",
+        width=544,
+        height=960,
+        duration_sec=2.5,
+        seed=12345,
+        hq=False,
+    )
+    assert patched[_single(patched, "LoadVideo")]["inputs"]["file"] == "seg_01.mp4"
+    assert patched[_single(patched, "LoadImage")]["inputs"]["image"] == "frame_01.png"
+    vace = _single(patched, "WanVaceToVideo")
+    assert patched[vace]["inputs"]["width"] == 544
+    assert patched[vace]["inputs"]["height"] == 960
+    assert patched[vace]["inputs"]["length"] == 41
+    positive = comfy._link_target(patched[vace]["inputs"]["positive"])
+    assert positive is not None
+    assert patched[positive]["inputs"]["text"] == comfy.VACE_MOTION_PREFIX + "slow push-in on the face"
+    ksampler = _single(patched, "KSampler")
+    assert patched[ksampler]["inputs"]["seed"] == 12345
+    # Fast route: the workflow's own 4-step / CFG 1.0 CausVid defaults survive.
+    assert patched[ksampler]["inputs"]["steps"] == 4
+    assert patched[ksampler]["inputs"]["cfg"] == 1
+    lora = _single(patched, "LoraLoader")
+    # The fast route leaves the workflow's own CausVid strengths untouched.
+    assert patched[lora]["inputs"]["strength_model"] == original[lora]["inputs"]["strength_model"]
+    assert patched[lora]["inputs"]["strength_clip"] == original[lora]["inputs"]["strength_clip"]
+    # The loaded workflow is never mutated in place.
+    assert json.dumps(original, sort_keys=True) == original_snapshot
+
+
+def test_patch_vace_workflow_hq_disables_causvid_and_boosts_sampler() -> None:
+    patched = comfy.patch_vace_workflow(
+        comfy.load_workflow("wan_vace_v2v_api.json"),
+        video="seg.mp4",
+        image="frame.png",
+        motion_prompt="slow pan",
+        width=720,
+        height=1280,
+        duration_sec=6.0,
+        seed=777,
+        hq=True,
+    )
+    ksampler = _single(patched, "KSampler")
+    assert patched[ksampler]["inputs"]["steps"] == 20
+    assert patched[ksampler]["inputs"]["cfg"] == 6.0
+    assert patched[ksampler]["inputs"]["seed"] == 777
+    lora = _single(patched, "LoraLoader")
+    assert patched[lora]["inputs"]["strength_model"] == 0.0
+    assert patched[lora]["inputs"]["strength_clip"] == 0.0
+    vace = _single(patched, "WanVaceToVideo")
+    assert patched[vace]["inputs"]["length"] == 81  # 6s * 16 + 1 clamped to 81
+
+
+def test_resolve_vace_clip_size_aspect_and_hq() -> None:
+    manifest = ProjectManifest.model_validate(make_manifest())
+    assert comfy._resolve_vace_clip_size(manifest, None, None, False) == (544, 960)
+    assert comfy._resolve_vace_clip_size(manifest, None, None, True) == (720, 1280)
+    wide = ProjectManifest.model_validate(make_manifest(aspect_ratio="16:9"))
+    assert comfy._resolve_vace_clip_size(wide, None, None, False) == (960, 544)
+    assert comfy._resolve_vace_clip_size(wide, None, None, True) == (1280, 720)
+    # Explicit sizes always win.
+    assert comfy._resolve_vace_clip_size(manifest, 100, 200, True) == (100, 200)
+
+
+# ---------------------------------------------------------------------------
+# Bloque 7: v2v keyframe rendering (Qwen Edit over the source frame)
+# ---------------------------------------------------------------------------
+
+
+def test_render_images_v2v_uses_source_frame_and_portrait(tmp_path: Path) -> None:
+    project = tmp_path / "proj"
+    (project / "00_source").mkdir(parents=True)
+    (project / "00_source" / "frame_01.png").write_bytes(png_bytes())
+    (project / "00_refs").mkdir()
+    (project / "00_refs" / "pain_real.png").write_bytes(png_bytes())
+
+    data = make_manifest(
+        v2v_mode=True,
+        scenes=[
+            make_scene(
+                scene_id=1,
+                duration_sec=4.0,
+                character_refs=["pain"],
+                source_frame_path="00_source/frame_01.png",
+                image_prompt="THIS PROMPT MUST NOT BE USED in v2v mode",
+            ),
+            make_scene(scene_id=2, duration_sec=4.0),
+            make_scene(scene_id=3, duration_sec=4.0),
+            make_scene(scene_id=4, duration_sec=3.0),
+        ],
+    )
+    manifest = ProjectManifest.model_validate(data)
+    settings = make_settings(comfyui_url=DEAD_COMFYUI_URL)
+    client, state = make_comfy_mock(view_content=png_bytes())
+    results = comfy.render_images(
+        project, manifest, settings=settings, client=client, scene=1
+    )
+    assert [result.status for result in results] == ["rendered"]
+    # Source frame first (picture 1), cast portrait second (picture 2).
+    assert state["uploads"] == 2
+    assert state["prompts"] == 1
+    workflow = state["workflows"][0]
+    load_images = comfy.find_nodes_by_class(workflow, "LoadImage")
+    images = sorted(workflow[node]["inputs"]["image"] for node in load_images)
+    assert images == ["upload_1.png", "upload_2.png"]
+    positive, negative = comfy.qwen_text_encode_nodes(workflow)
+    text = workflow[positive]["inputs"]["prompt"]
+    assert (
+        "Transform picture 1 into an ultra-photorealistic 35mm live-action movie frame"
+        in text
+    )
+    assert "Picture 2 shows the live-action performer" in text
+    assert "THIS PROMPT MUST NOT BE USED" not in text
+    # Picture 2 is the cast portrait (the second upload), so picture 1 — the
+    # primary LoadImage feeding FluxKontextImageScale — is the source frame.
+    picture2 = workflow[positive]["inputs"]["image2"]
+    assert workflow[picture2[0]]["inputs"]["image"] == "upload_2.png"
+    # Empty negative on the image-edit path (never erase cast details).
+    assert workflow[negative]["inputs"]["prompt"] == ""
+    assert (project / "01_images" / "scene_01.png").is_file()
+    persisted = json.loads((project / "manifest.json").read_text(encoding="utf-8"))
+    assert persisted["scenes"][0]["image_status"] == "rendered"
+    assert persisted["scenes"][0]["seed"] is not None
+
+
+def test_render_images_ignores_source_frame_outside_v2v_mode(tmp_path: Path) -> None:
+    """The v2v branch is gated by ``manifest.v2v_mode``: with the flag off, a
+    source frame on disk must NOT hijack the character-reference route."""
+    project = tmp_path / "proj"
+    (project / "00_source").mkdir(parents=True)
+    (project / "00_source" / "frame_01.png").write_bytes(png_bytes())
+    (project / "00_refs").mkdir()  # no pain reference on disk
+    data = make_manifest(
+        v2v_mode=False,
+        scenes=[
+            make_scene(
+                scene_id=1,
+                duration_sec=4.0,
+                character_refs=["pain"],
+                source_frame_path="00_source/frame_01.png",
+            ),
+            make_scene(scene_id=2, duration_sec=4.0),
+            make_scene(scene_id=3, duration_sec=4.0),
+            make_scene(scene_id=4, duration_sec=3.0),
+        ],
+    )
+    manifest = ProjectManifest.model_validate(data)
+    client, state = make_comfy_mock(view_content=png_bytes())
+    results = comfy.render_images(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+    )
+    assert [result.status for result in results] == ["failed"]
+    assert state["uploads"] == 0
+    assert "no reference image" in results[0].detail
+
+
+# ---------------------------------------------------------------------------
+# Bloque 7: v2v clip rendering (Wan VACE over the source segment)
+# ---------------------------------------------------------------------------
+
+
+def test_render_clips_v2v_routes_through_wan_vace(tmp_path: Path) -> None:
+    project = tmp_path / "proj"
+    (project / "00_source").mkdir(parents=True)
+    (project / "00_source" / "seg_01.mp4").write_bytes(b"seg")
+    (project / "01_images").mkdir(parents=True)
+    (project / "01_images" / "scene_01.png").write_bytes(png_bytes())
+    data = make_manifest(
+        v2v_mode=True,
+        scenes=[
+            make_scene(
+                scene_id=1,
+                duration_sec=2.5,
+                image_path="01_images/scene_01.png",
+                source_clip_path="00_source/seg_01.mp4",
+            ),
+            make_scene(scene_id=2, duration_sec=4.5),
+            make_scene(scene_id=3, duration_sec=4.5),
+            make_scene(scene_id=4, duration_sec=3.5),
+        ],
+    )
+    manifest = ProjectManifest.model_validate(data)
+    client, state = make_comfy_mock(
+        view_content=b"mp4-bytes", save_key="videos", save_node="114"
+    )
+    results = comfy.render_clips(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+    )
+    assert [result.status for result in results] == ["rendered"]
+    assert "(vace)" in results[0].detail
+    # Segment first (LoadVideo), keyframe second (reference_image).
+    assert state["uploads"] == 2
+    workflow = state["workflows"][0]
+    vace = _single(workflow, "WanVaceToVideo")
+    assert workflow[vace]["inputs"]["width"] == 544
+    assert workflow[vace]["inputs"]["height"] == 960
+    assert workflow[vace]["inputs"]["length"] == 41
+    load_video = _single(workflow, "LoadVideo")
+    assert workflow[load_video]["inputs"]["file"] == "upload_1.png"
+    assert (project / "02_clips" / "scene_01.mp4").is_file()
+    persisted = json.loads((project / "manifest.json").read_text(encoding="utf-8"))
+    assert persisted["scenes"][0]["clip_status"] == "rendered"
+    assert persisted["scenes"][0]["clip_path"] == "02_clips/scene_01.mp4"
+
+
+def test_render_clips_falls_back_to_i2v_without_segment(tmp_path: Path) -> None:
+    """v2v_mode without a source segment on disk keeps the Wan 2.2 I2V route."""
+    project = tmp_path / "proj"
+    (project / "01_images").mkdir(parents=True)
+    (project / "01_images" / "scene_01.png").write_bytes(png_bytes())
+    data = make_manifest(
+        v2v_mode=True,
+        scenes=[
+            make_scene(
+                scene_id=1,
+                duration_sec=2.5,
+                image_path="01_images/scene_01.png",
+                source_clip_path="00_source/seg_missing.mp4",
+            ),
+            make_scene(scene_id=2, duration_sec=4.5),
+            make_scene(scene_id=3, duration_sec=4.5),
+            make_scene(scene_id=4, duration_sec=3.5),
+        ],
+    )
+    manifest = ProjectManifest.model_validate(data)
+    client, state = make_comfy_mock(view_content=b"mp4-bytes")
+    results = comfy.render_clips(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+    )
+    assert [result.status for result in results] == ["rendered"]
+    assert "(vace)" not in results[0].detail
+    assert state["uploads"] == 1  # keyframe only
+    workflow = state["workflows"][0]
+    assert comfy.find_nodes_by_class(workflow, "WanVaceToVideo") == []
+
+
+# ---------------------------------------------------------------------------
+# Bloque 7: the v2v Director (segments -> v2v_mode manifest)
+# ---------------------------------------------------------------------------
+
+
+def _segments(count: int = 6, duration: float = 2.5) -> list[dict[str, Any]]:
+    return [
+        {
+            "index": index,
+            "duration_sec": duration,
+            "source_clip_path": f"00_source/seg_{index:02d}.mp4",
+            "source_frame_path": f"00_source/frame_{index:02d}.png",
+            "transcript_hint": f"hint {index}",
+        }
+        for index in range(1, count + 1)
+    ]
+
+
+def _v2v_scene_payload(index: int) -> dict[str, Any]:
+    return {
+        "narration_text": "pain ga kaeru.",
+        "subtitle_text": "El dolor regresa.",
+        "image_prompt": (
+            "Photorealistic 35mm live-action frame of Pain hovering over Konoha, "
+            "gritty chiaroscuro lighting, detailed skin texture"
+        ),
+        "motion_prompt": "slow push-in over the source composition",
+        "camera_movement": "push_in",
+        "sfx_cue": "wind, distant debris",
+        "voice_instruct": "raspy old villain voice" if index == 1 else None,
+    }
+
+
+def _v2v_llm_payload(scene_count: int) -> dict[str, Any]:
+    data = make_manifest(
+        language="ja",
+        subtitle_language="es",
+        scenes=[_v2v_scene_payload(index) for index in range(1, scene_count + 1)],
+    )
+    return data
+
+
+def test_generate_v2v_manifest_stamps_mechanical_fields() -> None:
+    segments = _segments(6)
+    client = _FakeOpenAIClient([json.dumps(_v2v_llm_payload(6))])
+    manifest = director.generate_v2v_manifest(
+        "Pain returns to Konoha",
+        segments,
+        language="ja",
+        slug="pain_v2v",
+        source_video_path="00_source/source.mp4",
+        settings=make_settings(),
+        client=client,
+        subtitle_language="es",
+    )
+    assert manifest.v2v_mode is True
+    assert manifest.language == "ja"
+    assert manifest.subtitle_language == "es"
+    assert manifest.source_video_path == "00_source/source.mp4"
+    assert len(manifest.scenes) == 6
+    for index, (scene, segment) in enumerate(zip(manifest.scenes, segments), start=1):
+        assert scene.scene_id == index
+        assert scene.duration_sec == segment["duration_sec"]
+        assert scene.source_clip_path == segment["source_clip_path"]
+        assert scene.source_frame_path == segment["source_frame_path"]
+    # Creative fields pass through, including the per-scene voice.
+    assert manifest.scenes[0].voice_instruct == "raspy old villain voice"
+    assert manifest.scenes[1].voice_instruct is None
+    assert manifest.scenes[0].subtitle_text == "El dolor regresa."
+    user_prompt = client.chat.completions.calls[0]["messages"][1]["content"]
+    assert "You MUST write exactly 6 scenes" in user_prompt
+    assert 'hint 1' in user_prompt
+    assert "Subtitle language: es" in user_prompt
+
+
+def test_generate_v2v_manifest_rejects_empty_segments() -> None:
+    with pytest.raises(director.DirectorError, match="at least one source segment"):
+        director.generate_v2v_manifest("idea", [])
+
+
+def test_generate_v2v_manifest_rejects_out_of_range_total() -> None:
+    segments = _segments(4, duration=3.0)  # 12s total: below the 15s floor
+    with pytest.raises(director.DirectorError, match="15-95s"):
+        director.generate_v2v_manifest("idea", segments, settings=make_settings())
+
+
+def test_generate_v2v_manifest_rejects_scene_count_mismatch() -> None:
+    client = _FakeOpenAIClient([json.dumps(_v2v_llm_payload(4))])
+    with pytest.raises(director.DirectorError):
+        director.generate_v2v_manifest(
+            "idea", _segments(6), settings=make_settings(), client=client
+        )
+
+
+# ---------------------------------------------------------------------------
+# Bloque 7: CLI (from-video + --subtitle-lang)
+# ---------------------------------------------------------------------------
+
+
+def _v2v_manifest_stub() -> ProjectManifest:
+    data = make_manifest(
+        project_id="llm_suggested_slug",
+        language="ja",
+        subtitle_language="es",
+        v2v_mode=True,
+        source_video_path="00_source/source.mp4",
+        scenes=[
+            make_scene(
+                scene_id=1,
+                duration_sec=4.0,
+                subtitle_text="El dolor regresa.",
+                source_clip_path="00_source/seg_01.mp4",
+                source_frame_path="00_source/frame_01.png",
+            ),
+            make_scene(
+                scene_id=2,
+                duration_sec=4.0,
+                subtitle_text="Otra vez.",
+                source_clip_path="00_source/seg_02.mp4",
+                source_frame_path="00_source/frame_02.png",
+            ),
+            make_scene(
+                scene_id=3,
+                duration_sec=4.0,
+                subtitle_text="Nada termina.",
+                source_clip_path="00_source/seg_03.mp4",
+                source_frame_path="00_source/frame_03.png",
+            ),
+            make_scene(
+                scene_id=4,
+                duration_sec=4.0,
+                subtitle_text="El ciclo sigue.",
+                source_clip_path="00_source/seg_04.mp4",
+                source_frame_path="00_source/frame_04.png",
+            ),
+        ],
+    )
+    return ProjectManifest.model_validate(data)
+
+
+def _two_segments() -> list[dict[str, Any]]:
+    return _segments(2)
+
+
+def test_cli_help_lists_from_video_and_subtitle_lang() -> None:
+    from typer.testing import CliRunner
+
+    runner = CliRunner()
+    top = runner.invoke(cli.app, ["--help"])
+    assert top.exit_code == 0
+    assert "from-video" in top.output
+    new_help = runner.invoke(cli.app, ["new", "--help"])
+    assert "--subtitle-lang" in new_help.output
+    from_help = runner.invoke(cli.app, ["from-video", "--help"])
+    assert from_help.exit_code == 0
+    for flag in (
+        "--idea",
+        "--slug",
+        "--start",
+        "--end",
+        "--lang",
+        "--subtitle-lang",
+        "--aspect",
+        "--style",
+    ):
+        assert flag in from_help.output
+
+
+def test_cli_from_video_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    fetched: list[tuple[Path, str]] = []
+    monkeypatch.setattr(cli, "get_settings", lambda: make_settings(projects_dir=projects))
+    monkeypatch.setattr(
+        cli,
+        "fetch_source_video",
+        lambda project_dir, source, *, start=None, end=None: (
+            fetched.append((project_dir, source))
+            or (project_dir / "00_source" / "source.mp4")
+        ),
+    )
+    monkeypatch.setattr(cli, "segment_source_video", lambda project_dir: _two_segments())
+    monkeypatch.setattr(
+        cli, "generate_v2v_manifest", lambda *args, **kwargs: _v2v_manifest_stub()
+    )
+    result = CliRunner().invoke(
+        cli.app,
+        ["from-video", "/videos/source.mp4", "--idea", "Pain returns to Konoha", "--subtitle-lang", "es"],
+    )
+    assert result.exit_code == 0, result.output
+    project_dir = projects / "pain_returns_to_konoha"
+    # The source dir is pre-created and fetch receives it.
+    assert fetched == [(project_dir, "/videos/source.mp4")]
+    assert (project_dir / "00_source").is_dir()
+    manifest = json.loads((project_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["project_id"] == "pain_returns_to_konoha"
+    assert manifest["v2v_mode"] is True
+    assert manifest["subtitle_language"] == "es"
+    assert len(manifest["scenes"]) == 4
+
+
+def test_cli_from_video_refuses_existing_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+
+    projects = tmp_path / "projects"
+    existing = projects / "pain_returns_to_konoha"
+    existing.mkdir(parents=True)
+    (existing / "manifest.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(cli, "get_settings", lambda: make_settings(projects_dir=projects))
+    result = CliRunner().invoke(
+        cli.app, ["from-video", "/videos/source.mp4", "--idea", "Pain returns to Konoha"]
+    )
+    assert result.exit_code == 1
+    assert "already exists" in result.output
+
+
+# ---------------------------------------------------------------------------
+# Bloque 7: MCP (create_from_video + create_episode subtitle_lang)
+# ---------------------------------------------------------------------------
+
+
+def test_mcp_registers_create_from_video() -> None:
+    from studio import mcp_server
+
+    tools = asyncio.run(mcp_server.server.list_tools())
+    names = {tool.name for tool in tools}
+    assert "create_from_video" in names
+    assert "create_episode" in names
+
+
+def test_mcp_create_episode_validates_subtitle_lang() -> None:
+    from studio import mcp_server
+
+    with pytest.raises(ValueError, match="subtitle_lang"):
+        mcp_server.create_episode("idea", subtitle_lang="fr")
+
+
+def test_mcp_create_from_video_validates_inputs() -> None:
+    from studio import mcp_server
+
+    with pytest.raises(ValueError, match="lang"):
+        mcp_server.create_from_video("src.mp4", "idea", lang="fr")
+    with pytest.raises(ValueError, match="subtitle_lang"):
+        mcp_server.create_from_video("src.mp4", "idea", subtitle_lang="de")
+    with pytest.raises(ValueError, match="aspect"):
+        mcp_server.create_from_video("src.mp4", "idea", aspect="4:3")
+    with pytest.raises(ValueError, match="style"):
+        mcp_server.create_from_video("src.mp4", "idea", style="docu")
+
+
+def test_mcp_create_from_video_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from studio import mcp_server
+
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    monkeypatch.setattr(
+        mcp_server, "get_settings", lambda: make_settings(projects_dir=projects)
+    )
+    monkeypatch.setattr(
+        mcp_server,
+        "fetch_source_video",
+        lambda project_dir, source, *, start=None, end=None: (
+            project_dir / "00_source" / "source.mp4"
+        ),
+    )
+    monkeypatch.setattr(
+        mcp_server, "segment_source_video", lambda project_dir: _two_segments()
+    )
+    monkeypatch.setattr(
+        mcp_server, "generate_v2v_manifest", lambda *args, **kwargs: _v2v_manifest_stub()
+    )
+    result = mcp_server.create_from_video(
+        "/videos/source.mp4", "Pain returns to Konoha", subtitle_lang="es"
+    )
+    assert result["project_id"] == "pain_returns_to_konoha"
+    assert result["v2v_mode"] is True
+    assert result["segment_count"] == 2
+    assert result["scene_count"] == 4
+    manifest_path = projects / "pain_returns_to_konoha" / "manifest.json"
+    assert manifest_path.is_file()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["v2v_mode"] is True
+    assert manifest["subtitle_language"] == "es"

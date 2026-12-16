@@ -1,0 +1,343 @@
+"""Bloque 7: source-video ingestion for the Wan VACE video-to-video route.
+
+:func:`fetch_source_video` brings a source clip into the project (local file
+copy, or ``yt-dlp`` download with an optional time section), and
+:func:`segment_source_video` cuts it into clean per-scene segments with ffmpeg:
+scene-change detection (``gt(scene,T)``), in-bounds cleaning
+(``min_seg_sec``-``max_seg_sec``), silent 16 fps exports
+(``00_source/seg_XX.mp4``), a representative frame at 35% of each segment
+(``00_source/frame_XX.png``) and a faster-whisper transcript hint per segment
+from a temporary mono 16 kHz wav that is deleted immediately after
+transcription. The original audio is used for transcript hints ONLY: segments
+are exported with ``-an`` and the source audio never reaches the final video.
+"""
+
+from __future__ import annotations
+
+import itertools
+import json
+import math
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from studio.config import Settings
+
+#: Project subdirectory that holds the source video, segments and frames.
+SOURCE_SUBDIR = "00_source"
+#: Segments are exported at 16 fps (Wan VACE's native rate); max_seg_sec 3.2
+#: keeps every segment under ~55 frames.
+SEGMENT_FPS = 16
+#: The representative frame is taken at 35% into each segment.
+_FRAME_AT_RATIO = 0.35
+_URL_RE = re.compile(r"^https?://", re.IGNORECASE)
+#: yt-dlp format selection: <=1080p mp4 with m4a audio, plain mp4 fallback.
+_YTDLP_FORMAT = "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
+
+
+def fetch_source_video(
+    project_dir: Path,
+    source: str,
+    *,
+    start: str | None = None,
+    end: str | None = None,
+) -> Path:
+    """Copy or download ``source`` into ``<project_dir>/00_source/source.mp4``.
+
+    Local paths are copied with :func:`shutil.copy2`; ``http(s)`` URLs go
+    through the ``yt-dlp`` system binary (mp4 mux, <=1080p) and, when
+    ``start``/``end`` are given, only that section is fetched with keyframes
+    forced at the cuts. The original audio is kept for in-memory transcript
+    hints only — segments are exported silent and the source audio never
+    reaches the final video.
+    """
+    project_dir = Path(project_dir)
+    source_dir = project_dir / SOURCE_SUBDIR
+    source_dir.mkdir(parents=True, exist_ok=True)
+    dest = source_dir / "source.mp4"
+    source = source.strip()
+    if _URL_RE.match(source):
+        yt_dlp = shutil.which("yt-dlp")
+        if yt_dlp is None:
+            raise FileNotFoundError(
+                "yt-dlp is required to download http(s) sources — install it "
+                "(pip install yt-dlp) or pass a local file path instead"
+            )
+        command = [
+            yt_dlp,
+            "-f",
+            _YTDLP_FORMAT,
+            "--merge-output-format",
+            "mp4",
+            "-o",
+            str(dest),
+        ]
+        if start is not None or end is not None:
+            command += [
+                "--download-sections",
+                f"*{start or ''}-{end or ''}",
+                "--force-keyframes-at-cuts",
+            ]
+        command.append(source)
+        result = subprocess.run(command, capture_output=True, text=True, check=False)
+        if result.returncode != 0:
+            raise RuntimeError(f"yt-dlp failed: {result.stderr.strip()[-2000:]}")
+    else:
+        src = Path(source).expanduser()
+        if not src.is_file():
+            raise FileNotFoundError(f"source video not found: {src}")
+        shutil.copy2(src, dest)
+    if not dest.is_file():
+        raise RuntimeError(f"fetch_source_video produced no file at {dest}")
+    return dest
+
+
+def _run_tool(command: list[str], what: str) -> str:
+    """Run an ffmpeg/ffprobe command; return stderr on failure diagnostics."""
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(f"{what} failed: {result.stderr.strip()[-2000:]}")
+    return result.stderr
+
+
+def _probe_duration(source: Path) -> float:
+    """Duration in seconds via ffprobe (format container duration)."""
+    command = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "json",
+        str(source),
+    ]
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(f"ffprobe failed: {result.stderr.strip()[-2000:]}")
+    try:
+        return float(json.loads(result.stdout)["format"]["duration"])
+    except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError(f"ffprobe returned no duration for {source}") from exc
+
+
+def _detect_scene_cuts(source: Path, threshold: float, duration: float) -> list[float]:
+    """Scene-change timestamps via ffmpeg's ``select='gt(scene,T)',showinfo``."""
+    command = [
+        "ffmpeg",
+        "-i",
+        str(source),
+        "-vf",
+        f"select='gt(scene,{threshold})',showinfo",
+        "-f",
+        "null",
+        "-",
+    ]
+    stderr = _run_tool(command, "ffmpeg scene detection")
+    found = [float(match) for match in re.findall(r"pts_time:([0-9]+\.?[0-9]*)", stderr)]
+    # Drop edge hits: a cut within 0.3s of either end produces useless slivers.
+    return sorted({t for t in found if 0.3 < t < duration - 0.2})
+
+
+def _clean_boundaries(
+    cuts: list[float],
+    duration: float,
+    min_seg_sec: float,
+    max_seg_sec: float,
+    max_segments: int,
+) -> list[tuple[float, float]]:
+    """Turn raw cut points into clean ``(start, stop)`` segment bounds.
+
+    Short segments merge forward (a trailing remainder merges backward), long
+    segments split evenly, and when more than ``max_segments`` survive, an even
+    stride keeps a representative spread across the whole source.
+    """
+    bounds = sorted({0.0, duration, *[t for t in cuts if 0.0 < t < duration]})
+    raw = [(a, b) for a, b in itertools.pairwise(bounds) if b - a > 1e-3]
+    if not raw:
+        return [(0.0, duration)] if duration > 0 else []
+    # Merge segments shorter than min_seg_sec forward into the next one.
+    merged: list[tuple[float, float]] = []
+    start: float | None = None
+    for a, b in raw:
+        if start is None:
+            start = a
+        if b - start >= min_seg_sec:
+            merged.append((start, b))
+            start = None
+    if start is not None:
+        # Trailing remainder: extend the previous segment (or keep it alone).
+        if merged:
+            merged[-1] = (merged[-1][0], duration)
+        else:
+            merged.append((0.0, duration))
+    # Split segments longer than max_seg_sec into equal parts.
+    cleaned: list[tuple[float, float]] = []
+    for a, b in merged:
+        length = b - a
+        if length <= max_seg_sec:
+            cleaned.append((a, b))
+            continue
+        parts = math.ceil(length / max_seg_sec)
+        step = length / parts
+        for i in range(parts):
+            cleaned.append((a + i * step, a + (i + 1) * step))
+    # Cap at max_segments with an even stride across the source.
+    if max_segments > 0 and len(cleaned) > max_segments:
+        stride = len(cleaned) / max_segments
+        cleaned = sorted(
+            {cleaned[min(int(i * stride), len(cleaned) - 1)] for i in range(max_segments)}
+        )
+        # Keep full source coverage: the last kept segment reaches the end.
+        cleaned[-1] = (cleaned[-1][0], duration)
+    return cleaned
+
+
+def _export_segment(source: Path, dest: Path, start: float, length: float) -> None:
+    """Silent 16 fps re-encode of one source window (``-an``: no source audio)."""
+    command = [
+        "ffmpeg",
+        "-y",
+        "-ss",
+        f"{start:.3f}",
+        "-t",
+        f"{length:.3f}",
+        "-i",
+        str(source),
+        "-an",
+        "-r",
+        str(SEGMENT_FPS),
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "20",
+        "-pix_fmt",
+        "yuv420p",
+        str(dest),
+    ]
+    _run_tool(command, "ffmpeg segment export")
+
+
+def _export_frame(video: Path, dest: Path, at: float) -> None:
+    """Single representative frame at ``at`` seconds from ``video``."""
+    command = [
+        "ffmpeg",
+        "-y",
+        "-ss",
+        f"{at:.3f}",
+        "-i",
+        str(video),
+        "-frames:v",
+        "1",
+        str(dest),
+    ]
+    _run_tool(command, "ffmpeg frame export")
+
+
+def _load_whisper(settings: Settings) -> Any:
+    """Load faster-whisper once for the whole segmentation pass."""
+    from faster_whisper import WhisperModel  # lazy: heavy import, v2v path only
+
+    return WhisperModel(
+        settings.whisper_model,
+        device=settings.whisper_device,
+        compute_type="int8",
+    )
+
+
+def _transcribe_segment(
+    source: Path,
+    start: float,
+    length: float,
+    *,
+    model: Any,
+) -> str:
+    """Transcript hint for one source window (temporary wav, deleted at once)."""
+    temp_dir = Path(tempfile.mkdtemp(prefix="studio_v2v_"))
+    wav_path = temp_dir / "hint.wav"
+    try:
+        command = [
+            "ffmpeg",
+            "-y",
+            "-ss",
+            f"{start:.3f}",
+            "-t",
+            f"{length:.3f}",
+            "-i",
+            str(source),
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            str(wav_path),
+        ]
+        _run_tool(command, "ffmpeg transcript wav export")
+        segments, _info = model.transcribe(str(wav_path))
+        return " ".join(segment.text.strip() for segment in segments).strip()
+    finally:
+        wav_path.unlink(missing_ok=True)
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def segment_source_video(
+    project_dir: Path,
+    *,
+    min_seg_sec: float = 1.6,
+    max_seg_sec: float = 3.2,
+    scene_threshold: float = 0.28,
+    max_segments: int = 14,
+    settings: Settings | None = None,
+) -> list[dict[str, Any]]:
+    """Cut ``00_source/source.mp4`` into per-scene v2v segments.
+
+    Detects scene changes with ffmpeg, cleans the cuts into
+    ``[min_seg_sec, max_seg_sec]`` segments capped at ``max_segments`` (even
+    stride), then for each segment exports a silent 16 fps ``seg_XX.mp4``
+    (never more than ~55 frames), a representative ``frame_XX.png`` at 35% and
+    a faster-whisper ``transcript_hint`` from a temporary mono 16 kHz wav that
+    is deleted immediately after transcription.
+
+    Returns one dict per segment: ``index``, ``duration_sec``,
+    ``source_clip_path``, ``source_frame_path``, ``transcript_hint`` — the
+    paths are project-relative, ready to stamp onto manifest scenes.
+    """
+    from studio.config import get_settings
+
+    project_dir = Path(project_dir)
+    source = project_dir / SOURCE_SUBDIR / "source.mp4"
+    if not source.is_file():
+        raise FileNotFoundError(
+            f"no source video at {source} — run fetch_source_video first"
+        )
+    settings = settings or get_settings()
+    duration = _probe_duration(source)
+    cuts = _detect_scene_cuts(source, scene_threshold, duration)
+    bounds = _clean_boundaries(cuts, duration, min_seg_sec, max_seg_sec, max_segments)
+    if not bounds:
+        raise RuntimeError(f"source video at {source} has no usable duration")
+    model = _load_whisper(settings)
+    out_dir = project_dir / SOURCE_SUBDIR
+    segments: list[dict[str, Any]] = []
+    for index, (start, stop) in enumerate(bounds, start=1):
+        length = stop - start
+        seg_path = out_dir / f"seg_{index:02d}.mp4"
+        frame_path = out_dir / f"frame_{index:02d}.png"
+        _export_segment(source, seg_path, start, length)
+        _export_frame(seg_path, frame_path, start + _FRAME_AT_RATIO * length)
+        hint = _transcribe_segment(source, start, length, model=model)
+        segments.append(
+            {
+                "index": index,
+                "duration_sec": round(length, 3),
+                "source_clip_path": f"{SOURCE_SUBDIR}/seg_{index:02d}.mp4",
+                "source_frame_path": f"{SOURCE_SUBDIR}/frame_{index:02d}.png",
+                "transcript_hint": hint,
+            }
+        )
+    return segments

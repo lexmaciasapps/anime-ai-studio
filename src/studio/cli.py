@@ -19,13 +19,15 @@ from studio.config import get_settings
 from studio.director import (
     DirectorError,
     generate_manifest,
+    generate_v2v_manifest,
     revise_scenes,
     scaffold_project_dir,
 )
 from studio.refs import ensure_character_refs
-from studio.schemas import AssetStatus, ProjectManifest, slugify_name
+from studio.schemas import AssetStatus, ProjectManifest, slug_from_idea, slugify_name
 from studio.subtitles import render_subtitles
 from studio.tts import render_audio
+from studio.v2v import SOURCE_SUBDIR, fetch_source_video, segment_source_video
 
 app = typer.Typer(
     help="anime-ai-studio: local agentic pipeline for 9:16 dark-fantasy reels.",
@@ -137,7 +139,8 @@ def new(
             "--lang",
             help=(
                 "Reel language for narration, caption, hook and CTA ('ja' = Japanese "
-                "narration with English subtitle_text per scene)."
+                "narration with subtitle_text per scene; pick the subtitle language "
+                "with --subtitle-lang)."
             ),
         ),
     ] = "en",
@@ -166,6 +169,16 @@ def new(
             help="Reel aspect ratio: '9:16' vertical (default) or '16:9' widescreen.",
         ),
     ] = "9:16",
+    subtitle_lang: Annotated[
+        Literal["en", "es"] | None,
+        typer.Option(
+            "--subtitle-lang",
+            help=(
+                "Subtitle language for 'ja' reels: 'en' or 'es' (all audience-facing "
+                "text in that language). Ignored for en/es reels."
+            ),
+        ),
+    ] = None,
     no_think: Annotated[
         bool,
         typer.Option(
@@ -193,6 +206,7 @@ def new(
             thinking=None if not no_think else False,
             style_mode=style,
             aspect_ratio=aspect,
+            subtitle_language=subtitle_lang,
         )
     except DirectorError as exc:
         console.print(f"[red]Director failed:[/red] {escape(str(exc))}")
@@ -204,6 +218,137 @@ def new(
         console.print(f"[red]{escape(str(exc))}[/red]")
         raise typer.Exit(code=1) from exc
 
+    _print_summary(manifest, project_dir)
+    _print_scenes_table(manifest)
+    console.print(f"[green]Project created:[/green] {project_dir}")
+
+
+@app.command()
+def from_video(
+    source: Annotated[
+        str,
+        typer.Argument(help="Source video: local file path or http(s) URL (yt-dlp)."),
+    ],
+    idea: Annotated[
+        str,
+        typer.Option("--idea", help="Creative idea for the live-action adaptation."),
+    ],
+    slug: Annotated[
+        str | None,
+        typer.Option("--slug", help="Optional project slug ([a-z0-9_]+)."),
+    ] = None,
+    start: Annotated[
+        str | None,
+        typer.Option(
+            "--start",
+            help="Source section start (e.g. '00:01:30' or seconds; URLs only).",
+        ),
+    ] = None,
+    end: Annotated[
+        str | None,
+        typer.Option(
+            "--end",
+            help="Source section end (e.g. '00:02:00' or seconds; URLs only).",
+        ),
+    ] = None,
+    lang: Annotated[
+        Literal["en", "es", "ja"],
+        typer.Option(
+            "--lang",
+            help="Narration language for the adaptation (default 'ja').",
+        ),
+    ] = "ja",
+    subtitle_lang: Annotated[
+        Literal["en", "es"] | None,
+        typer.Option(
+            "--subtitle-lang",
+            help=(
+                "Subtitle language for 'ja' reels: 'en' or 'es' (all audience-facing "
+                "text in that language). Ignored for en/es reels."
+            ),
+        ),
+    ] = None,
+    aspect: Annotated[
+        Literal["9:16", "16:9"],
+        typer.Option(
+            "--aspect",
+            help="Reel aspect ratio: '9:16' vertical (default) or '16:9' widescreen.",
+        ),
+    ] = "9:16",
+    style: Annotated[
+        Literal["story", "trailer"],
+        typer.Option(
+            "--style",
+            help=(
+                "Director style mode: 'story' (default narrated reel) or 'trailer' "
+                "(35mm action-driven cuts with sparse iconic dialogue)."
+            ),
+        ),
+    ] = "story",
+    no_think: Annotated[
+        bool,
+        typer.Option(
+            "--no-think",
+            help="Disable Qwen4 thinking mode (faster JSON-only replies).",
+        ),
+    ] = False,
+) -> None:
+    """Adapt an existing video into a new episode (Bloque 7: Wan VACE v2v).
+
+    Fetches the source into ``00_source/`` (local copy or yt-dlp), segments it
+    into clean 16 fps clips with scene-cut detection and whisper transcript
+    hints, runs the v2v Director (one scene per segment) and scaffolds the
+    project. Renders then go through the normal stages: ``studio cast`` ->
+    ``studio render`` (Qwen Edit keyframes + Wan VACE clips).
+    """
+    settings = get_settings()
+    project_slug = slug or slug_from_idea(idea)
+    project_dir = settings.projects_dir / project_slug
+    if (project_dir / "manifest.json").exists():
+        console.print(
+            f"[red]Project already exists: {project_dir}[/red] — pick another --slug"
+        )
+        raise typer.Exit(code=1)
+    console.print(
+        Panel(
+            f"LLM: [bold]{escape(settings.llm_model)}[/bold] @ {escape(settings.llm_base_url)}\n"
+            f"Source: {escape(source)}\nIdea: {escape(idea)}",
+            title="studio from-video",
+            expand=False,
+        )
+    )
+    # The source dir exists before the Director runs: fetch/segment write into
+    # it, and scaffold_project_dir completes the project afterwards.
+    (project_dir / SOURCE_SUBDIR).mkdir(parents=True, exist_ok=True)
+    try:
+        with console.status("fetching source video..."):
+            fetch_source_video(project_dir, source, start=start, end=end)
+        with console.status("segmenting source video (ffmpeg + faster-whisper)..."):
+            segments = segment_source_video(project_dir)
+    except (FileNotFoundError, RuntimeError, OSError) as exc:
+        console.print(f"[red]from-video failed:[/red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+    console.print(f"[green]{len(segments)} source segments ready.[/green]")
+    try:
+        manifest = generate_v2v_manifest(
+            idea,
+            segments,
+            language=lang,
+            slug=project_slug,
+            source_video_path=f"{SOURCE_SUBDIR}/source.mp4",
+            thinking=None if not no_think else False,
+            style_mode=style,
+            aspect_ratio=aspect,
+            subtitle_language=subtitle_lang,
+        )
+    except DirectorError as exc:
+        console.print(f"[red]Director failed:[/red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+    # The project folder was pre-created for the source assets, so the slug is
+    # forced (the LLM only saw it as a suggestion).
+    manifest.project_id = project_slug
+    manifest = ProjectManifest.model_validate(manifest.model_dump(mode="json"))
+    project_dir = scaffold_project_dir(settings.projects_dir, manifest)
     _print_summary(manifest, project_dir)
     _print_scenes_table(manifest)
     console.print(f"[green]Project created:[/green] {project_dir}")
