@@ -271,6 +271,57 @@ def test_unload_strata_posts_expected_request() -> None:
     assert seen["body"] == {}
 
 
+def test_unload_strata_retries_on_409_busy_until_idle() -> None:
+    """The engine answers 409 {"status": "busy"} while an inference request is
+    in flight (OpenCode fires overlapping completions at tool-result
+    boundaries). The unload must retry until the engine drains instead of
+    giving up and leaving ComfyUI to OOM."""
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] < 3:
+            return httpx.Response(409, json={"status": "busy"})
+        return httpx.Response(200, json={"status": "unloaded"})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    settings = make_settings()
+    assert (
+        vram.unload_strata(
+            settings=settings,
+            client=client,
+            settle_sec=0.0,
+            busy_retry_sec=0.0,
+            busy_timeout_sec=30.0,
+        )
+        is True
+    )
+    assert calls["n"] == 3
+
+
+def test_unload_strata_gives_up_when_busy_never_clears() -> None:
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(409, json={"status": "busy"})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    settings = make_settings()
+    with pytest.warns(UserWarning):
+        assert (
+            vram.unload_strata(
+                settings=settings,
+                client=client,
+                settle_sec=0.0,
+                busy_retry_sec=0.0,
+                busy_timeout_sec=0.0,
+            )
+            is False
+        )
+    assert calls["n"] == 1
+
+
 def test_unload_strata_is_silent_failure_when_strata_is_off() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("connection refused", request=request)
