@@ -12,7 +12,9 @@ Flow:
 2. ``refresh_access_token_if_needed`` renews an expired access token with
    ``grant_type=refresh_token``.
 3. ``upload_draft`` resolves the draft video, plans the chunk upload (single
-   chunk <= 64 MB, otherwise 10 MB chunks), initializes the inbox publish,
+   chunk <= 64 MB, otherwise 10 MB chunks whose COUNT is
+   ``floor(video_size / chunk_size)`` — TikTok rejects a ceil'd count — with
+   the last chunk carrying the remainder), initializes the inbox publish,
    PUTs every chunk, polls ``status/fetch`` until ``SEND_TO_USER_INBOX`` and
    returns the publish id plus the paste-ready caption text from the manifest.
 
@@ -309,11 +311,16 @@ def chunk_plan(video_size: int) -> tuple[int, int]:
     """TikTok FILE_UPLOAD chunking: ``(chunk_size, total_chunk_count)``.
 
     A video of at most 64 MB goes up as a single chunk; larger ones are split
-    into 10 MB chunks.
+    into 10 MB chunks. TikTok validates the count with
+    ``total_chunk_count == floor(video_size / chunk_size)`` and rejects a
+    ceil'd count with ``invalid_params: The total chunk count is invalid``,
+    so the count is the FLOOR: the first ``count - 1`` chunks are exactly
+    ``chunk_size`` bytes and the LAST chunk carries the remainder (it may
+    grow up to ``2 * chunk_size``; TikTok allows a final chunk up to 128 MB).
     """
     if video_size <= SINGLE_CHUNK_LIMIT:
         return video_size, 1
-    return CHUNK_SIZE, -(-video_size // CHUNK_SIZE)
+    return CHUNK_SIZE, video_size // CHUNK_SIZE
 
 
 def resolve_draft_video(project_dir: Path, video_path: Path | None = None) -> Path:
@@ -527,11 +534,20 @@ def _upload_chunks(
     chunk_size: int,
     total_chunks: int,
 ) -> None:
-    """PUT every chunk to the presigned ``upload_url`` with Content-Range."""
+    """PUT every chunk to the presigned ``upload_url`` with Content-Range.
+
+    The first ``total_chunks - 1`` chunks are exactly ``chunk_size`` bytes
+    and the LAST chunk carries the remainder up to EOF: TikTok's count is
+    ``floor(video_size / chunk_size)``, so a chunk that stopped at a
+    ``chunk_size`` boundary would leave the file tail un-uploaded.
+    """
     with video.open("rb") as handle:
         for index in range(total_chunks):
             start = index * chunk_size
-            end = min(start + chunk_size, video_size) - 1
+            if index == total_chunks - 1:
+                end = video_size - 1  # last chunk carries the remainder
+            else:
+                end = start + chunk_size - 1
             handle.seek(start)
             body = handle.read(end - start + 1)
             try:

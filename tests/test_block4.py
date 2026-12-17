@@ -620,8 +620,19 @@ def test_chunk_plan_rules() -> None:
 
     assert tiktok.chunk_plan(1 * MB) == (1 * MB, 1)
     assert tiktok.chunk_plan(64 * MB) == (64 * MB, 1)
-    assert tiktok.chunk_plan(65 * MB) == (10 * MB, 7)
     assert tiktok.chunk_plan(25 * MB) == (25 * MB, 1)
+    # Multi-chunk: TikTok validates total_chunk_count == floor(size / chunk),
+    # NOT ceil — a 65 MB video declares 6 chunks (the 7th would break the
+    # floor invariant with a 10 MB chunk size).
+    assert tiktok.chunk_plan(65 * MB) == (10 * MB, 6)
+    # Exact multiple: floor keeps the natural count, remainder is zero.
+    assert tiktok.chunk_plan(70 * MB) == (10 * MB, 7)
+    # The real gon_vs_pitou draft size that failed with a ceil'd count of 10.
+    assert tiktok.chunk_plan(94389931) == (10 * MB, 9)
+    # Invariant pinned for every multi-chunk size: count == floor(size / chunk).
+    for size in (65 * MB, 94389931, 123 * MB, 500 * MB):
+        chunk, count = tiktok.chunk_plan(size)
+        assert size // chunk == count
 
 
 def _tiktok_project(tmp_path: Path, *, video_bytes: bytes = b"x" * 200):
@@ -715,6 +726,33 @@ def test_upload_chunks_multi_chunk_content_range(tmp_path: Path) -> None:
     client = httpx.Client(transport=httpx.MockTransport(handler))
     tiktok._upload_chunks(client, "https://up.example/x", video, 16, 10, 2)
     assert ranges == ["bytes 0-9/16", "bytes 10-15/16"]
+
+
+def test_upload_chunks_last_chunk_carries_remainder(tmp_path: Path) -> None:
+    """The final chunk must reach EOF even when it grows past chunk_size.
+
+    TikTok's count is floor(size / chunk), so the last chunk absorbs the
+    remainder; a loop that ended every chunk at a chunk_size boundary would
+    leave the file tail un-uploaded (the gon_vs_pitou 94389931-byte draft).
+    """
+    from studio import tiktok
+
+    video = tmp_path / "v.bin"
+    video.write_bytes(bytes(range(25)))  # 25 bytes, 10-byte chunks -> 2 chunks.
+    bodies: list[bytes] = []
+    ranges: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        ranges.append(request.headers["Content-Range"])
+        bodies.append(request.content)
+        return httpx.Response(200)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    tiktok._upload_chunks(client, "https://up.example/x", video, 25, 10, 2)
+    assert ranges == ["bytes 0-9/25", "bytes 10-24/25"]
+    assert len(bodies[0]) == 10
+    assert len(bodies[1]) == 15  # chunk_size + remainder, up to EOF
+    assert b"".join(bodies) == bytes(range(25))  # full coverage, no gaps
 
 
 def test_upload_draft_poll_timeout(tmp_path: Path) -> None:
