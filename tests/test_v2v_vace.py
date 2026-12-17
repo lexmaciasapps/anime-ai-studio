@@ -5,8 +5,9 @@ track exists), per-scene ``voice_instruct`` in TTS, the subtitle-language
 directive for "ja" reels, v2v source ingestion (local copy, yt-dlp flags,
 ffmpeg segmentation, temporary whisper wav), ``patch_vace_workflow`` against
 the real workflow JSON, the v2v keyframe/clip render routes through
-httpx.MockTransport, the CLI ``from-video`` command + ``--subtitle-lang``,
-and the MCP ``create_from_video`` tool.
+httpx.MockTransport, the v2v auto-cast fallback (offline casting from source
+frames), the CLI ``from-video`` command + ``--subtitle-lang``, and the MCP
+``create_from_video`` tool.
 """
 
 from __future__ import annotations
@@ -780,32 +781,61 @@ def test_resolve_vace_clip_size_aspect_and_hq() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_v2v_keyframe_prompt_uses_strict_youth_preservation_formula() -> None:
+def test_v2v_keyframe_prompt_forces_realistic_human_anatomy() -> None:
     prompt = comfy._v2v_keyframe_prompt(landscape=False, portraits=0)
-    # The CASTING_PROMPT-style preservation formula, never a replacement.
+    # Copying the drawn anime eye proportions produced Pixar doll faces: the
+    # formula must force realistic HUMAN anatomy instead.
     assert (
-        "Convert the 2D anime frame in picture 1 into an ultra-photorealistic "
+        "Translate the 2D anime frame in picture 1 into an ultra-photorealistic "
         "35mm live-action film still in vertical 9:16 framing" in prompt
     )
-    assert "Replace every animated character" not in prompt
     assert (
-        "without aging the character or replacing their face with a generic adult"
-        in prompt
+        "Strictly render realistic HUMAN anatomy with natural human-sized eyes, "
+        "natural facial proportions, and real bone structure" in prompt
     )
-    assert "(NO adult beard or stubble on youthful characters)" in prompt
+    assert (
+        "PROHIBITED: oversized cartoon/Pixar anime eyes, alien proportions, or "
+        "doll faces" in prompt
+    )
+    # The picture-2 performer clause is part of the formula itself ...
+    assert (
+        "Match the live-action performer in picture 2 for facial identity, "
+        "hairstyle, and attire" in prompt
+    )
+    # ... and is never duplicated by a second portraits addendum.
+    assert "Picture 2 shows the live-action performer" not in prompt
+    # The old doll-eye preservation vocabulary is gone.
+    assert "exact eye color and shape" not in prompt
+    assert "exact youthful" not in prompt
+    assert "(NO adult beard or stubble on youthful characters)" not in prompt
     # Subtitle erasure comes BEFORE the style-replacement sentence (order matters:
     # erase the burned-in text, then restyle the drawing).
     assert prompt.index("Remove and cleanly erase any burned-in subtitle") < prompt.index(
-        "Only replace the 2D flat cel-shaded"
+        "Only replace the 2D cel-shaded"
     )
     # No portraits, no scene context: neither anchor is appended.
-    assert "Picture 2" not in prompt
     assert "Scene and character context" not in prompt
 
 
-def test_v2v_keyframe_prompt_landscape_and_portrait_anchor() -> None:
+def test_v2v_keyframe_prompt_landscape_and_performer_anchor() -> None:
     prompt = comfy._v2v_keyframe_prompt(landscape=True, portraits=1)
     assert "widescreen 16:9 anamorphic framing" in prompt
+    # portraits > 0: the verbatim formula already pins picture 2 — the old
+    # addendum must not duplicate it.
+    assert (
+        "Match the live-action performer in picture 2 for facial identity, "
+        "hairstyle, and attire" in prompt
+    )
+    assert "Picture 2 shows the live-action performer" not in prompt
+
+
+def test_v2v_keyframe_prompt_faceless_with_portraits_keeps_performer_addendum() -> None:
+    # The faceless branch has no picture-2 clause of its own, so a cast
+    # portrait joining a faceless shot keeps the explicit performer addendum.
+    prompt = comfy._v2v_keyframe_prompt(
+        landscape=False, portraits=1, scene_prompt="faceless shadow specter, no head"
+    )
+    assert "Strictly preserve the exact silhouettes" in prompt
     assert "Picture 2 shows the live-action performer" in prompt
 
 
@@ -875,6 +905,116 @@ def test_v2v_keyframe_prompt_detects_every_faceless_marker(marker: str) -> None:
     assert "eye color" not in prompt
 
 
+# ---------------------------------------------------------------------------
+# Bloque 7: v2v auto-cast fallback (offline casting from source frames)
+# ---------------------------------------------------------------------------
+
+
+def _v2v_cast_project(tmp_path: Path, *, v2v_mode: bool = True) -> Path:
+    """v2v project whose character only exists via source frames on disk."""
+    project = tmp_path / "proj"
+    (project / "00_source").mkdir(parents=True)
+    (project / "00_source" / "frame_02.png").write_bytes(png_bytes())
+    data = make_manifest(
+        characters=["Gon Freecss"],
+        v2v_mode=v2v_mode,
+        scenes=[
+            make_scene(
+                scene_id=1,
+                duration_sec=4.0,
+                character_refs=["gon_freecss"],
+                source_frame_path="00_source/frame_01.png",  # NOT on disk
+            ),
+            make_scene(
+                scene_id=2,
+                duration_sec=4.0,
+                character_refs=["gon_freecss"],
+                source_frame_path="00_source/frame_02.png",
+            ),
+            make_scene(scene_id=3, duration_sec=4.0),
+            make_scene(scene_id=4, duration_sec=3.0),
+        ],
+    )
+    (project / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+    return project
+
+
+def test_cast_characters_v2v_fallback_copies_first_available_scene_frame(
+    tmp_path: Path,
+) -> None:
+    project = _v2v_cast_project(tmp_path)
+    # 00_refs/ does not exist at all: no anime references, no internet.
+
+    client, state = make_comfy_mock(view_content=png_bytes())
+    results = comfy.cast_characters(
+        project, ["Gon Freecss"], settings=make_settings(), client=client
+    )
+
+    assert [result.status for result in results] == ["cast"]
+    refs_dir = project / "00_refs"
+    # Scene 1's frame is missing on disk, so scene 2's frame is the first
+    # available one and lands as the plain casting reference.
+    assert (refs_dir / "gon_freecss.png").read_bytes() == png_bytes()
+    # The normal casting route produced the live-action portrait.
+    assert (refs_dir / "gon_freecss_real.png").is_file()
+    # One upload: a single plain reference uses the universal CASTING_PROMPT
+    # (no settei/multi-angle prefixes, no LoadImage cloning).
+    assert state["uploads"] == 1
+    assert state["prompts"] == 1
+    workflow = state["workflows"][0]
+    positive, negative = comfy.qwen_text_encode_nodes(workflow)
+    assert workflow[positive]["inputs"]["prompt"] == comfy.CASTING_PROMPT
+    assert workflow[negative]["inputs"]["prompt"] == ""
+
+
+def test_cast_characters_v2v_fallback_appends_profile_anchor(tmp_path: Path) -> None:
+    project = _v2v_cast_project(tmp_path)
+    client, state = make_comfy_mock(view_content=png_bytes())
+    results = comfy.cast_characters(
+        project,
+        ["Gon Freecss"],
+        settings=make_settings(),
+        client=client,
+        character_profiles={"gon_freecss": "Spiky black hair, amber eyes"},
+    )
+    assert [result.status for result in results] == ["cast"]
+    workflow = state["workflows"][0]
+    positive, _ = comfy.qwen_text_encode_nodes(workflow)
+    assert workflow[positive]["inputs"]["prompt"] == (
+        f"{comfy.CASTING_PROMPT} Character fidelity anchor: Spiky black hair, amber eyes."
+    )
+
+
+def test_cast_characters_outside_v2v_mode_still_fails_without_refs(
+    tmp_path: Path,
+) -> None:
+    project = _v2v_cast_project(tmp_path, v2v_mode=False)
+    (project / "00_refs").mkdir()
+    client, state = make_comfy_mock(view_content=png_bytes())
+    results = comfy.cast_characters(
+        project, ["Gon Freecss"], settings=make_settings(), client=client
+    )
+    assert [result.status for result in results] == ["failed"]
+    assert "run studio refs first" in results[0].detail
+    assert state["uploads"] == 0
+    assert not (project / "00_refs" / "gon_freecss.png").exists()
+
+
+def test_cast_characters_v2v_fallback_requires_character_in_scene_refs(
+    tmp_path: Path,
+) -> None:
+    project = _v2v_cast_project(tmp_path)
+    (project / "00_refs").mkdir()
+    client, state = make_comfy_mock(view_content=png_bytes())
+    # Frames exist, but no scene references this character.
+    results = comfy.cast_characters(
+        project, ["Unknown Stranger"], settings=make_settings(), client=client
+    )
+    assert [result.status for result in results] == ["failed"]
+    assert state["uploads"] == 0
+    assert not (project / "00_refs" / "unknown_stranger.png").exists()
+
+
 def test_render_images_v2v_uses_source_frame_and_portrait(tmp_path: Path) -> None:
     project = tmp_path / "proj"
     (project / "00_source").mkdir(parents=True)
@@ -914,11 +1054,11 @@ def test_render_images_v2v_uses_source_frame_and_portrait(tmp_path: Path) -> Non
     positive, negative = comfy.qwen_text_encode_nodes(workflow)
     text = workflow[positive]["inputs"]["prompt"]
     assert (
-        "Convert the 2D anime frame in picture 1 into an ultra-photorealistic "
+        "Translate the 2D anime frame in picture 1 into an ultra-photorealistic "
         "35mm live-action film still in vertical 9:16 framing" in text
     )
     assert "Replace every animated character" not in text
-    assert "Picture 2 shows the live-action performer" in text
+    assert "Match the live-action performer in picture 2" in text
     # The scene's own image_prompt joins at the end as scene/character context.
     assert "Scene and character context: Pain Madara hovering over ruined Konoha at night" in text
     # Picture 2 is the cast portrait (the second upload), so picture 1 — the

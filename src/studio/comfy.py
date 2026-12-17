@@ -29,6 +29,7 @@ import asyncio
 import copy
 import json
 import random
+import shutil
 import subprocess
 import time
 import uuid
@@ -885,6 +886,34 @@ def _find_character_image(project_dir: Path, slug: str) -> Path | None:
     return None
 
 
+def _v2v_fallback_ref(project_dir: Path, slug: str) -> Path | None:
+    """Bloque 7 auto-cast: source frame to cast from when ``00_refs/`` is empty.
+
+    A v2v project is driven entirely by the source video, so casting must
+    never depend on internet anime references: the representative frame of
+    the character's FIRST scene that has one on disk becomes the casting
+    reference (the caller copies it to ``00_refs/<slug>.png``). Returns
+    ``None`` outside ``v2v_mode``, when the manifest is unreadable, or when
+    no scene frame exists — keeping the classic "run studio refs first"
+    failure for ordinary text-to-image projects.
+    """
+    if not (project_dir / "manifest.json").is_file():
+        return None
+    try:
+        manifest = load_manifest(project_dir)
+    except (OSError, ValueError):  # unreadable/corrupt manifest: no fallback
+        return None
+    if not manifest.v2v_mode:
+        return None
+    for scene in manifest.scenes:
+        if slug not in scene.character_refs or not scene.source_frame_path:
+            continue
+        frame = project_dir / scene.source_frame_path
+        if frame.is_file():
+            return frame
+    return None
+
+
 def cast_characters(
     project_dir: Path,
     characters: list[str],
@@ -910,6 +939,12 @@ def cast_characters(
     ``character_profiles[slug]`` is non-empty, it is appended as a ``Character
     fidelity anchor`` so the fixed visual sheet survives the 2D -> live-action
     translation. The workflow's 25-step non-turbo path is never modified.
+
+    Bloque 7 auto-cast: in a ``v2v_mode`` project a character with NO
+    references in ``00_refs/`` falls back to the representative source frame
+    of its first scene (copied to ``00_refs/<slug>.png``), so every v2v
+    project can produce ``*_real.png`` portraits fully offline — no anime
+    wiki fetch, ``studio refs`` not required.
     """
     settings = settings or get_settings()
     base_url = settings.comfyui_url
@@ -937,6 +972,17 @@ def cast_characters(
                     )
                 )
                 continue
+            if not refs:
+                # Bloque 7 auto-cast: a v2v project never needs internet anime
+                # references — the first source frame of one of the character's
+                # scenes becomes the casting reference, so v2v projects always
+                # produce *_real.png portraits offline.
+                fallback = _v2v_fallback_ref(project_dir, slug)
+                if fallback is not None:
+                    refs_dir = project_dir / "00_refs"
+                    refs_dir.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(fallback, refs_dir / f"{slug}.png")
+                    refs = find_character_refs(refs_dir, slug)
             if not refs:
                 results.append(
                     CastResult(
@@ -1043,18 +1089,20 @@ def _v2v_keyframe_prompt(
     """Qwen Edit prompt for the v2v keyframe route (Bloque 7).
 
     Picture 1 is the source segment's representative frame. Normal character
-    shots are a shot-for-shot 35mm live-action remake that STRICTLY PRESERVES
-    the drawn character — exact youthful age, face, hair, eyes, skin tone,
-    expression, pose, framing and clothing — using the ``CASTING_PROMPT``
-    preservation formula: never age the character, never replace the face with
-    a generic adult. Faceless/aura/torso-only shots (when ``scene_prompt``
-    explicitly says so via ``_FACELESS_SHOT_MARKERS``) instead preserve
-    silhouettes, darkness and glowing aura highlights WITHOUT any facial
-    formula, so no extra human head is invented. Burned-in subtitles are
-    erased; only the 2D cel-shaded style is replaced. When a cast portrait is
-    available it joins as picture 2 (and further portraits as picture 3) so
-    identity is pinned, and the scene's own ``image_prompt`` joins at the end
-    as scene/character context.
+    shots force REALISTIC HUMAN anatomy: natural human-sized eyes, natural
+    facial proportions and real bone structure, matching the live-action
+    performer cast in picture 2. Copying the drawn anime eye proportions
+    produced Pixar doll faces instead of real humans, so the old
+    "preserve every exact visual detail ... exact eye color and shape"
+    formula is PROHIBITED. Faceless/aura/torso-only shots (when
+    ``scene_prompt`` explicitly says so via ``_FACELESS_SHOT_MARKERS``)
+    instead preserve silhouettes, darkness and glowing aura highlights
+    WITHOUT any facial formula, so no extra human head is invented (a cast
+    portrait joining a faceless shot keeps the picture-2 performer
+    addendum — the human-anatomy formula carries its own picture-2 clause).
+    Burned-in subtitles are erased; only the 2D cel-shaded style is
+    replaced. The scene's own ``image_prompt`` joins at the end as
+    scene/character context.
     """
     framing = "widescreen 16:9 anamorphic" if landscape else "vertical 9:16"
     lowered = scene_prompt.lower()
@@ -1069,25 +1117,25 @@ def _v2v_keyframe_prompt(
             "text at the bottom of the frame. Render realistic volumetric "
             "smoke, dark energy, lighting and film grain."
         )
+        if portraits:
+            prompt += (
+                " Picture 2 shows the live-action performer(s) cast for this "
+                "scene: match their exact face, hairstyle, build and wardrobe "
+                "in the transformed frame."
+            )
     else:
         prompt = (
-            f"Convert the 2D anime frame in picture 1 into an ultra-photorealistic "
-            f"35mm live-action film still in {framing} framing. Strictly preserve "
-            f"every exact visual detail from picture 1 without aging the character "
-            f"or replacing their face with a generic adult: keep the exact youthful "
-            f"age and facial proportions, exact hairstyle and hair color, exact eye "
-            f"color and shape, exact skin tone, exact facial expression, pose, "
-            f"camera framing, and exact clothing as drawn in picture 1 (NO adult "
-            f"beard or stubble on youthful characters). Remove and cleanly erase "
-            f"any burned-in subtitle text at the bottom of the frame. Only replace "
-            f"the 2D flat cel-shaded drawing style with realistic human skin "
-            f"pores, real individual hair strands, and natural fabric texture."
-        )
-    if portraits:
-        prompt += (
-            " Picture 2 shows the live-action performer(s) cast for this scene: "
-            "match their exact face, hairstyle, build and wardrobe in the "
-            "transformed frame."
+            f"Translate the 2D anime frame in picture 1 into an "
+            f"ultra-photorealistic 35mm live-action film still in {framing} "
+            f"framing. Strictly render realistic HUMAN anatomy with natural "
+            f"human-sized eyes, natural facial proportions, and real bone "
+            f"structure (PROHIBITED: oversized cartoon/Pixar anime eyes, alien "
+            f"proportions, or doll faces). Match the live-action performer in "
+            f"picture 2 for facial identity, hairstyle, and attire. Remove and "
+            f"cleanly erase any burned-in subtitle text at the bottom. Only "
+            f"replace the 2D cel-shaded drawing style with realistic human "
+            f"skin pores, individual real hair strands, and natural fabric "
+            f"texture, shot on 35mm lens."
         )
     if scene_prompt.strip():
         prompt += f" Scene and character context: {scene_prompt.strip()}"
