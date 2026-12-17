@@ -1543,6 +1543,7 @@ def render_clips(
     width: int | None = None,
     height: int | None = None,
     hq: bool = False,
+    use_vace: bool = True,
 ) -> list[SceneRenderResult]:
     """Render Wan 2.2 I2V clips for scenes that already have a keyframe.
 
@@ -1557,6 +1558,11 @@ def render_clips(
     scenes whose ``source_clip_path`` segment is on disk instead render through
     Wan VACE over the source segment at the VACE sizes (544x960 / 720x1280;
     16:9 transposes); scenes without a segment keep the I2V route.
+
+    ``use_vace=False`` forces the plain Wan 2.2 I2V route (keyframe -> clip via
+    ``wan22_i2v_api.json``) even in ``v2v_mode`` projects whose segments are on
+    disk: the VACE depth preprocessor can misread burned-in subtitles and 2D cel
+    art as 3D bumps, deforming faces and baking garbage text into the clip.
     """
     settings = settings or get_settings()
     selected = {
@@ -1569,7 +1575,9 @@ def render_clips(
     # Bloque 7: when the manifest is in v2v_mode and the VACE workflow is
     # installed, scenes whose source segment is on disk animate through Wan
     # VACE (source segment + keyframe); everything else keeps the I2V route.
-    use_vace = manifest.v2v_mode and vace_workflow_path() is not None
+    # ``use_vace=False`` (CLI ``--i2v``) opts out and always animates the
+    # transformed keyframe directly with wan22_i2v_api.json.
+    route_vace = use_vace and manifest.v2v_mode and vace_workflow_path() is not None
     vace_width, vace_height = _resolve_vace_clip_size(manifest, width, height, hq)
     owns_client = client is None
     client = client or default_client()
@@ -1586,7 +1594,7 @@ def render_clips(
                 )
                 continue
             keyframe = _resolve_keyframe(project_dir, target)
-            segment = _resolve_source_segment(project_dir, target) if use_vace else None
+            segment = _resolve_source_segment(project_dir, target) if route_vace else None
             if segment is not None and keyframe is not None:
                 try:
                     path, seed = _render_one_vace_clip(

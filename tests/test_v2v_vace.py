@@ -1233,6 +1233,57 @@ def test_render_clips_falls_back_to_i2v_without_segment(tmp_path: Path) -> None:
     assert comfy.find_nodes_by_class(workflow, "WanVaceToVideo") == []
 
 
+def test_render_clips_use_vace_false_forces_i2v_in_v2v_project(tmp_path: Path) -> None:
+    """``use_vace=False`` animates the transformed keyframe with the plain
+    Wan 2.2 I2V workflow (``wan22_i2v_api.json``) even in a ``v2v_mode``
+    project whose source segment is on disk: the VACE route's
+    DepthAnythingV2Preprocessor misread burned-in subtitles and 2D cel art as
+    3D bumps, deforming faces into plastic snouts and baking garbage text into
+    the clip. The segment must never be uploaded or loaded."""
+    project = tmp_path / "proj"
+    (project / "00_source").mkdir(parents=True)
+    (project / "00_source" / "seg_01.mp4").write_bytes(b"seg")
+    (project / "01_images").mkdir(parents=True)
+    (project / "01_images" / "scene_01.png").write_bytes(png_bytes())
+    data = make_manifest(
+        v2v_mode=True,
+        scenes=[
+            make_scene(
+                scene_id=1,
+                duration_sec=2.5,
+                image_path="01_images/scene_01.png",
+                source_clip_path="00_source/seg_01.mp4",
+            ),
+            make_scene(scene_id=2, duration_sec=4.5),
+            make_scene(scene_id=3, duration_sec=4.5),
+            make_scene(scene_id=4, duration_sec=3.5),
+        ],
+    )
+    manifest = ProjectManifest.model_validate(data)
+    client, state = make_comfy_mock(view_content=b"mp4-bytes")
+    results = comfy.render_clips(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+        use_vace=False,
+    )
+    assert [result.status for result in results] == ["rendered"]
+    assert "(vace)" not in results[0].detail
+    assert state["uploads"] == 1  # keyframe only — the segment is never uploaded
+    workflow = state["workflows"][0]
+    assert comfy.find_nodes_by_class(workflow, "WanVaceToVideo") == []
+    assert comfy.find_nodes_by_class(workflow, "LoadVideo") == []
+    i2v_nodes = comfy.find_nodes_by_class(workflow, "WanImageToVideo")
+    assert len(i2v_nodes) == 1
+    assert workflow[i2v_nodes[0]]["inputs"]["width"] == 576
+    assert workflow[i2v_nodes[0]]["inputs"]["height"] == 1024
+    assert (project / "02_clips" / "scene_01.mp4").is_file()
+    persisted = json.loads((project / "manifest.json").read_text(encoding="utf-8"))
+    assert persisted["scenes"][0]["clip_status"] == "rendered"
+
+
 # ---------------------------------------------------------------------------
 # Bloque 7: the v2v Director (segments -> v2v_mode manifest)
 # ---------------------------------------------------------------------------

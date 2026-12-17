@@ -585,6 +585,18 @@ def render(
             ),
         ),
     ] = False,
+    i2v: Annotated[
+        bool,
+        typer.Option(
+            "--i2v",
+            help=(
+                "Force the Wan 2.2 I2V route (keyframe -> clip) even in v2v_mode "
+                "projects: each transformed keyframe animates directly, never "
+                "reading the source segment (the VACE depth preprocessor can "
+                "misread burned-in subtitles/2D art as deformed 3D bumps)."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Full pipeline: refs -> cast -> keyframes (images) -> Wan 2.2 clips (clips)."""
     manifest = _load_manifest(project_dir)
@@ -649,6 +661,7 @@ def render(
                 width=width,
                 height=height,
                 hq=hq,
+                use_vace=not i2v,
             )
             failures += _print_results(
                 "clips", _result_rows(clip_results, lambda r: f"scene {r.scene_id:02d}")
@@ -953,6 +966,16 @@ def build(
             help="Cinema HQ clips (Wan 20 steps, CFG 3.5, no 4-step LoRAs).",
         ),
     ] = False,
+    i2v: Annotated[
+        bool,
+        typer.Option(
+            "--i2v",
+            help=(
+                "Force the Wan 2.2 I2V route (keyframe -> clip) even in v2v_mode "
+                "projects instead of Wan VACE over the source segments."
+            ),
+        ),
+    ] = False,
     no_cinema_grade: Annotated[
         bool,
         typer.Option(
@@ -962,7 +985,15 @@ def build(
     ] = False,
 ) -> None:
     """Run everything pending in order: render -> foley -> music -> tts -> subtitles -> assemble."""
-    render(project_dir, stage="all", scene=None, force=stage_all, no_unload=no_unload, hq=hq)
+    render(
+        project_dir,
+        stage="all",
+        scene=None,
+        force=stage_all,
+        no_unload=no_unload,
+        hq=hq,
+        i2v=i2v,
+    )
     if comfy.mmaudio_workflow_path() is not None:
         foley(project_dir, scene=None, force=stage_all, no_unload=no_unload)
     if _music_pending(project_dir, stage_all=stage_all):
