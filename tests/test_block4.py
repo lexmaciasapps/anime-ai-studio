@@ -502,6 +502,57 @@ def test_mcp_render_episode_frees_vram_on_failure(
     assert len(freed) == 1
 
 
+def test_mcp_render_episode_skips_refs_cast_when_v2v_frames_ready(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Bloque 7 guard (mirrors the CLI): a v2v project whose source frames are
+    # on disk must never auto-download anime refs or auto-cast portraits.
+    from studio import comfy, mcp_server, vram
+
+    projects = tmp_path / "projects"
+    project = projects / "ep1"
+    (project / "00_source").mkdir(parents=True)
+    data = _manifest_dict()
+    data["v2v_mode"] = True
+    data["characters"] = ["Gon Freecss"]
+    for scene in data["scenes"]:
+        frame = f"00_source/frame_{scene['scene_id']:02d}.png"
+        (project / frame).write_bytes(b"\x89PNG\r\n\x1a\n")
+        scene["source_frame_path"] = frame
+    (project / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+    monkeypatch.setattr(
+        mcp_server, "get_settings", lambda: Settings(_env_file=None, projects_dir=projects)
+    )
+    monkeypatch.setattr(vram, "check_comfyui_health", lambda **kw: None)
+    monkeypatch.setattr(vram, "unload_strata", lambda **kw: None)
+    monkeypatch.setattr(vram, "free_comfyui", lambda **kw: None)
+    monkeypatch.setattr(
+        comfy, "default_client", lambda: SimpleNamespace(close=lambda: None)
+    )
+    calls: list[str] = []
+    monkeypatch.setattr(
+        mcp_server, "ensure_character_refs", lambda *a, **kw: calls.append("refs") or []
+    )
+
+    def fake_cast(*args, **kwargs):
+        calls.append("cast")
+        return []
+
+    monkeypatch.setattr(comfy, "cast_characters", fake_cast)
+    rendered: list[str] = []
+
+    def fake_render_images(*args, **kwargs):
+        rendered.append("images")
+        return []
+
+    monkeypatch.setattr(comfy, "render_images", fake_render_images)
+
+    summary = mcp_server.render_episode("ep1", stage="images")
+    assert calls == []  # refs/cast preflight skipped entirely
+    assert rendered == ["images"]
+    assert summary["casting"][0]["status"] == "skipped"
+
+
 # ---------------------------------------------------------------------------
 # VRAM handshake: unload_strata settle pause (Strata/ComfyUI OOM race)
 # ---------------------------------------------------------------------------

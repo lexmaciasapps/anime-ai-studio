@@ -787,6 +787,79 @@ def test_extract_output_items_is_key_agnostic() -> None:
     assert {"filename": "b.mp4", "type": "output"} in items
 
 
+def _history_entry_with_graph(node_graph: dict, outputs: dict) -> dict:
+    """A /history entry shaped like ComfyUI's real payload.
+
+    ComfyUI embeds the submitted workflow at ``prompt[2]`` (node_id ->
+    {class_type, ...}); the outputs dict mixes save nodes, loader echoes and
+    previews in execution order.
+    """
+    return {"prompt": [1, "prompt-id", node_graph, {}], "outputs": outputs}
+
+
+def test_extract_output_items_prefers_save_nodes_over_loader_inputs() -> None:
+    # VACE shape: LoadVideo (#145, type "input") is listed BEFORE SaveVideo
+    # (#114, type "output") in /history. Taking items[0] blindly downloaded
+    # the source segment instead of the generated clip (36 byte-identical
+    # "clips" in gon_vs_pitou).
+    entry = _history_entry_with_graph(
+        {"145": {"class_type": "LoadVideo"}, "114": {"class_type": "SaveVideo"}},
+        {
+            "145": {"images": [{"filename": "seg_01.mp4", "type": "input"}]},
+            "114": {"images": [{"filename": "ComfyUI_00003_.mp4", "type": "output"}]},
+        },
+    )
+    items = comfy.extract_output_items(entry)
+    assert items == [{"filename": "ComfyUI_00003_.mp4", "type": "output"}]
+
+
+def test_extract_output_items_skips_previews_and_video_combines() -> None:
+    # MMAudio foley shape: PreviewAudio (#98, temp) and VHS_VideoCombine
+    # (#97, temp) come before SaveAudioAdvanced (#107, output).
+    entry = _history_entry_with_graph(
+        {
+            "97": {"class_type": "VHS_VideoCombine"},
+            "98": {"class_type": "PreviewAudio"},
+            "107": {"class_type": "SaveAudioAdvanced"},
+        },
+        {
+            "98": {"audio": [{"filename": "ComfyUI_temp_x.flac", "type": "temp"}]},
+            "97": {"gifs": [{"filename": "MMaudio_00001-audio.mp4", "type": "temp"}]},
+            "107": {"audio": [{"filename": "ComfyUI_00046.mp3", "type": "output"}]},
+        },
+    )
+    items = comfy.extract_output_items(entry)
+    assert items == [{"filename": "ComfyUI_00046.mp3", "type": "output"}]
+
+
+def test_extract_output_items_filters_by_type_without_graph() -> None:
+    # No embedded workflow graph: the item-level type marker decides; input
+    # and temp items are still excluded.
+    entry = {
+        "outputs": {
+            "145": {"images": [{"filename": "seg_01.mp4", "type": "input"}]},
+            "98": {"audio": [{"filename": "temp.flac", "type": "temp"}]},
+            "114": {"images": [{"filename": "clip.mp4", "type": "output"}]},
+        }
+    }
+    items = comfy.extract_output_items(entry)
+    assert items == [{"filename": "clip.mp4", "type": "output"}]
+
+
+def test_extract_output_items_unknown_save_node_falls_back_to_output_type() -> None:
+    # Graph present but the save node is not in the known set (a future
+    # custom node): type=="output" still identifies the real deliverable.
+    entry = _history_entry_with_graph(
+        {"5": {"class_type": "MyCustomSave"}, "145": {"class_type": "LoadVideo"}},
+        {
+            "145": {"images": [{"filename": "seg.mp4", "type": "input"}]},
+            "5": {"images": [{"filename": "custom.png", "type": "output"}]},
+        },
+    )
+    items = comfy.extract_output_items(entry)
+    assert items == [{"filename": "custom.png", "type": "output"}]
+
+
 def test_ws_url_for_maps_http_schemes() -> None:
     assert comfy.ws_url_for("http://127.0.0.1:8188") == "ws://127.0.0.1:8188"
     assert comfy.ws_url_for("https://example.com") == "wss://example.com"

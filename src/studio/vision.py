@@ -33,7 +33,9 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 #: literally drawn in place of normal eyes: the old prompt's worked example
 #: ("faceless pitch-black shadow silhouette with glowing white eyes") made
 #: the 4B VLM echo it into every dark frame, and torso-only/headless shots
-#: must never grow invented eyes.
+#: must never grow invented eyes. Object hallucination in dark frames is
+#: blocked by the closing rule: anything not clearly visible must be
+#: reported as such, never guessed (weapons, objects, wounds).
 VISION_PROMPT = (
     "Describe ONLY what is literally visible in this anime frame for a "
     "live-action film director. Ignore any subtitle text at the bottom. "
@@ -46,7 +48,9 @@ VISION_PROMPT = (
     "literally drawn in place of normal eyes, and never invent eyes in "
     "torso-only or headless shots; (3) framing (extreme close-up, close-up, "
     "torso, medium, wide), pose, clothing colors, lighting/aura, and "
-    "background."
+    "background. Never guess objects, weapons, or details that are not "
+    "clearly visible: in dark, blurred or ambiguous regions write 'not "
+    "clearly visible' instead of inventing content."
 )
 
 #: Hard cap on the generated description: 2-3 sentences fit comfortably in

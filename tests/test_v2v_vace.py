@@ -797,12 +797,13 @@ def test_v2v_keyframe_prompt_forces_realistic_human_anatomy() -> None:
         "PROHIBITED: oversized cartoon/Pixar anime eyes, alien proportions, or "
         "doll faces" in prompt
     )
-    # The picture-2 performer clause is part of the formula itself ...
+    # portraits=0: NO picture-2 clause — referencing a portrait that was
+    # never uploaded made Qwen Edit hallucinate a second person.
+    assert "picture 2" not in prompt.lower()
     assert (
-        "Match the live-action performer in picture 2 for facial identity, "
-        "hairstyle, and attire" in prompt
+        "No cast portrait was uploaded: build the performer strictly "
+        "from picture 1" in prompt
     )
-    # ... and is never duplicated by a second portraits addendum.
     assert "Picture 2 shows the live-action performer" not in prompt
     # The old doll-eye preservation vocabulary is gone.
     assert "exact eye color and shape" not in prompt
@@ -815,6 +816,42 @@ def test_v2v_keyframe_prompt_forces_realistic_human_anatomy() -> None:
     )
     # No portraits, no scene context: neither anchor is appended.
     assert "Scene and character context" not in prompt
+
+
+def test_v2v_keyframe_prompt_picture_clause_matches_uploaded_portraits() -> None:
+    # portraits=1: the verbatim picture-2 performer clause.
+    one = comfy._v2v_keyframe_prompt(landscape=False, portraits=1)
+    assert (
+        "Match the live-action performer in picture 2 for facial identity, "
+        "hairstyle, and attire" in one
+    )
+    # portraits=2: both performers are referenced (picture 2 AND picture 3).
+    two = comfy._v2v_keyframe_prompt(landscape=False, portraits=2)
+    assert (
+        "Match the live-action performers in picture 2 and picture 3 for "
+        "facial identity, hairstyle, and attire" in two
+    )
+
+
+def test_v2v_keyframe_prompt_preserves_framing_and_environment() -> None:
+    # Qwen Edit kept zooming out and inventing background objects that were
+    # not in the source frame: every branch must pin framing/zoom and the
+    # environment.
+    for portraits in (0, 1, 2):
+        prompt = comfy._v2v_keyframe_prompt(landscape=False, portraits=portraits)
+        assert (
+            "Preserve picture 1's exact framing, camera distance and zoom level"
+            in prompt
+        )
+        assert "never add, remove or replace background objects" in prompt
+    faceless = comfy._v2v_keyframe_prompt(
+        landscape=False, portraits=0, scene_prompt="faceless specter, no head"
+    )
+    assert (
+        "Preserve picture 1's exact framing, camera distance and zoom level"
+        in faceless
+    )
+    assert "never add, remove or replace background objects" in faceless
 
 
 def test_v2v_keyframe_prompt_landscape_and_performer_anchor() -> None:

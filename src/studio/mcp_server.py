@@ -280,7 +280,16 @@ def render_episode(
     summary: dict[str, list[dict]] = {}
     client = comfy.default_client()
     try:
-        if manifest.characters:
+        # Bloque 7 (mirrors the CLI guard): a healthy v2v project is driven
+        # entirely by the source video — never auto-download anime refs or
+        # auto-cast portraits behind the user's back. Portraits that already
+        # exist in 00_refs/ still join v2v keyframes as picture 2/3.
+        v2v_frames_ready = manifest.v2v_mode and all(
+            scene.source_frame_path
+            and (project_dir / scene.source_frame_path).is_file()
+            for scene in manifest.scenes
+        )
+        if manifest.characters and not v2v_frames_ready:
             summary["references"] = _asset_rows(
                 ensure_character_refs(manifest.characters, project_dir)
             )
@@ -293,6 +302,15 @@ def render_episode(
                     character_profiles=manifest.character_profiles,
                 )
             )
+        elif v2v_frames_ready:
+            summary["references"] = []
+            summary["casting"] = [
+                {
+                    "label": "v2v",
+                    "status": "skipped",
+                    "detail": "source frames on disk - refs/cast preflight skipped",
+                }
+            ]
         if stage in ("all", "images"):
             summary["images"] = _asset_rows(
                 comfy.render_images(

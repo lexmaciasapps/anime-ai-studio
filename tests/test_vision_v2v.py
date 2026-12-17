@@ -190,6 +190,12 @@ def test_describe_frames_cuda_handshake_sdpa_and_cleanup(
     )
     assert "never invent eyes in torso-only or headless shots" in vision.VISION_PROMPT
     assert "2-3 short sentences" in vision.VISION_PROMPT
+    # Dark-frame object hallucination: the VLM must report ambiguity instead
+    # of guessing weapons/objects that are not literally visible.
+    assert (
+        "Never guess objects, weapons, or details that are not clearly visible"
+        in vision.VISION_PROMPT
+    )
     # Generation is capped and deterministic.
     gen = model.generate_calls[0]
     assert gen["max_new_tokens"] == 120

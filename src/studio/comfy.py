@@ -697,16 +697,86 @@ def queue_prompt(
     return response.json()["prompt_id"]
 
 
-def extract_output_items(entry: dict[str, Any] | None) -> list[dict[str, Any]]:
-    """Flatten every output item of a /history entry, regardless of node or key."""
+#: Node classes whose outputs are the workflow's real deliverables. A
+#: ComfyUI /history ``outputs`` dict also carries loader echoes of uploaded
+#: inputs (``type: "input"``, e.g. LoadVideo/VHS_LoadVideo) and preview frames
+#: (``type: "temp"``, e.g. PreviewAudio/VHS_VideoCombine). Callers take
+#: ``items[0]``, so an unfiltered flatten downloaded the source segment
+#: instead of the generated clip (36 VACE clips came back byte-identical to
+#: their LoadVideo inputs).
+_SAVE_NODE_TYPES = frozenset(
+    {
+        "SaveImage",
+        "SaveImageAdvanced",
+        "SaveVideo",
+        "SaveAudio",
+        "SaveAudioAdvanced",
+    }
+)
+
+
+def _prompt_node_types(entry: dict[str, Any] | None) -> dict[str, str]:
+    """Map node_id -> class_type from the workflow graph embedded in an entry.
+
+    ComfyUI history entries carry the submitted workflow at ``prompt[2]``;
+    when it is missing the map is empty and :func:`extract_output_items`
+    falls back to the item-level ``type`` marker.
+    """
+    prompt = (entry or {}).get("prompt")
+    if not (isinstance(prompt, list) and len(prompt) > 2 and isinstance(prompt[2], dict)):
+        return {}
+    types: dict[str, str] = {}
+    for node_id, node in prompt[2].items():
+        if isinstance(node, dict) and isinstance(node.get("class_type"), str):
+            types[str(node_id)] = node["class_type"]
+    return types
+
+
+def _flatten_output_items(outputs: dict[str, Any]) -> list[dict[str, Any]]:
+    """Flatten every dict item under ``outputs`` regardless of node or key."""
     items: list[dict[str, Any]] = []
-    outputs = (entry or {}).get("outputs") or {}
     for node_outputs in outputs.values():
         if not isinstance(node_outputs, dict):
             continue
         for values in node_outputs.values():
             if isinstance(values, list):
                 items.extend(item for item in values if isinstance(item, dict))
+    return items
+
+
+def extract_output_items(entry: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Flatten ONLY the Save-node outputs of a /history entry.
+
+    Two-layer filter, in order of preference:
+
+    1. When the entry embeds the workflow graph (``prompt[2]``), keep only
+       items whose node class is a real save node (:data:`_SAVE_NODE_TYPES` —
+       SaveVideo/SaveImage/SaveAudio/SaveImageAdvanced/SaveAudioAdvanced).
+       Loaders (``type: "input"``) and previews (``type: "temp"``) are
+       structurally excluded.
+    2. When the graph is absent — or no node matches (a custom save node) —
+       fall back to the item-level ``type == "output"`` marker, which save
+       nodes always set and loader/preview nodes never do.
+    """
+    outputs = (entry or {}).get("outputs") or {}
+    if not isinstance(outputs, dict):
+        return []
+    node_types = _prompt_node_types(entry)
+    items: list[dict[str, Any]] = []
+    if node_types:
+        for node_id, node_outputs in outputs.items():
+            if node_types.get(str(node_id)) not in _SAVE_NODE_TYPES:
+                continue
+            if isinstance(node_outputs, dict):
+                for values in node_outputs.values():
+                    if isinstance(values, list):
+                        items.extend(
+                            item for item in values if isinstance(item, dict)
+                        )
+    if not items:
+        items = [
+            item for item in _flatten_output_items(outputs) if item.get("type") == "output"
+        ]
     return items
 
 
@@ -1090,21 +1160,33 @@ def _v2v_keyframe_prompt(
 
     Picture 1 is the source segment's representative frame. Normal character
     shots force REALISTIC HUMAN anatomy: natural human-sized eyes, natural
-    facial proportions and real bone structure, matching the live-action
-    performer cast in picture 2. Copying the drawn anime eye proportions
-    produced Pixar doll faces instead of real humans, so the old
+    facial proportions and real bone structure. The cast-performer clause is
+    CONDITIONAL on uploaded portraits: unconditionally referencing "picture 2"
+    when no portrait was uploaded made Qwen Edit hallucinate a second person.
+    With two portraits the second performer joins as picture 3. Every shot
+    preserves picture 1's exact framing/zoom and its background environment:
+    the model kept zooming out and inventing background objects that were not
+    in the source frame. Copying the drawn anime eye proportions produced
+    Pixar doll faces instead of real humans, so the old
     "preserve every exact visual detail ... exact eye color and shape"
     formula is PROHIBITED. Faceless/aura/torso-only shots (when
     ``scene_prompt`` explicitly says so via ``_FACELESS_SHOT_MARKERS``)
     instead preserve silhouettes, darkness and glowing aura highlights
     WITHOUT any facial formula, so no extra human head is invented (a cast
     portrait joining a faceless shot keeps the picture-2 performer
-    addendum — the human-anatomy formula carries its own picture-2 clause).
-    Burned-in subtitles are erased; only the 2D cel-shaded style is
-    replaced. The scene's own ``image_prompt`` joins at the end as
+    addendum). Burned-in subtitles are erased; only the 2D cel-shaded style
+    is replaced. The scene's own ``image_prompt`` joins at the end as
     scene/character context.
     """
     framing = "widescreen 16:9 anamorphic" if landscape else "vertical 9:16"
+    # Framing/zoom + environment preservation: Qwen Edit kept re-zooming out
+    # and inventing background objects that were not in the source frame.
+    preservation = (
+        " Preserve picture 1's exact framing, camera distance and zoom level — "
+        "do NOT zoom out, reframe or crop differently. Keep picture 1's "
+        "background environment exactly as it is: same location, same objects, "
+        "same lighting; never add, remove or replace background objects."
+    )
     lowered = scene_prompt.lower()
     if any(marker in lowered for marker in _FACELESS_SHOT_MARKERS):
         prompt = (
@@ -1123,6 +1205,7 @@ def _v2v_keyframe_prompt(
                 "scene: match their exact face, hairstyle, build and wardrobe "
                 "in the transformed frame."
             )
+        prompt += preservation
     else:
         prompt = (
             f"Translate the 2D anime frame in picture 1 into an "
@@ -1130,13 +1213,31 @@ def _v2v_keyframe_prompt(
             f"framing. Strictly render realistic HUMAN anatomy with natural "
             f"human-sized eyes, natural facial proportions, and real bone "
             f"structure (PROHIBITED: oversized cartoon/Pixar anime eyes, alien "
-            f"proportions, or doll faces). Match the live-action performer in "
-            f"picture 2 for facial identity, hairstyle, and attire. Remove and "
-            f"cleanly erase any burned-in subtitle text at the bottom. Only "
-            f"replace the 2D cel-shaded drawing style with realistic human "
-            f"skin pores, individual real hair strands, and natural fabric "
-            f"texture, shot on 35mm lens."
+            f"proportions, or doll faces). "
         )
+        if portraits >= 2:
+            prompt += (
+                "Match the live-action performers in picture 2 and picture 3 "
+                "for facial identity, hairstyle, and attire."
+            )
+        elif portraits == 1:
+            prompt += (
+                "Match the live-action performer in picture 2 for facial "
+                "identity, hairstyle, and attire."
+            )
+        else:
+            prompt += (
+                "No cast portrait was uploaded: build the performer strictly "
+                "from picture 1, preserving their apparent age, gender, build "
+                "and wardrobe as drawn in the source frame."
+            )
+        prompt += (
+            " Remove and cleanly erase any burned-in subtitle text at the "
+            "bottom. Only replace the 2D cel-shaded drawing style with "
+            "realistic human skin pores, individual real hair strands, and "
+            "natural fabric texture, shot on 35mm lens."
+        )
+        prompt += preservation
     if scene_prompt.strip():
         prompt += f" Scene and character context: {scene_prompt.strip()}"
     return prompt

@@ -231,6 +231,17 @@ V2V_AURA_EYE_RULES = """\
   visible face, it is FORBIDDEN to invent eyes or a face in `image_prompt`:
   describe the darkness, the silhouette, the aura and whatever is literally
   visible instead.
+
+# OBJECT AND ENVIRONMENT PRESERVATION (v2v — ZERO INVENTED PROPS)
+- The `visual_hint` is the COMPLETE inventory of what exists in the frame:
+  it is FORBIDDEN to invent weapons, props, wounds, characters or background
+  objects the hint does not mention. When the hint says a region is dark or
+  unclear, keep it as darkness/uncertainty in `image_prompt` — never fill it
+  in with guessed objects.
+- Every `image_prompt` preserves the source frame's environment and framing:
+  same location, same objects, same camera distance and zoom as the segment.
+  Never relocate the scene, change the background, or add elements the source
+  frame does not have.
 """
 
 DIRECTOR_SYSTEM_PROMPT = DIRECTOR_SYSTEM_PROMPT + CINEMATIC_CONTINUITY_RULES + """\
