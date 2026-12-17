@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import time
 import warnings
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -22,6 +23,22 @@ _DEFAULT_TIMEOUT = httpx.Timeout(15.0, connect=5.0)
 # runs: 1.5 s left ComfyUI's QwenImageTEModel_ OOMing after ~30 GB of Strata
 # weights were freed; 4.0 s settled cleanly every time.
 _DEFAULT_SETTLE_SEC = 4.0
+
+
+def _strata_server_root(llm_base_url: str) -> str:
+    """Return the server root (``scheme://host[:port]``) for the control plane.
+
+    ``LLM_BASE_URL`` points at the OpenAI-compatible API (typically ``.../v1``),
+    but Strata's model load/unload control plane lives at the SERVER ROOT, not
+    under ``/v1``: the Strata web UI itself calls root-relative ``unload``/``load``
+    (verified against engine 0.1.79 — ``POST /v1/unload`` 404s while the UI's
+    ``POST /unload`` is the real endpoint). Posting under ``/v1`` silently leaves
+    ~30 GB of weights resident and OOMs ComfyUI on the next GPU run.
+    """
+    parts = urlsplit(llm_base_url)
+    if not parts.scheme or not parts.netloc:
+        return llm_base_url.rstrip("/")
+    return f"{parts.scheme}://{parts.netloc}"
 
 
 def _client(client: httpx.Client | None) -> tuple[httpx.Client, bool]:
@@ -37,11 +54,14 @@ def unload_strata(
     client: httpx.Client | None = None,
     settle_sec: float = _DEFAULT_SETTLE_SEC,
 ) -> bool:
-    """Ask Strata to free its VRAM: ``POST {llm_base_url}/unload`` with body ``{}``.
+    """Ask Strata to free its VRAM: ``POST {server_root}/unload`` with body ``{}``.
 
-    Sends ``Authorization: Bearer {llm_api_key}`` and ``Content-Type: application/json``.
-    Returns ``True`` on success. If Strata does not answer or is off, warns and returns
-    ``False`` without breaking the flow (ComfyUI can still run, possibly sharing VRAM).
+    ``server_root`` is derived from ``llm_base_url`` by stripping any API path
+    (``.../v1``): the control plane lives at the server root, exactly like the
+    Strata web UI's Unload button. Sends ``Authorization: Bearer {llm_api_key}``
+    and ``Content-Type: application/json``. Returns ``True`` on success. If Strata
+    does not answer or is off, warns and returns ``False`` without breaking the
+    flow (ComfyUI can still run, possibly sharing VRAM).
 
     After a successful unload, sleeps ``settle_sec`` seconds so the CUDA driver can fully
     release Strata's buffers before ComfyUI allocates VRAM (otherwise ComfyUI can OOM while
@@ -49,7 +69,7 @@ def unload_strata(
     """
     settings = settings or get_settings()
     client, owns = _client(client)
-    url = f"{settings.llm_base_url.rstrip('/')}/unload"
+    url = f"{_strata_server_root(settings.llm_base_url)}/unload"
     headers = {
         "Authorization": f"Bearer {settings.llm_api_key}",
         "Content-Type": "application/json",

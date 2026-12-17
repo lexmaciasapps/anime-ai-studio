@@ -261,7 +261,11 @@ def test_unload_strata_posts_expected_request() -> None:
         llm_base_url="http://127.0.0.1:8080/v1", llm_api_key="test-key"
     )
     assert vram.unload_strata(settings=settings, client=client, settle_sec=0.0) is True
-    assert seen["url"] == "http://127.0.0.1:8080/v1/unload"
+    # The load/unload control plane lives at the SERVER ROOT even though
+    # LLM_BASE_URL points at the OpenAI-compatible /v1 API: the Strata web UI
+    # itself calls root-relative "unload". POSTing under /v1 hits a 404 and
+    # leaves ~30 GB of weights resident, OOMing ComfyUI on the next GPU run.
+    assert seen["url"] == "http://127.0.0.1:8080/unload"
     assert seen["method"] == "POST"
     assert seen["authorization"] == "Bearer test-key"
     assert seen["body"] == {}
