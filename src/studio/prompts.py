@@ -242,6 +242,32 @@ V2V_AURA_EYE_RULES = """\
   same location, same objects, same camera distance and zoom as the segment.
   Never relocate the scene, change the background, or add elements the source
   frame does not have.
+
+# ANTI-WORD-TRAP (v2v — ZERO LITERAL-NOUN CONFUSION)
+- Character names that are ALSO common English nouns (e.g. "Kite", "Rose",
+  "Blade", "Rain") are FORBIDDEN as bare words in `image_prompt`: the image
+  model draws the literal object instead of the person. Always anchor such a
+  character to human descriptors ("the young man with the spare dark hair")
+  rather than the bare name.
+- NEVER write negations with nouns in `image_prompt` ("NO skylight",
+  "NO windows", "NO bricks"): the model renders exactly the noun you negate.
+  Describe the positive state instead ("solid unbroken dark darkness
+  overhead", "sealed concrete wall").
+
+# MOTION LOCK (v2v — ZERO INVENTED MOVEMENT)
+- For dead, motionless or lying bodies, `motion_prompt` MUST use the exact
+  phrasing: "completely motionless dead body, zero body movement, zero head
+  lifting, only slow camera drift and floating dust". Never let Wan animate a
+  corpse (sitting up, lifting the head, waking up).
+- For tense, frozen-dread scenes, `motion_prompt` MUST use the exact
+  phrasing: "frozen tense dread, trembling eyes, subtle breathing only, mouth
+  closed or barely parted".
+
+# V2V SETTING PRESERVATION (v2v — NEVER RELOCATE THE SOURCE)
+- In v2v_mode the source video's setting is sacred: TRAILER_STYLE_RULES only
+  controls audio pacing and the 35mm grain, NEVER the location. It is
+  FORBIDDEN to replace the source setting with ruins, broken roofs, storms or
+  battlefield smoke that the source frame does not contain.
 """
 
 DIRECTOR_SYSTEM_PROMPT = DIRECTOR_SYSTEM_PROMPT + CINEMATIC_CONTINUITY_RULES + """\

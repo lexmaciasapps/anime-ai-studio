@@ -155,6 +155,15 @@ class Scene(BaseModel):
             "source segment (e.g. '00_source/frame_01.png'); None outside v2v_mode."
         ),
     )
+    end_image_path: str | None = Field(
+        default=None,
+        description=(
+            "Project-relative path of an END keyframe for the Wan 2.2 First-Last-"
+            "Frame-to-Video route (e.g. '01_images/scene_01_end.png'): the clip is "
+            "animated from start_image to end_image. None falls back to the plain "
+            "Wan 2.2 I2V route."
+        ),
+    )
     visual_hint: str | None = Field(
         default=None,
         description=(

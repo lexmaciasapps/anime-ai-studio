@@ -480,22 +480,39 @@ def test_clean_boundaries_caps_at_max_segments() -> None:
     assert all(stop - start <= 3.2 for start, stop in bounds)
 
 
+def test_clean_boundaries_stride_cap_keeps_spread_and_coverage() -> None:
+    # 92 s source, cuts every 2.75 s -> 33 cleaned segments. Under the new
+    # DEFAULT cap (14) the even stride subsamples to a representative spread
+    # across the whole source; every segment stays within the 5.0 s effective
+    # cap and coverage of [0, 92] is preserved (the stride tail is split into
+    # equal parts instead of stretched into one oversized segment).
+    cuts = [2.75 * i for i in range(1, 34)]  # 2.75 .. 90.75
+    bounds = v2v._clean_boundaries(cuts, 92.0, 2.5, 5.0, 14)
+    assert len(bounds) <= 15  # 14 stride picks + a split tail
+    assert all(stop - start <= 5.0 for start, stop in bounds)
+    assert bounds[0][0] == 0.0
+    assert bounds[-1][1] == 92.0
+    # Representative spread: the stride keeps picks across the source, not the
+    # first 14 consecutive segments.
+    assert bounds[1][0] > 2.75
+
+
 def test_segment_source_video_92s_long_source_keeps_segments_within_max(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Bloque 7 (Gon vs Pitou, 1:32): a full 92 s source must segment with the
-    # DEFAULT cap (40) into short cuts only - never a segment longer than
-    # max_seg_sec, even where the trailing remainder or the stride cap would
-    # be tempted to stretch one.
-    assert inspect.signature(v2v.segment_source_video).parameters["max_segments"].default == 40
+    # new DEFAULT cap (14) into short cuts only - never a segment longer than
+    # the 5.0 s effective cap, even where the trailing remainder or the stride
+    # cap would be tempted to stretch one.
+    assert inspect.signature(v2v.segment_source_video).parameters["max_segments"].default == 14
     project = tmp_path / "proj"
     source_dir = project / "00_source"
     source_dir.mkdir(parents=True)
     (source_dir / "source.mp4").write_bytes(b"x")
     duration = 92.0
-    # Cuts every 2.75 s (binary-exact, inside the 2.4-3.0 s band): 33 cuts.
+    # Cuts every 2.75 s (binary-exact, inside the 2.5-5.0 s band): 33 cuts.
     # The trailing 1.25 s remainder folds back into the last 2.75 s segment
-    # (4.0 s) and is split into two 2.0 s parts instead of staying oversized.
+    # (4.0 s).
     cuts = [2.75 * i for i in range(1, 34)]  # 2.75 .. 90.75
     monkeypatch.setattr(v2v, "_probe_duration", lambda p: duration)
     monkeypatch.setattr(v2v, "_detect_scene_cuts", lambda p, threshold, d: cuts)
@@ -511,17 +528,22 @@ def test_segment_source_video_92s_long_source_keeps_segments_within_max(
         dest.write_bytes(b"seg")
 
     monkeypatch.setattr(v2v, "_export_segment", fake_export_segment)
-    monkeypatch.setattr(v2v, "_export_frame", lambda video, dest, at: dest.write_bytes(b"frame"))
+    monkeypatch.setattr(
+        v2v, "_export_frame", lambda video, dest, length: dest.write_bytes(b"frame")
+    )
     monkeypatch.setattr(v2v, "_transcribe_segment", lambda source, start, length, *, model: "")
 
     # describe_visuals=False: these tests cover segmentation mechanics only;
     # the Bloque 8 vision pass is mocked in tests/test_vision_v2v.py.
+    # Explicit max_segments=40 keeps the whole source: with 33 cleaned
+    # segments the stride cap never fires, so the exports stay contiguous and
+    # cover the full 92 s within the 5.0 s cap.
     segments = v2v.segment_source_video(
-        project, aspect_ratio="16:9", describe_visuals=False
-    )  # default max_segments=40
+        project, aspect_ratio="16:9", describe_visuals=False, max_segments=40
+    )
     assert set(aspects) == {"16:9"}  # the project aspect reaches every segment export
     assert len(segments) <= 40
-    assert all(segment["duration_sec"] <= 3.2 for segment in segments)
+    assert all(segment["duration_sec"] <= 5.0 for segment in segments)
     assert sum(segment["duration_sec"] for segment in segments) == 92.0
     # Full source coverage, in order: the exported windows chain without gaps.
     cursor = 0.0
@@ -554,8 +576,8 @@ def test_segment_source_video_exports_segments_and_frames(
         aspects.append(aspect_ratio)
         dest.write_bytes(b"seg")
 
-    def fake_export_frame(video: Path, dest: Path, at: float) -> None:
-        frames.append((video.name, at))
+    def fake_export_frame(video: Path, dest: Path, length: float) -> None:
+        frames.append((video.name, length))
         dest.write_bytes(b"frame")
 
     monkeypatch.setattr(v2v, "_export_segment", fake_export_segment)
@@ -577,13 +599,14 @@ def test_segment_source_video_exports_segments_and_frames(
     assert all(segment["transcript_hint"] == "hola mundo" for segment in segments)
     assert exported == [(0.0, 2.5), (2.5, 2.5), (5.0, 2.5), (7.5, 2.5)]
     assert set(aspects) == {"9:16"}  # default project aspect, no explicit override
-    # The representative frame lands at 35% INTO EACH SEGMENT. The seek runs
-    # inside seg_XX.mp4, whose own timeline starts at 0: passing the source
-    # time (start + 0.35*length) would seek past the segment's end for every
-    # segment after the first (ffmpeg exits 0 writing nothing).
+    # Each representative frame is picked from 4 candidates (20/40/60/80%)
+    # inside seg_XX.mp4, whose own timeline starts at 0: _export_frame
+    # receives the segment LENGTH and derives every seek from it, so the
+    # source time never leaks in (a source-time seek would land past the
+    # segment's end for every segment after the first - ffmpeg exits 0
+    # writing nothing).
     assert frames[0][0] == "seg_01.mp4"
-    assert all(at == pytest.approx(0.875) for _, at in frames)
-    assert all(at < 2.5 for _, at in frames)
+    assert all(length == pytest.approx(2.5) for _, length in frames)
     assert (source_dir / "seg_01.mp4").is_file()
     assert (source_dir / "frame_04.png").is_file()
 
@@ -652,13 +675,17 @@ def test_transcribe_segment_deletes_temp_wav(tmp_path: Path, monkeypatch: pytest
     monkeypatch.setattr(v2v, "subprocess", SimpleNamespace(run=fake_run))
 
     class _FakeModel:
-        def transcribe(self, audio: Any) -> tuple[Any, Any]:
+        def transcribe(self, audio: Any, **kwargs: Any) -> tuple[Any, Any]:
             # Regression: faster-whisper must receive a decoded float32
             # ndarray, never a file path — its built-in PyAV decoder raises
             # TypeError on av.open(..., metadata_errors=...) with the
             # installed av build (same workaround as subtitles.py).
             assert isinstance(audio, np.ndarray)
             assert audio.dtype == np.float32
+            # VAD skips silence (silent segments keep an empty hint instead
+            # of hallucinating speech) and condition_on_previous_text=False
+            # stops the hallucination loop short windows feed on themselves.
+            assert kwargs == {"vad_filter": True, "condition_on_previous_text": False}
             return (
                 iter([SimpleNamespace(text="  hola mundo "), SimpleNamespace(text="que tal")]),
                 None,
@@ -1151,6 +1178,8 @@ def test_render_images_ignores_source_frame_outside_v2v_mode(tmp_path: Path) -> 
 
 
 def test_render_clips_v2v_routes_through_wan_vace(tmp_path: Path) -> None:
+    """``use_vace=True`` (explicit opt-in) keeps the Wan VACE route for v2v
+    scenes whose source segment is on disk."""
     project = tmp_path / "proj"
     (project / "00_source").mkdir(parents=True)
     (project / "00_source" / "seg_01.mp4").write_bytes(b"seg")
@@ -1180,6 +1209,7 @@ def test_render_clips_v2v_routes_through_wan_vace(tmp_path: Path) -> None:
         settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
         client=client,
         scene=1,
+        use_vace=True,
     )
     assert [result.status for result in results] == ["rendered"]
     assert "(vace)" in results[0].detail
@@ -1199,7 +1229,8 @@ def test_render_clips_v2v_routes_through_wan_vace(tmp_path: Path) -> None:
 
 
 def test_render_clips_falls_back_to_i2v_without_segment(tmp_path: Path) -> None:
-    """v2v_mode without a source segment on disk keeps the Wan 2.2 I2V route."""
+    """v2v_mode with ``use_vace=True`` but no source segment on disk keeps the
+    Wan 2.2 I2V route."""
     project = tmp_path / "proj"
     (project / "01_images").mkdir(parents=True)
     (project / "01_images" / "scene_01.png").write_bytes(png_bytes())
@@ -1225,6 +1256,7 @@ def test_render_clips_falls_back_to_i2v_without_segment(tmp_path: Path) -> None:
         settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
         client=client,
         scene=1,
+        use_vace=True,
     )
     assert [result.status for result in results] == ["rendered"]
     assert "(vace)" not in results[0].detail
@@ -1233,13 +1265,14 @@ def test_render_clips_falls_back_to_i2v_without_segment(tmp_path: Path) -> None:
     assert comfy.find_nodes_by_class(workflow, "WanVaceToVideo") == []
 
 
-def test_render_clips_use_vace_false_forces_i2v_in_v2v_project(tmp_path: Path) -> None:
-    """``use_vace=False`` animates the transformed keyframe with the plain
-    Wan 2.2 I2V workflow (``wan22_i2v_api.json``) even in a ``v2v_mode``
-    project whose source segment is on disk: the VACE route's
-    DepthAnythingV2Preprocessor misread burned-in subtitles and 2D cel art as
-    3D bumps, deforming faces into plastic snouts and baking garbage text into
-    the clip. The segment must never be uploaded or loaded."""
+def test_render_clips_i2v_is_the_default_route_in_v2v_project(tmp_path: Path) -> None:
+    """Wan 2.2 I2V is the DEFAULT v2v clip route: no ``use_vace`` argument at
+    all animates the transformed keyframe with ``wan22_i2v_api.json`` even in
+    a ``v2v_mode`` project whose source segment is on disk. The VACE route
+    (``--vace``) stays opt-in because its DepthAnythingV2Preprocessor misread
+    burned-in subtitles and 2D cel art as 3D bumps, deforming faces into
+    plastic snouts and baking garbage text into the clip. The segment must
+    never be uploaded or loaded by default."""
     project = tmp_path / "proj"
     (project / "00_source").mkdir(parents=True)
     (project / "00_source" / "seg_01.mp4").write_bytes(b"seg")
@@ -1267,7 +1300,6 @@ def test_render_clips_use_vace_false_forces_i2v_in_v2v_project(tmp_path: Path) -
         settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
         client=client,
         scene=1,
-        use_vace=False,
     )
     assert [result.status for result in results] == ["rendered"]
     assert "(vace)" not in results[0].detail
@@ -1467,8 +1499,22 @@ def test_cli_help_lists_from_video_and_subtitle_lang() -> None:
         "--subtitle-lang",
         "--aspect",
         "--style",
+        "--max-scenes",
+        "--script",
+        "--no-vision",
     ):
         assert flag in from_help.output
+    # Wan 2.2 I2V is the default v2v clip route: --vace is the explicit
+    # opt-in on render AND build, and --i2v is gone.
+    render_help = runner.invoke(cli.app, ["render", "--help"])
+    assert render_help.exit_code == 0
+    assert "--vace" in render_help.output
+    assert "--i2v" not in render_help.output
+    build_help = runner.invoke(cli.app, ["build", "--help"])
+    assert build_help.exit_code == 0
+    assert "--vace" in build_help.output
+    assert "--stop-after-images" in build_help.output
+    assert "--i2v" not in build_help.output
 
 
 def test_cli_from_video_end_to_end(
@@ -1685,3 +1731,535 @@ def test_mcp_create_from_video_end_to_end(
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["v2v_mode"] is True
     assert manifest["subtitle_language"] == "es"
+
+
+# ---------------------------------------------------------------------------
+# Frame candidate export: sharpness + visibility scoring
+# ---------------------------------------------------------------------------
+
+
+def test_score_frame_sharp_beats_flat_and_rejects_unreadable(
+    tmp_path: Path,
+) -> None:
+    rng = np.random.default_rng(7)
+    sharp = tmp_path / "sharp.png"
+    PILImage.fromarray(rng.integers(0, 256, (64, 64, 3), dtype=np.uint8)).save(sharp)
+    flat = tmp_path / "flat.png"
+    PILImage.new("RGB", (64, 64), (120, 120, 120)).save(flat)
+
+    sharp_score = v2v._score_frame(sharp)
+    flat_score = v2v._score_frame(flat)
+    assert sharp_score is not None and flat_score is not None
+    # Noise has strong gradient variance; a flat frame collapses to zero.
+    assert sharp_score[0] > flat_score[0]
+    assert flat_score[0] == 0.0
+    assert abs(flat_score[1] - 120.0) < 0.5  # mean luma of the flat frame
+
+    # Undecodable input never raises: it scores None and loses the pick.
+    assert v2v._score_frame(tmp_path / "missing.png") is None
+    garbage = tmp_path / "garbage.png"
+    garbage.write_bytes(b"not-an-image")
+    assert v2v._score_frame(garbage) is None
+
+
+def test_pick_best_frame_prefers_visible_sharpest(tmp_path: Path) -> None:
+    sharp_visible = tmp_path / "sharp_visible.png"
+    blurry_visible = tmp_path / "blurry_visible.png"
+    too_dark = tmp_path / "too_dark.png"
+    scored = [
+        (sharp_visible, (50.0, 128.0)),
+        (blurry_visible, (10.0, 130.0)),
+        (too_dark, (5.0, 3.0)),  # below the visibility gate
+    ]
+    assert v2v._pick_best_frame(scored) == sharp_visible
+
+
+def test_pick_best_frame_all_gated_picks_closest_to_band(tmp_path: Path) -> None:
+    dark = tmp_path / "dark.png"  # luma 5 -> 7.0 below the gate
+    blown = tmp_path / "blown.png"  # luma 245 -> 2.0 above the gate
+    scored = [(dark, (9.0, 5.0)), (blown, (1.0, 245.0))]
+    assert v2v._pick_best_frame(scored) == blown
+
+
+def test_pick_best_frame_gated_tie_prefers_sharper(tmp_path: Path) -> None:
+    dimmer = tmp_path / "dimmer.png"
+    brighter = tmp_path / "brighter.png"
+    scored = [(dimmer, (2.0, 5.0)), (brighter, (8.0, 5.0))]
+    assert v2v._pick_best_frame(scored) == brighter
+
+
+def test_pick_best_frame_all_unreadable_keeps_first_candidate(
+    tmp_path: Path,
+) -> None:
+    first = tmp_path / "first.png"
+    second = tmp_path / "second.png"
+    scored = [(first, None), (second, None)]
+    assert v2v._pick_best_frame(scored) == first
+
+
+# ---------------------------------------------------------------------------
+# Wan motion-drift negative guards (anti-smile / anti-motion)
+# ---------------------------------------------------------------------------
+
+
+def test_wan_motion_negative_guards() -> None:
+    # Neutral motion request -> anti-smile guard only.
+    guards = comfy._wan_motion_negative_guards("slow push-in over the face")
+    assert "smiling, grinning, laughing" in guards
+    assert "sitting up, standing up, lifting head" not in guards
+    # The request already asks for a smile -> no anti-smile guard.
+    assert comfy._wan_motion_negative_guards("the character smiles warmly") == ""
+    # Motionless/dead/lying body -> anti-motion guard joins the anti-smile one.
+    guards = comfy._wan_motion_negative_guards("the corpse lies motionless in the rain")
+    assert "smiling, grinning, laughing" in guards
+    assert "sitting up, standing up, lifting head" in guards
+
+
+def test_patch_wan_i2v_workflow_appends_negative_guards() -> None:
+    workflow = comfy.load_workflow(comfy.WAN_WORKFLOW)
+    positive, negative = comfy.wan_prompt_nodes(workflow)
+    assert "smiling" not in str(workflow[negative]["inputs"]["text"])
+
+    patched = comfy.patch_wan_i2v_workflow(
+        workflow,
+        image="keyframe.png",
+        motion_prompt="slow push-in over the motionless body",
+        width=576,
+        height=1024,
+        duration_sec=2.5,
+        seed=1234,
+    )
+    assert patched[positive]["inputs"]["text"] == "slow push-in over the motionless body"
+    neg_text = str(patched[negative]["inputs"]["text"])
+    assert "smiling, grinning, laughing" in neg_text
+    assert "sitting up, standing up, lifting head" in neg_text
+    # The source workflow is never mutated.
+    assert "smiling" not in str(workflow[negative]["inputs"]["text"])
+
+
+# ---------------------------------------------------------------------------
+# Wan 2.2 First-Last-Frame-to-Video route
+# ---------------------------------------------------------------------------
+
+
+def test_patch_wan_flf2v_workflow_wires_start_and_end_images() -> None:
+    workflow = comfy.load_workflow(comfy.WAN_FLF2V_WORKFLOW)
+    flf2v = _single(workflow, "WanFirstLastFrameToVideo")
+    start_id = comfy._link_target(workflow[flf2v]["inputs"]["start_image"])
+    end_id = comfy._link_target(workflow[flf2v]["inputs"]["end_image"])
+    assert start_id is not None and end_id is not None and start_id != end_id
+    positive, negative = comfy.wan_flf2v_nodes(workflow)
+    orig_start = workflow[start_id]["inputs"]["image"]
+    orig_end = workflow[end_id]["inputs"]["image"]
+
+    patched = comfy.patch_wan_flf2v_workflow(
+        workflow,
+        image="start.png",
+        end_image="end.png",
+        motion_prompt="slow push-in between the two poses",
+        width=576,
+        height=1024,
+        duration_sec=2.5,
+        seed=99,
+    )
+    assert patched[start_id]["inputs"]["image"] == "start.png"
+    assert patched[end_id]["inputs"]["image"] == "end.png"
+    assert patched[positive]["inputs"]["text"] == "slow push-in between the two poses"
+    assert "smiling, grinning, laughing" in str(patched[negative]["inputs"]["text"])
+    assert patched[flf2v]["inputs"]["width"] == 576
+    assert patched[flf2v]["inputs"]["height"] == 1024
+    duration_ids = comfy.find_nodes_by_title(patched, "Float (Duration)")
+    assert len(duration_ids) == 1
+    assert patched[duration_ids[0]]["inputs"]["value"] == 2.5
+    active = [
+        node_id
+        for node_id in comfy.find_nodes_by_class(patched, "KSamplerAdvanced")
+        if (patched[node_id].get("inputs") or {}).get("add_noise") == "enable"
+    ]
+    assert len(active) == 1
+    assert patched[active[0]]["inputs"]["noise_seed"] == 99
+    # The source workflow is never mutated.
+    assert workflow[start_id]["inputs"]["image"] == orig_start
+    assert workflow[end_id]["inputs"]["image"] == orig_end
+
+
+def test_patch_wan_flf2v_workflow_requires_loadimage_links() -> None:
+    bare: dict[str, Any] = {
+        "1": {"class_type": "WanFirstLastFrameToVideo", "inputs": {}},
+    }
+    with pytest.raises(ValueError, match="start_image/end_image links"):
+        comfy.patch_wan_flf2v_workflow(
+            bare,
+            image="a.png",
+            end_image="b.png",
+            motion_prompt="m",
+            width=576,
+            height=1024,
+            duration_sec=2.5,
+            seed=1,
+        )
+
+
+def test_resolve_end_image(tmp_path: Path) -> None:
+    scene = Scene.model_validate(make_scene(scene_id=1))
+    # Not set (the normal case): the FLF2V route never activates.
+    assert comfy._resolve_end_image(tmp_path, scene) is None
+
+    (tmp_path / "01_images").mkdir()
+    end = tmp_path / "01_images" / "scene_01_end.png"
+    end.write_bytes(png_bytes())
+    scene.end_image_path = "01_images/scene_01_end.png"
+    assert comfy._resolve_end_image(tmp_path, scene) == end
+
+    # Set but missing on disk: degrade to plain I2V instead of failing.
+    scene.end_image_path = "01_images/missing_end.png"
+    assert comfy._resolve_end_image(tmp_path, scene) is None
+
+    # Absolute paths are honoured as-is.
+    scene.end_image_path = str(end)
+    assert comfy._resolve_end_image(tmp_path, scene) == end
+
+
+def test_render_clips_uses_flf2v_route_when_end_image_on_disk(
+    tmp_path: Path,
+) -> None:
+    """A scene whose ``end_image_path`` is set AND on disk animates through
+    ``WanFirstLastFrameToVideo`` (start -> end) instead of free I2V drift."""
+    project = tmp_path / "proj"
+    (project / "01_images").mkdir(parents=True)
+    (project / "01_images" / "scene_01.png").write_bytes(png_bytes())
+    (project / "01_images" / "scene_01_end.png").write_bytes(png_bytes())
+    data = make_manifest(
+        v2v_mode=True,
+        scenes=[
+            make_scene(
+                scene_id=1,
+                duration_sec=2.5,
+                image_path="01_images/scene_01.png",
+                end_image_path="01_images/scene_01_end.png",
+            ),
+            make_scene(scene_id=2, duration_sec=4.5),
+            make_scene(scene_id=3, duration_sec=4.5),
+            make_scene(scene_id=4, duration_sec=3.5),
+        ],
+    )
+    manifest = ProjectManifest.model_validate(data)
+    client, state = make_comfy_mock(view_content=b"mp4-bytes")
+    results = comfy.render_clips(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+    )
+    assert [result.status for result in results] == ["rendered"]
+    assert "(flf2v)" in results[0].detail
+    # Both keyframes upload: start first, end second.
+    assert state["uploads"] == 2
+    workflow = state["workflows"][0]
+    flf2v = _single(workflow, "WanFirstLastFrameToVideo")
+    start_id = comfy._link_target(workflow[flf2v]["inputs"]["start_image"])
+    end_id = comfy._link_target(workflow[flf2v]["inputs"]["end_image"])
+    assert workflow[start_id]["inputs"]["image"] == "upload_1.png"
+    assert workflow[end_id]["inputs"]["image"] == "upload_2.png"
+    assert comfy.find_nodes_by_class(workflow, "WanImageToVideo") == []
+    assert comfy.find_nodes_by_class(workflow, "LoadVideo") == []
+    assert (project / "02_clips" / "scene_01.mp4").is_file()
+    persisted = json.loads((project / "manifest.json").read_text(encoding="utf-8"))
+    assert persisted["scenes"][0]["clip_status"] == "rendered"
+
+
+def test_render_clips_falls_back_to_i2v_when_end_image_missing(
+    tmp_path: Path,
+) -> None:
+    """``end_image_path`` set but the file is NOT on disk: the clip degrades
+    to plain Wan 2.2 I2V (one upload) instead of failing."""
+    project = tmp_path / "proj"
+    (project / "01_images").mkdir(parents=True)
+    (project / "01_images" / "scene_01.png").write_bytes(png_bytes())
+    data = make_manifest(
+        v2v_mode=True,
+        scenes=[
+            make_scene(
+                scene_id=1,
+                duration_sec=2.5,
+                image_path="01_images/scene_01.png",
+                end_image_path="01_images/missing_end.png",
+            ),
+            make_scene(scene_id=2, duration_sec=4.5),
+            make_scene(scene_id=3, duration_sec=4.5),
+            make_scene(scene_id=4, duration_sec=3.5),
+        ],
+    )
+    manifest = ProjectManifest.model_validate(data)
+    client, state = make_comfy_mock(view_content=b"mp4-bytes")
+    results = comfy.render_clips(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+    )
+    assert [result.status for result in results] == ["rendered"]
+    assert "(flf2v)" not in results[0].detail
+    assert state["uploads"] == 1  # keyframe only
+    workflow = state["workflows"][0]
+    assert comfy.find_nodes_by_class(workflow, "WanFirstLastFrameToVideo") == []
+    assert len(comfy.find_nodes_by_class(workflow, "WanImageToVideo")) == 1
+
+
+# ---------------------------------------------------------------------------
+# Smart auto-cast: best-scored source frame wins
+# ---------------------------------------------------------------------------
+
+
+def _scored_cast_project(tmp_path: Path, hints: list[str]) -> Path:
+    """v2v project with one scene per ``visual_hint``, every frame on disk."""
+    project = tmp_path / "proj"
+    (project / "00_source").mkdir(parents=True)
+    scenes = []
+    for index, hint in enumerate(hints, start=1):
+        frame = f"00_source/frame_{index:02d}.png"
+        (project / frame).write_bytes(png_bytes())
+        scenes.append(
+            make_scene(
+                scene_id=index,
+                duration_sec=3.0,
+                character_refs=["gon_freecss"],
+                source_frame_path=frame,
+                visual_hint=hint,
+            )
+        )
+    # Pad with neutral scenes (no character_refs) so the manifest passes the
+    # 15-95 s total-duration validator; the scorer skips them.
+    next_id = len(hints) + 1
+    for _ in range(round((15.0 - 3.0 * len(hints)) / 3.0)):
+        scenes.append(make_scene(scene_id=next_id, duration_sec=3.0))
+        next_id += 1
+    data = make_manifest(characters=["Gon Freecss"], v2v_mode=True, scenes=scenes)
+    (project / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+    return project
+
+
+def test_v2v_cast_score_markers() -> None:
+    # Frontal face shot: +1 per bonus marker (face, close-up, eyes).
+    assert comfy._v2v_cast_score("clear close-up of the face, eyes visible") == 3.0
+    # Penalty markers dominate the bonus.
+    assert comfy._v2v_cast_score("seen from behind, blurry motion smear") == -6.0
+    # "faceless" trips the "face" bonus (+1) but three penalties (-9).
+    assert comfy._v2v_cast_score("faceless shadow silhouette, no face, from behind") == -8.0
+    # A face shot outscores a from-behind shot.
+    assert comfy._v2v_cast_score("frontal portrait, face and eyes clear") > (
+        comfy._v2v_cast_score("back of the head, from behind")
+    )
+
+
+def test_v2v_fallback_ref_picks_best_scored_frame(tmp_path: Path) -> None:
+    project = _scored_cast_project(
+        tmp_path,
+        [
+            "seen from behind, blurry",
+            "close-up of the face, eyes visible",
+            "wide empty street",
+        ],
+    )
+    best = comfy._v2v_fallback_ref(project, "gon_freecss")
+    assert best is not None
+    assert best.name == "frame_02.png"  # the face shot wins
+
+
+def test_v2v_fallback_ref_all_faceless_keeps_first_frame(tmp_path: Path) -> None:
+    project = _scored_cast_project(
+        tmp_path,
+        ["faceless silhouette from behind", "no face visible, back of the head"],
+    )
+    best = comfy._v2v_fallback_ref(project, "gon_freecss")
+    assert best is not None
+    # Nothing scores positively: the character is faceless everywhere, so the
+    # first on-disk frame wins.
+    assert best.name == "frame_01.png"
+
+
+def test_v2v_fallback_ref_tie_goes_to_earliest_scene(tmp_path: Path) -> None:
+    project = _scored_cast_project(
+        tmp_path, ["close-up of the face", "close-up of the face"]
+    )
+    best = comfy._v2v_fallback_ref(project, "gon_freecss")
+    assert best is not None
+    assert best.name == "frame_01.png"
+
+
+# ---------------------------------------------------------------------------
+# MMAudio workflow cleanup + build approval gate
+# ---------------------------------------------------------------------------
+
+
+def test_mmaudio_workflow_dead_nodes_removed() -> None:
+    """The unused MMAudio nodes 97/98 are gone; the download path stays on 107."""
+    workflow = comfy.load_workflow(comfy.MMAUDIO_WORKFLOW)
+    assert "97" not in workflow
+    assert "98" not in workflow
+    assert workflow["107"]["class_type"] == "SaveAudioAdvanced"
+    # No input link dangles at a deleted node.
+    for node_id, node in workflow.items():
+        for key, value in (node.get("inputs") or {}).items():
+            target = comfy._link_target(value)
+            assert target is None or target in workflow, f"{node_id}.{key} -> {value}"
+
+
+def test_build_stop_after_images_only_renders_keyframes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``--stop-after-images`` renders ONLY the keyframes and returns before
+    foley/music/tts/subtitles/assemble (the human review gate)."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "manifest.json").write_text(json.dumps(make_manifest()), encoding="utf-8")
+    calls: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        cli, "render", lambda project_dir, **kw: calls.append(("render", kw))
+    )
+    monkeypatch.setattr(cli, "foley", lambda *a, **kw: calls.append(("foley", {})))
+    monkeypatch.setattr(cli, "music", lambda *a, **kw: calls.append(("music", {})))
+    monkeypatch.setattr(cli, "tts", lambda *a, **kw: calls.append(("tts", {})))
+    monkeypatch.setattr(
+        cli, "subtitles", lambda *a, **kw: calls.append(("subtitles", {}))
+    )
+    monkeypatch.setattr(cli, "assemble", lambda *a, **kw: calls.append(("assemble", {})))
+
+    cli.build(project, stage_all=False, no_unload=False, stop_after_images=True)
+    assert [name for name, _ in calls] == ["render"]
+    assert calls[0][1]["stage"] == "images"
+
+    # The default build still chains the whole pipeline.
+    calls.clear()
+    monkeypatch.setattr(comfy, "mmaudio_workflow_path", lambda: None)
+    monkeypatch.setattr(cli, "_music_pending", lambda project_dir, *, stage_all: False)
+    cli.build(project, stage_all=False, no_unload=False)
+    assert [name for name, _ in calls] == ["render", "tts", "subtitles", "assemble"]
+    assert calls[0][1]["stage"] == "all"
+
+
+# ---------------------------------------------------------------------------
+# Director hard rules: SCRIPT LOCK, FACING LOCK, v2v hard-rules block
+# ---------------------------------------------------------------------------
+
+
+def test_generate_v2v_manifest_script_lock_in_prompt() -> None:
+    """A user-supplied ``script`` becomes a SCRIPT LOCK block: exact lines,
+    exact order, one per scene (ja reels phoneticized, never kanji)."""
+    segments = _segments(6)
+    script = (
+        "el dolor nunca muere\n"
+        "el poder del viento despierta\n"
+        "la aldea cae en silencio\n"
+        "los ojos blancos arden\n"
+        "el viento corta la noche\n"
+        "ningún dios detendrá esto"
+    )
+    client = _FakeOpenAIClient([json.dumps(_v2v_llm_payload(6))])
+    director.generate_v2v_manifest(
+        "Pain returns",
+        segments,
+        language="ja",
+        settings=make_settings(),
+        client=client,
+        subtitle_language="es",
+        script=script,
+    )
+    up = client.chat.completions.calls[0]["messages"][1]["content"]
+    assert "SCRIPT LOCK — the user supplied the EXACT narration script" in up
+    assert '[1] "el dolor nunca muere"' in up
+    assert '[2] "el poder del viento despierta"' in up
+    assert '[3] "la aldea cae en silencio"' in up
+    assert '[6] "ningún dios detendrá esto"' in up
+    assert "hiragana/katakana ONLY (never kanji)" in up
+    assert "NEVER take dialogue from the whisper" in up
+
+    # A blank/whitespace-only script adds no lock block.
+    blank_client = _FakeOpenAIClient([json.dumps(_v2v_llm_payload(6))])
+    director.generate_v2v_manifest(
+        "Pain returns",
+        segments,
+        language="ja",
+        settings=make_settings(),
+        client=blank_client,
+        subtitle_language="es",
+        script="   \n\t\n",
+    )
+    up2 = blank_client.chat.completions.calls[0]["messages"][1]["content"]
+    assert "SCRIPT LOCK" not in up2
+
+
+def test_v2v_keyframe_prompt_facing_lock_in_both_branches() -> None:
+    """FACING LOCK rides the shared preservation clause: the direction the
+    character faces in picture 1 survives in BOTH the normal and the
+    faceless/silhouette branches."""
+    facing = (
+        "FACING LOCK: preserve the exact direction the character faces in "
+        "picture 1"
+    )
+    normal = comfy._v2v_keyframe_prompt(
+        landscape=False, portraits=0, scene_prompt="hero standing in the rain"
+    )
+    assert facing in normal
+    faceless = comfy._v2v_keyframe_prompt(
+        landscape=False,
+        portraits=1,
+        scene_prompt="faceless shadow silhouette in the dark",
+    )
+    assert facing in faceless
+    # The faceless branch keeps its no-invented-heads wording.
+    assert "without inventing extra human heads" in faceless
+
+
+def test_v2v_hard_rules_reach_director_prompt() -> None:
+    """ANTI-WORD-TRAP / MOTION LOCK / V2V SETTING PRESERVATION live in
+    V2V_AURA_EYE_RULES and ride the v2v Director prompt whenever visual
+    hints exist."""
+    from studio import prompts
+
+    rules = prompts.V2V_AURA_EYE_RULES
+    assert "ANTI-WORD-TRAP" in rules
+    assert "MOTION LOCK" in rules
+    assert "V2V SETTING PRESERVATION" in rules
+    assert "completely motionless dead body, zero body movement" in rules
+
+    segments = _segments(6)
+    for segment in segments:
+        segment["visual_hint"] = "young man with orange hair, face visible in the rain"
+    client = _FakeOpenAIClient([json.dumps(_v2v_llm_payload(6))])
+    director.generate_v2v_manifest(
+        "Gon vs Pitou",
+        segments,
+        language="ja",
+        settings=make_settings(),
+        client=client,
+        subtitle_language="es",
+    )
+    up = client.chat.completions.calls[0]["messages"][1]["content"]
+    assert "ANTI-WORD-TRAP" in up
+    assert "MOTION LOCK" in up
+    assert "V2V SETTING PRESERVATION" in up
+
+
+# ---------------------------------------------------------------------------
+# MCP parity with the CLI
+# ---------------------------------------------------------------------------
+
+
+def test_mcp_render_episode_parity_with_cli() -> None:
+    """MCP render_episode exposes the CLI knobs (scene/hq/use_vace) with the
+    CLI defaults, and create_from_video the new max_scenes/script params."""
+    from studio import mcp_server
+
+    sig = inspect.signature(mcp_server.render_episode)
+    assert sig.parameters["scene"].default is None
+    assert sig.parameters["hq"].default is True
+    assert sig.parameters["use_vace"].default is False
+    with pytest.raises(ValueError, match="scene must be >= 1"):
+        mcp_server.render_episode("some_project", scene=0)
+
+    create_sig = inspect.signature(mcp_server.create_from_video)
+    assert create_sig.parameters["max_scenes"].default == 14
+    assert create_sig.parameters["script"].default is None

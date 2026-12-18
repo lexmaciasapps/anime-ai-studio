@@ -5,8 +5,9 @@ copy, or ``yt-dlp`` download with an optional time section), and
 :func:`segment_source_video` cuts it into clean per-scene segments with ffmpeg:
 scene-change detection (``gt(scene,T)``), in-bounds cleaning
 (``min_seg_sec``-``max_seg_sec``), silent 16 fps exports
-(``00_source/seg_XX.mp4``), a representative frame at 35% of each segment
-(``00_source/frame_XX.png``) and a faster-whisper transcript hint per segment
+(``00_source/seg_XX.mp4``), the best representative frame of each segment
+(``00_source/frame_XX.png``: four candidates at 20/40/60/80%, scored by
+sharpness and visibility) and a faster-whisper transcript hint per segment
 from a temporary mono 16 kHz wav that is deleted immediately after
 transcription. The original audio is used for transcript hints ONLY: segments
 are exported with ``-an`` and the source audio never reaches the final video.
@@ -36,15 +37,23 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 #: Project subdirectory that holds the source video, segments and frames.
 SOURCE_SUBDIR = "00_source"
-#: Segments are exported at 16 fps (Wan VACE's native rate); max_seg_sec 3.2
-#: keeps every segment under ~55 frames.
+#: Segments are exported at 16 fps (Wan VACE's native rate); the default
+#: max_seg_sec 5.0 keeps every segment within Wan's 25-81 frame latent clamp
+#: (~81 frames at 16 fps).
 SEGMENT_FPS = 16
 #: Wan VACE clamps the clip length to 25-81 frames at 16 fps (~5.06 s): a
 #: segment longer than this would be truncated by the sampler, so it is a hard
 #: cap on top of ``max_seg_sec`` no matter what the caller passes.
 VACE_HARD_MAX_SEGMENT_SEC = 5.0
-#: The representative frame is taken at 35% into each segment.
-_FRAME_AT_RATIO = 0.35
+#: Representative-frame candidate ratios inside each segment (20/40/60/80%):
+#: the winner is the sharpest, well-exposed candidate of the four.
+_FRAME_CANDIDATE_RATIOS = (0.2, 0.4, 0.6, 0.8)
+#: Visibility gates on a candidate's mean luma (0-255): below the floor the
+#: frame is near-black, above the ceiling it is blown-white — both are
+#: rejected UNLESS every candidate is gated (a genuinely dark source still
+#: needs a frame, so the closest-to-band candidate wins then).
+_FRAME_MIN_MEAN_LUMA = 12.0
+_FRAME_MAX_MEAN_LUMA = 243.0
 _URL_RE = re.compile(r"^https?://", re.IGNORECASE)
 #: yt-dlp format selection: <=1080p mp4 with m4a audio, plain mp4 fallback.
 _YTDLP_FORMAT = "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
@@ -280,24 +289,93 @@ def _export_segment(
     _run_tool(command, "ffmpeg segment export")
 
 
-def _export_frame(video: Path, dest: Path, at: float) -> None:
-    """Single representative frame at ``at`` seconds from ``video``."""
-    command = [
-        "ffmpeg",
-        "-y",
-        "-ss",
-        f"{at:.3f}",
-        "-i",
-        str(video),
-        "-frames:v",
-        "1",
-        str(dest),
+def _score_frame(path: Path) -> tuple[float, float] | None:
+    """``(sharpness, mean luma)`` for one candidate frame, or None if unreadable.
+
+    Sharpness is the variance of the image gradients (numpy finite differences
+    on the grayscale image): a sharp frame has strong, varied edges, while a
+    blurry or motion-smeared frame collapses toward zero. Mean luma feeds the
+    visibility gate (near-black / blown-white rejection).
+    """
+    try:
+        import numpy as np
+        from PIL import Image
+
+        gray = np.asarray(Image.open(path).convert("L"), dtype=np.float32)
+    except (OSError, ValueError):
+        return None
+    if gray.size == 0:
+        return None
+    gradients = np.gradient(gray)
+    sharpness = float(sum(float(np.var(axis)) for axis in gradients))
+    return sharpness, float(gray.mean())
+
+
+def _pick_best_frame(scored: list[tuple[Path, tuple[float, float] | None]]) -> Path:
+    """Pick the frame winner from ``(path, score)`` candidates.
+
+    Visible candidates (mean luma inside the gate) compete on sharpness. When
+    every candidate is gated or undecodable (a genuinely dark or overexposed
+    source), the readable candidate closest to the visible luma band wins
+    (sharper wins ties), so a representative frame is always produced.
+    """
+    visible = [
+        (score[0], path)
+        for path, score in scored
+        if score is not None and _FRAME_MIN_MEAN_LUMA <= score[1] <= _FRAME_MAX_MEAN_LUMA
     ]
-    _run_tool(command, "ffmpeg frame export")
+    if visible:
+        return max(visible, key=lambda item: item[0])[1]
+
+    def distance_to_band(score: tuple[float, float]) -> float:
+        luma = score[1]
+        if luma < _FRAME_MIN_MEAN_LUMA:
+            return _FRAME_MIN_MEAN_LUMA - luma
+        if luma > _FRAME_MAX_MEAN_LUMA:
+            return luma - _FRAME_MAX_MEAN_LUMA
+        return 0.0
+
+    readable = [(score, path) for path, score in scored if score is not None]
+    if readable:
+        return min(readable, key=lambda item: (distance_to_band(item[0]), -item[0][0]))[1]
+    return scored[0][0]  # nothing decodable: keep ffmpeg's first candidate
+
+
+def _export_frame(video: Path, dest: Path, length: float) -> None:
+    """Best representative frame of a segment: 4 candidates, scored, winner kept.
+
+    Extracts candidate frames at 20/40/60/80% of the segment's OWN timeline
+    (the seek never runs at source time — see ``segment_source_video``),
+    scores each by sharpness (gradient variance) and visibility (mean luma:
+    near-black and blown-white frames are rejected), writes the winner to
+    ``dest`` and deletes every temporary candidate. When ffmpeg exits 0
+    without writing ANY candidate, the call fails loudly instead of silently
+    shipping a project with missing source frames.
+    """
+    with tempfile.TemporaryDirectory(prefix="studio_frame_") as temp_dir:
+        scored: list[tuple[Path, tuple[float, float] | None]] = []
+        for index, ratio in enumerate(_FRAME_CANDIDATE_RATIOS):
+            candidate = Path(temp_dir) / f"candidate_{index}.png"
+            command = [
+                "ffmpeg",
+                "-y",
+                "-ss",
+                f"{ratio * length:.3f}",
+                "-i",
+                str(video),
+                "-frames:v",
+                "1",
+                str(candidate),
+            ]
+            _run_tool(command, "ffmpeg frame export")
+            if candidate.is_file():
+                scored.append((candidate, _score_frame(candidate)))
+        if not scored:
+            raise RuntimeError(f"ffmpeg frame export produced no file for {video}")
+        shutil.copy2(_pick_best_frame(scored), dest)
     if not dest.is_file():
-        # ffmpeg can exit 0 without writing the PNG when the -ss seek lands
-        # past the end of the input; fail loudly instead of silently shipping
-        # a project with missing source frames.
+        # Defensive: the temp cleanup never touches dest, but the old
+        # silent-no-op failure mode must stay impossible.
         raise RuntimeError(f"ffmpeg frame export produced no file at {dest}")
 
 
@@ -345,7 +423,12 @@ def _transcribe_segment(
         # soundfile and hand the model a ready float32 ndarray — the same
         # workaround ``subtitles._load_audio_16k_mono`` uses for narration.
         audio, _sample_rate = sf.read(str(wav_path), dtype="float32")
-        segments, _info = model.transcribe(audio)
+        # VAD skips silence (silent segments keep an empty hint instead of
+        # hallucinating speech); condition_on_previous_text=False stops the
+        # hallucination loop short-window transcription feeds on itself.
+        segments, _info = model.transcribe(
+            audio, vad_filter=True, condition_on_previous_text=False
+        )
         return " ".join(segment.text.strip() for segment in segments).strip()
     finally:
         wav_path.unlink(missing_ok=True)
@@ -355,33 +438,36 @@ def _transcribe_segment(
 def segment_source_video(
     project_dir: Path,
     *,
-    min_seg_sec: float = 1.6,
-    max_seg_sec: float = 3.2,
+    min_seg_sec: float = 2.5,
+    max_seg_sec: float = 5.0,
     scene_threshold: float = 0.28,
-    max_segments: int = 40,
+    max_segments: int = 14,
     aspect_ratio: str = "9:16",
     settings: Settings | None = None,
     describe_visuals: bool = True,
     no_unload: bool = False,
+    vision_context: str = "",
 ) -> list[dict[str, Any]]:
     """Cut ``00_source/source.mp4`` into per-scene v2v segments.
 
     Detects scene changes with ffmpeg, cleans the cuts into
     ``[min_seg_sec, max_seg_sec]`` segments capped at ``max_segments`` (even
-    stride; the default 40 covers a full 95 s source at ~2.4-3.0 s cuts), then
+    stride; the default 14 covers a full 95 s source at ~2.5-5.0 s cuts), then
     for each segment exports a silent 16 fps ``seg_XX.mp4`` center-cropped to
-    the project's ``aspect_ratio`` (never more than ~55 frames), a
-    representative ``frame_XX.png`` at 35% and a faster-whisper
-    ``transcript_hint`` from a temporary mono 16 kHz wav that is deleted
-    immediately after transcription.
+    the project's ``aspect_ratio`` (never more than ~81 frames), the best
+    representative ``frame_XX.png`` of four scored candidates (20/40/60/80%)
+    and a faster-whisper ``transcript_hint`` from a temporary mono 16 kHz wav
+    that is deleted immediately after transcription.
 
     Bloque 8 ("Ojos del Director"): with ``describe_visuals=True`` (the
     default) one VLM pass (:func:`studio.vision.describe_frames`) describes
     every exported frame and stores the factual description as the segment's
-    ``visual_hint`` — ground truth for the v2v Director. Blank hints (vision
-    disabled or an empty description) are omitted so the segments stay
-    Bloque 7-shaped. ``no_unload`` skips the Strata VRAM unload during the
-    vision handshake.
+    ``visual_hint`` — ground truth for the v2v Director. ``vision_context``
+    (the episode idea) is handed to the vision pass as character/setting
+    context, and each frame's prompt also receives the previous frame's hint
+    for character/room continuity. Blank hints (vision disabled or an empty
+    description) are omitted so the segments stay Bloque 7-shaped.
+    ``no_unload`` skips the Strata VRAM unload during the vision handshake.
 
     Returns one dict per segment: ``index``, ``duration_sec``,
     ``source_clip_path``, ``source_frame_path``, ``transcript_hint`` and —
@@ -412,11 +498,11 @@ def segment_source_video(
         _export_segment(
             source, seg_path, start, length, aspect_ratio=aspect_ratio
         )
-        # The seek runs INSIDE seg_path, whose own timeline starts at 0: the
-        # representative frame must sit at 35% of the SEGMENT, never at the
-        # source time (start + 35%), which lands past the segment's end for
+        # The seeks run INSIDE seg_path, whose own timeline starts at 0: the
+        # candidate frames must sit at 20/40/60/80% of the SEGMENT, never at
+        # source time (start + ratio), which lands past the segment's end for
         # every segment after the first (ffmpeg then exits 0 writing no file).
-        _export_frame(seg_path, frame_path, _FRAME_AT_RATIO * length)
+        _export_frame(seg_path, frame_path, length)
         hint = _transcribe_segment(source, start, length, model=model)
         segments.append(
             {
@@ -437,7 +523,12 @@ def segment_source_video(
         frame_paths = [
             out_dir / f"frame_{segment['index']:02d}.png" for segment in segments
         ]
-        hints = describe_frames(frame_paths, settings=settings, no_unload=no_unload)
+        hints = describe_frames(
+            frame_paths,
+            settings=settings,
+            no_unload=no_unload,
+            context=vision_context,
+        )
         for segment, hint in zip(segments, hints):
             if hint:
                 segment["visual_hint"] = hint

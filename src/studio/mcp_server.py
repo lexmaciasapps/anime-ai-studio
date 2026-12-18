@@ -134,6 +134,8 @@ def create_from_video(
     aspect: str = "9:16",
     style: str = "story",
     no_vision: bool = False,
+    max_scenes: int = 14,
+    script: str | None = None,
 ) -> dict:
     """Adapt an existing video into a new episode (Bloque 7: Wan VACE v2v).
 
@@ -146,6 +148,10 @@ def create_from_video(
     ``aspect``: "9:16" or "16:9". ``style``: "story" or "trailer".
     ``no_vision``: skip the Bloque 8 VLM frame analysis (segments get no
     ``visual_hint`` and the Director casts from the idea alone).
+    ``max_scenes``: maximum number of scenes/segments to cut (default 14).
+    ``script``: optional exact narration lines (one per line, in scene
+    order); the Director uses ONLY these lines instead of inventing dialogue
+    from the whisper transcript hints.
 
     Fetches the source into ``00_source/``, segments it into clean 16 fps
     clips with whisper transcript hints, describes every representative frame
@@ -175,7 +181,11 @@ def create_from_video(
     (project_dir / SOURCE_SUBDIR).mkdir(parents=True, exist_ok=True)
     fetch_source_video(project_dir, source, start=start, end=end)
     segments = segment_source_video(
-        project_dir, aspect_ratio=aspect, describe_visuals=not no_vision
+        project_dir,
+        aspect_ratio=aspect,
+        describe_visuals=not no_vision,
+        max_segments=max_scenes,
+        vision_context=idea,
     )
     manifest = generate_v2v_manifest(
         idea,
@@ -186,6 +196,7 @@ def create_from_video(
         style_mode=style,
         aspect_ratio=aspect,
         subtitle_language=subtitle_lang,
+        script=script,
     )
     # The folder was pre-created for the source assets: force the slug.
     manifest.project_id = project_slug
@@ -262,15 +273,24 @@ def render_episode(
     stage: str = "all",
     force: bool = False,
     no_unload: bool = False,
+    scene: int | None = None,
+    hq: bool = True,
+    use_vace: bool = False,
 ) -> dict:
     """Render keyframes and clips through ComfyUI (stage: all|images|clips).
 
     Requires ComfyUI to be running; frees Strata from VRAM first unless
     ``no_unload`` is set. ``force`` re-renders scenes regardless of status.
+    ``scene`` processes exactly one scene even if it is already rendered.
+    ``hq`` selects the Bloque 6 cinema-quality clip route (Wan 20 steps,
+    CFG 3.5, no 4-step LoRAs); ``use_vace`` opts a v2v project into the Wan
+    VACE source-segment route (the safe default is Wan 2.2 I2V).
     """
     if stage not in _RENDER_STAGES:
         msg = "stage must be one of: all, images, clips"
         raise ValueError(msg)
+    if scene is not None and scene < 1:
+        raise ValueError("scene must be >= 1")
     project_dir = _resolve_project_dir(project)
     settings = get_settings()
     manifest = load_manifest(project_dir)
@@ -318,6 +338,7 @@ def render_episode(
                     manifest,
                     settings=settings,
                     client=client,
+                    scene=scene,
                     force=force,
                 )
             )
@@ -328,7 +349,10 @@ def render_episode(
                     manifest,
                     settings=settings,
                     client=client,
+                    scene=scene,
                     force=force,
+                    hq=hq,
+                    use_vace=use_vace,
                 )
             )
     finally:

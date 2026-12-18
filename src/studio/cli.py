@@ -302,6 +302,25 @@ def from_video(
             ),
         ),
     ] = False,
+    max_scenes: Annotated[
+        int,
+        typer.Option(
+            "--max-scenes",
+            help="Maximum number of scenes/segments to cut from the source (default 14).",
+        ),
+    ] = 14,
+    script: Annotated[
+        str | None,
+        typer.Option(
+            "--script",
+            help=(
+                "Exact narration/script lines (one per line, in scene order). "
+                "The Director uses ONLY these lines verbatim (phoneticized ja "
+                "when --lang ja) instead of inventing dialogue from the Whisper "
+                "transcript hints."
+            ),
+        ),
+    ] = None,
 ) -> None:
     """Adapt an existing video into a new episode (Bloque 7: Wan VACE v2v).
 
@@ -340,6 +359,8 @@ def from_video(
                 project_dir,
                 aspect_ratio=aspect,
                 describe_visuals=not no_vision,
+                max_segments=max_scenes,
+                vision_context=idea,
             )
     except (FileNotFoundError, RuntimeError, OSError) as exc:
         console.print(f"[red]from-video failed:[/red] {escape(str(exc))}")
@@ -356,6 +377,7 @@ def from_video(
             style_mode=style,
             aspect_ratio=aspect,
             subtitle_language=subtitle_lang,
+            script=script,
         )
     except DirectorError as exc:
         console.print(f"[red]Director failed:[/red] {escape(str(exc))}")
@@ -585,15 +607,15 @@ def render(
             ),
         ),
     ] = False,
-    i2v: Annotated[
+    vace: Annotated[
         bool,
         typer.Option(
-            "--i2v",
+            "--vace",
             help=(
-                "Force the Wan 2.2 I2V route (keyframe -> clip) even in v2v_mode "
-                "projects: each transformed keyframe animates directly, never "
-                "reading the source segment (the VACE depth preprocessor can "
-                "misread burned-in subtitles/2D art as deformed 3D bumps)."
+                "Opt into the Wan VACE route (source segment -> clip) in "
+                "v2v_mode projects. Default is the safe Wan 2.2 I2V route "
+                "(keyframe -> clip): the VACE depth preprocessor can misread "
+                "burned-in subtitles/2D art as deformed 3D bumps."
             ),
         ),
     ] = False,
@@ -661,7 +683,7 @@ def render(
                 width=width,
                 height=height,
                 hq=hq,
-                use_vace=not i2v,
+                use_vace=vace,
             )
             failures += _print_results(
                 "clips", _result_rows(clip_results, lambda r: f"scene {r.scene_id:02d}")
@@ -966,13 +988,25 @@ def build(
             help="Cinema HQ clips (Wan 20 steps, CFG 3.5, no 4-step LoRAs).",
         ),
     ] = False,
-    i2v: Annotated[
+    vace: Annotated[
         bool,
         typer.Option(
-            "--i2v",
+            "--vace",
             help=(
-                "Force the Wan 2.2 I2V route (keyframe -> clip) even in v2v_mode "
-                "projects instead of Wan VACE over the source segments."
+                "Opt into the Wan VACE route (source segment -> clip) in "
+                "v2v_mode projects instead of the safe default Wan 2.2 I2V route."
+            ),
+        ),
+    ] = False,
+    stop_after_images: Annotated[
+        bool,
+        typer.Option(
+            "--stop-after-images",
+            help=(
+                "Render ONLY the keyframes (stage=images) and stop: review them "
+                "with 'studio inspect', mark bad scenes needs_redo, then run "
+                "build again to animate. No clips, foley, music, tts, subtitles "
+                "or assembly."
             ),
         ),
     ] = False,
@@ -987,13 +1021,21 @@ def build(
     """Run everything pending in order: render -> foley -> music -> tts -> subtitles -> assemble."""
     render(
         project_dir,
-        stage="all",
+        stage="images" if stop_after_images else "all",
         scene=None,
         force=stage_all,
         no_unload=no_unload,
         hq=hq,
-        i2v=i2v,
+        vace=vace,
     )
+    if stop_after_images:
+        console.print(
+            "[green]Keyframes rendered.[/green] Review them with "
+            "[bold]studio inspect projects/<slug>[/bold], mark bad scenes "
+            "[bold]needs_redo[/bold], then run [bold]studio build[/bold] "
+            "again to animate."
+        )
+        return
     if comfy.mmaudio_workflow_path() is not None:
         foley(project_dir, scene=None, force=stage_all, no_unload=no_unload)
     if _music_pending(project_dir, stage_all=stage_all):

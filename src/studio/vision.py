@@ -81,18 +81,27 @@ def _load_vlm(model_id: str, device: str) -> tuple[Any, Any]:
     return model, processor
 
 
-def _describe_frame(model: Any, processor: Any, frame_path: Path) -> str:
-    """One frame -> one factual description through the VLM chat template."""
+def _describe_frame(
+    model: Any, processor: Any, frame_path: Path, *, extra_context: str = ""
+) -> str:
+    """One frame -> one factual description through the VLM chat template.
+
+    ``extra_context`` (episode idea and/or the previous frame's hint) is
+    prepended to :data:`VISION_PROMPT` as continuity context; the base prompt
+    still rules that ONLY what is literally visible in THIS frame may be
+    described.
+    """
     import torch
     from PIL import Image
 
     image = Image.open(frame_path).convert("RGB")
+    prompt_text_block = f"{extra_context}\n\n{VISION_PROMPT}" if extra_context else VISION_PROMPT
     messages = [
         {
             "role": "user",
             "content": [
                 {"type": "image"},
-                {"type": "text", "text": VISION_PROMPT},
+                {"type": "text", "text": prompt_text_block},
             ],
         }
     ]
@@ -107,6 +116,29 @@ def _describe_frame(model: Any, processor: Any, frame_path: Path) -> str:
     return processor.batch_decode([new_tokens], skip_special_tokens=True)[0].strip()
 
 
+def _frame_context(context: str, previous_hint: str) -> str:
+    """Continuity blocks prepended to one frame's VLM prompt.
+
+    ``context`` is the episode idea / character brief; ``previous_hint`` is
+    the previous frame's description from the SAME pass (empty for the first
+    frame). Both are continuity-only: the wording pins the VLM to describe
+    ONLY what is literally visible in the current frame.
+    """
+    blocks: list[str] = []
+    if context:
+        blocks.append(
+            "Episode context (for character/room continuity only — describe "
+            f"ONLY what is literally visible in THIS frame): {context}"
+        )
+    if previous_hint:
+        blocks.append(
+            "Previous shot context (for character/room continuity only — "
+            "describe ONLY what is literally visible in THIS frame): "
+            f"{previous_hint}"
+        )
+    return "\n\n".join(blocks)
+
+
 def describe_frames(
     frame_paths: Sequence[Path | str],
     *,
@@ -114,6 +146,7 @@ def describe_frames(
     model: Any | None = None,
     processor: Any | None = None,
     no_unload: bool = False,
+    context: str = "",
 ) -> list[str]:
     """Describe each frame with the local VLM; one string per frame, in order.
 
@@ -121,6 +154,13 @@ def describe_frames(
     disabled (``VISION_ENABLED=false``), so callers can always zip the hints
     with their frames. Otherwise each frame gets the strict 2-3 sentence
     factual description (:data:`VISION_PROMPT`).
+
+    Continuity: ``context`` (the episode idea / character brief) is injected
+    into every frame's prompt, and each frame after the first also receives
+    the previous frame's description from this same pass under the wording
+    "Previous shot context (for character/room continuity only — describe
+    ONLY what is literally visible in THIS frame): ...". The VLM may use it
+    to keep hair, clothing and the room consistent, never to invent content.
 
     On CUDA devices the VRAM handshake runs before the model loads: Strata is
     unloaded (unless ``no_unload``) and ComfyUI memory is freed — the same
@@ -147,7 +187,12 @@ def describe_frames(
         model, processor = _load_vlm(settings.vision_model, settings.vision_device)
 
     try:
-        return [_describe_frame(model, processor, path) for path in paths]
+        descriptions: list[str] = []
+        for path in paths:
+            previous_hint = descriptions[-1] if descriptions else ""
+            extra_context = _frame_context(context, previous_hint)
+            descriptions.append(_describe_frame(model, processor, path, extra_context=extra_context))
+        return descriptions
     finally:
         # Drop our references (injected objects survive for the caller) and
         # hand the VRAM back before the next GPU stage allocates.

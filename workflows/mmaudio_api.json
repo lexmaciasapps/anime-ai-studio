@@ -24,7 +24,7 @@
     },
     "class_type": "VHS_LoadVideo",
     "_meta": {
-      "title": "Load Video (Upload) 🎥🅥🅗🅢",
+      "title": "Load Video (Upload) \ud83c\udfa5\ud83c\udd65\ud83c\udd57\ud83c\udd62",
       "cnr_id": "comfyui-videohelpersuite",
       "aux_id": "Kosinkadink/ComfyUI-VideoHelperSuite",
       "ver": "775ae691ecbab6a6d09a2c186f95d130cf8a10d3"
@@ -63,52 +63,6 @@
       "ver": "8eaeb72edc3aaf2059b57f2d96a1f6f689f19ae2"
     }
   },
-  "97": {
-    "inputs": {
-      "frame_rate": [
-        "105",
-        5
-      ],
-      "loop_count": 0,
-      "filename_prefix": "MMaudio",
-      "format": "video/h264-mp4",
-      "pix_fmt": "yuv420p",
-      "crf": 19,
-      "save_metadata": true,
-      "trim_to_audio": false,
-      "pingpong": false,
-      "save_output": false,
-      "images": [
-        "91",
-        0
-      ],
-      "audio": [
-        "92",
-        0
-      ]
-    },
-    "class_type": "VHS_VideoCombine",
-    "_meta": {
-      "title": "Video Combine 🎥🅥🅗🅢",
-      "cnr_id": "comfyui-videohelpersuite",
-      "aux_id": "Kosinkadink/ComfyUI-VideoHelperSuite",
-      "ver": "775ae691ecbab6a6d09a2c186f95d130cf8a10d3"
-    }
-  },
-  "98": {
-    "inputs": {
-      "audio": [
-        "92",
-        0
-      ]
-    },
-    "class_type": "PreviewAudio",
-    "_meta": {
-      "title": "Preview Audio",
-      "cnr_id": "comfy-core",
-      "ver": "0.48.0"
-    }
-  },
   "102": {
     "inputs": {
       "vae_model": "mmaudio_vae_44k_fp16.safetensors",
@@ -133,7 +87,7 @@
     },
     "class_type": "VHS_VideoInfo",
     "_meta": {
-      "title": "Video Info 🎥🅥🅗🅢",
+      "title": "Video Info \ud83c\udfa5\ud83c\udd65\ud83c\udd57\ud83c\udd62",
       "cnr_id": "comfyui-videohelpersuite",
       "aux_id": "Kosinkadink/ComfyUI-VideoHelperSuite",
       "ver": "775ae691ecbab6a6d09a2c186f95d130cf8a10d3"

@@ -53,6 +53,8 @@ ACE_STEP_WORKFLOW = "ace_step_music_api.json"
 MMAUDIO_WORKFLOW = "mmaudio_api.json"
 #: Bloque 7: Wan VACE video-to-video workflow (source segment -> live-action clip).
 WAN_VACE_WORKFLOW = "wan_vace_v2v_api.json"
+#: Wan 2.2 First-Last-Frame-to-Video workflow (start keyframe -> end keyframe).
+WAN_FLF2V_WORKFLOW = "wan22_flf2v_api.json"
 
 # Z-Image-Turbo native keyframe resolution (the spec pins environment shots to it).
 Z_IMAGE_WIDTH = 720
@@ -221,6 +223,12 @@ def vace_workflow_path() -> Path | None:
     return path if path.is_file() else None
 
 
+def flf2v_workflow_path() -> Path | None:
+    """Path to the Wan 2.2 FLF2V workflow JSON, or None when not installed."""
+    path = _workflow_dir() / WAN_FLF2V_WORKFLOW
+    return path if path.is_file() else None
+
+
 def find_nodes_by_class(workflow: dict[str, Any], class_type: str) -> list[str]:
     """Node ids whose ``class_type`` matches, in workflow order."""
     return [
@@ -312,6 +320,20 @@ def wan_prompt_nodes(workflow: dict[str, Any]) -> tuple[str, str]:
     negative = _link_target(inputs.get("negative"))
     if positive is None or negative is None:
         raise ValueError("WanImageToVideo has no positive/negative conditioning links")
+    return positive, negative
+
+
+def wan_flf2v_nodes(workflow: dict[str, Any]) -> tuple[str, str]:
+    """Return ``(positive_id, negative_id)`` CLIPTextEncode ids via
+    ``WanFirstLastFrameToVideo`` (the FLF2V conditioning node)."""
+    flf2v = _require_single(workflow, "WanFirstLastFrameToVideo")
+    inputs = workflow[flf2v].get("inputs") or {}
+    positive = _link_target(inputs.get("positive"))
+    negative = _link_target(inputs.get("negative"))
+    if positive is None or negative is None:
+        raise ValueError(
+            "WanFirstLastFrameToVideo has no positive/negative conditioning links"
+        )
     return positive, negative
 
 
@@ -420,36 +442,60 @@ def _apply_wan_hq_mode(patched: dict[str, Any]) -> None:
             patched[target]["inputs"]["value"] = _HQ_SWITCH_TITLES[title]
 
 
-def patch_wan_i2v_workflow(
-    workflow: dict[str, Any],
-    *,
-    image: str,
-    motion_prompt: str,
-    width: int,
-    height: int,
-    duration_sec: float,
-    seed: int,
-    hq: bool = False,
-) -> dict[str, Any]:
-    """Patch Wan 2.2 I2V for one animated clip.
+#: Motion-drift guards appended to the Wan negative prompt from the scene's
+#: motion_prompt. Wan 2.2 hallucinates motion nobody asked for: a cheerful
+#: grin on a dead or tense face, a corpse sitting up. The guards are English
+#: negative tokens, appended ONLY when the motion_prompt does not already ask
+#: for that expression/motion, so the workflow's own negative base is kept.
+_SMILE_REQUEST_WORDS = ("smil", "laugh", "grin", "cheerful")
+_MOTIONLESS_REQUEST_WORDS = ("motionless", "corpse", "dead", "still", "lying")
+_ANTI_SMILE_GUARD = (
+    ", smiling, grinning, laughing, cheerful happy expression, "
+    "wide open laughing mouth"
+)
+_ANTI_MOTION_GUARD = ", sitting up, standing up, lifting head, waking up, moving body"
 
-    Only the active ``KSamplerAdvanced`` (``add_noise='enable'``) gets the seed;
-    the workflow's own negative guard is preserved untouched on purpose.
 
-    ``hq=True`` selects the Bloque 6 cinema-quality route: the 4-step
-    acceleration LoRAs are disabled (strength 0 and the master switch OFF), the
-    sampler runs 20 steps at CFG 3.5 with the noise split at step 10.
+def _wan_motion_negative_guards(motion_prompt: str) -> str:
+    """Negative-prompt suffix suppressing Wan's motion drift for this scene.
+
+    - No smile/laugh words in the request -> append the anti-smile guard
+      (Wan otherwise grins on dead or tense faces).
+    - Motionless/dead/lying words in the request -> append the anti-motion
+      guard (Wan otherwise makes the body sit up, lift its head or wake up).
     """
-    patched = copy.deepcopy(workflow)
-    patched[_require_single(patched, "LoadImage")]["inputs"]["image"] = image
+    lowered = motion_prompt.lower()
+    guards = ""
+    if not any(word in lowered for word in _SMILE_REQUEST_WORDS):
+        guards += _ANTI_SMILE_GUARD
+    if any(word in lowered for word in _MOTIONLESS_REQUEST_WORDS):
+        guards += _ANTI_MOTION_GUARD
+    return guards
 
-    positive, _negative = wan_prompt_nodes(patched)
-    patched[positive]["inputs"]["text"] = motion_prompt
 
-    i2v = _require_single(patched, "WanImageToVideo")
-    patched[i2v]["inputs"]["width"] = width
-    patched[i2v]["inputs"]["height"] = height
+def _append_wan_negative_guards(
+    patched: dict[str, Any], negative_id: str, motion_prompt: str
+) -> None:
+    """Append the motion-drift guards to one Wan negative CLIPTextEncode, in place."""
+    guards = _wan_motion_negative_guards(motion_prompt)
+    if not guards:
+        return
+    inputs = patched[negative_id].get("inputs")
+    if not isinstance(inputs, dict):
+        return
+    inputs["text"] = str(inputs.get("text", "")) + guards
 
+
+def _finish_wan_clip_patch(
+    patched: dict[str, Any], *, duration_sec: float, seed: int, hq: bool
+) -> None:
+    """Duration value, HQ mode and the active KSamplerAdvanced seed, in place.
+
+    Shared tail of the Wan 2.2 I2V and FLF2V patchers: the single
+    ``Float (Duration)`` node drives the latent length through the workflow's
+    own math chain, ``hq=True`` pins the Bloque 6 cinema route, and only the
+    active (``add_noise='enable'``) sampler receives the seed.
+    """
     duration_ids = find_nodes_by_title(patched, "Float (Duration)")
     if len(duration_ids) != 1:
         raise ValueError(
@@ -471,6 +517,89 @@ def patch_wan_i2v_workflow(
             f"found {len(active)}"
         )
     patched[active[0]]["inputs"]["noise_seed"] = seed
+
+
+def patch_wan_i2v_workflow(
+    workflow: dict[str, Any],
+    *,
+    image: str,
+    motion_prompt: str,
+    width: int,
+    height: int,
+    duration_sec: float,
+    seed: int,
+    hq: bool = False,
+) -> dict[str, Any]:
+    """Patch Wan 2.2 I2V for one animated clip.
+
+    Only the active ``KSamplerAdvanced`` (``add_noise='enable'``) gets the seed.
+    The workflow's own negative base is preserved and EXTENDED with the
+    motion-drift guards (:func:`_wan_motion_negative_guards`): an anti-smile
+    token block unless the motion_prompt asks for a smile, and an anti-motion
+    token block when the motion_prompt describes a motionless/dead/lying body
+    (Wan 2.2 otherwise grins on dead faces and animates corpses).
+
+    ``hq=True`` selects the Bloque 6 cinema-quality route: the 4-step
+    acceleration LoRAs are disabled (strength 0 and the master switch OFF), the
+    sampler runs 20 steps at CFG 3.5 with the noise split at step 10.
+    """
+    patched = copy.deepcopy(workflow)
+    patched[_require_single(patched, "LoadImage")]["inputs"]["image"] = image
+
+    positive, negative = wan_prompt_nodes(patched)
+    patched[positive]["inputs"]["text"] = motion_prompt
+    _append_wan_negative_guards(patched, negative, motion_prompt)
+
+    i2v = _require_single(patched, "WanImageToVideo")
+    patched[i2v]["inputs"]["width"] = width
+    patched[i2v]["inputs"]["height"] = height
+
+    _finish_wan_clip_patch(patched, duration_sec=duration_sec, seed=seed, hq=hq)
+    return patched
+
+
+def patch_wan_flf2v_workflow(
+    workflow: dict[str, Any],
+    *,
+    image: str,
+    end_image: str,
+    motion_prompt: str,
+    width: int,
+    height: int,
+    duration_sec: float,
+    seed: int,
+    hq: bool = False,
+) -> dict[str, Any]:
+    """Patch the Wan 2.2 First-Last-Frame-to-Video workflow for one clip.
+
+    Mirrors :func:`patch_wan_i2v_workflow` but the clip is animated from the
+    START keyframe to the END keyframe: ``image`` lands on the LoadImage wired
+    into ``WanFirstLastFrameToVideo.start_image`` and ``end_image`` on the one
+    wired into ``end_image`` (traced structurally, never by hard-coded id).
+    The motion-drift negative guards and the shared duration/HQ/seed tail are
+    identical to the I2V route.
+    """
+    patched = copy.deepcopy(workflow)
+    flf2v = _require_single(patched, "WanFirstLastFrameToVideo")
+    flf2v_inputs = patched[flf2v].get("inputs") or {}
+    start_id = _link_target(flf2v_inputs.get("start_image"))
+    end_id = _link_target(flf2v_inputs.get("end_image"))
+    if start_id is None or end_id is None:
+        raise ValueError(
+            "WanFirstLastFrameToVideo needs start_image/end_image links to "
+            "LoadImage nodes"
+        )
+    patched[start_id]["inputs"]["image"] = image
+    patched[end_id]["inputs"]["image"] = end_image
+
+    positive, negative = wan_flf2v_nodes(patched)
+    patched[positive]["inputs"]["text"] = motion_prompt
+    _append_wan_negative_guards(patched, negative, motion_prompt)
+
+    patched[flf2v]["inputs"]["width"] = width
+    patched[flf2v]["inputs"]["height"] = height
+
+    _finish_wan_clip_patch(patched, duration_sec=duration_sec, seed=seed, hq=hq)
     return patched
 
 
@@ -956,13 +1085,50 @@ def _find_character_image(project_dir: Path, slug: str) -> Path | None:
     return None
 
 
+#: Casting-reference scoring markers for ``_v2v_fallback_ref``: shots whose
+#: ``visual_hint`` carries a bonus marker (a face or a frontal/medium
+#: framing) are good casting references; shots carrying a penalty marker
+#: (hidden, turned-away, degraded or un-castable content) are avoided.
+#: "no face" also matches the "face" bonus, but the penalty dominates.
+_V2V_CAST_BONUS_MARKERS = ("face", "close-up", "eyes", "medium", "portrait")
+_V2V_CAST_PENALTY_MARKERS = (
+    "no face",
+    "no visible",
+    "faceless",
+    "from behind",
+    "back of",
+    "lower body",
+    "legs",
+    "face-down",
+    "blurry",
+    "abstract",
+)
+
+
+def _v2v_cast_score(visual_hint: str) -> float:
+    """Score one frame's ``visual_hint`` as a casting reference (higher = better)."""
+    hint = visual_hint.lower()
+    score = 0.0
+    for marker in _V2V_CAST_BONUS_MARKERS:
+        if marker in hint:
+            score += 1.0
+    for marker in _V2V_CAST_PENALTY_MARKERS:
+        if marker in hint:
+            score -= 3.0
+    return score
+
+
 def _v2v_fallback_ref(project_dir: Path, slug: str) -> Path | None:
     """Bloque 7 auto-cast: source frame to cast from when ``00_refs/`` is empty.
 
     A v2v project is driven entirely by the source video, so casting must
-    never depend on internet anime references: the representative frame of
-    the character's FIRST scene that has one on disk becomes the casting
-    reference (the caller copies it to ``00_refs/<slug>.png``). Returns
+    never depend on internet anime references: every scene frame where the
+    character appears is scored by its ``visual_hint`` (bonus for face and
+    frontal-framing markers, strong penalty for faceless / turned-away /
+    degraded shots) and the BEST on-disk frame becomes the casting reference
+    (the caller copies it to ``00_refs/<slug>.png``). Ties go to the earliest
+    scene. Only when no frame scores positively — the character is genuinely
+    faceless in every shot — does the first on-disk frame win. Returns
     ``None`` outside ``v2v_mode``, when the manifest is unreadable, or when
     no scene frame exists — keeping the classic "run studio refs first"
     failure for ordinary text-to-image projects.
@@ -975,13 +1141,23 @@ def _v2v_fallback_ref(project_dir: Path, slug: str) -> Path | None:
         return None
     if not manifest.v2v_mode:
         return None
+    best: tuple[float, Path] | None = None
+    first: Path | None = None
     for scene in manifest.scenes:
         if slug not in scene.character_refs or not scene.source_frame_path:
             continue
         frame = project_dir / scene.source_frame_path
-        if frame.is_file():
-            return frame
-    return None
+        if not frame.is_file():
+            continue
+        if first is None:
+            first = frame
+        score = _v2v_cast_score(scene.visual_hint or "")
+        # Strict > keeps the earliest scene on ties (deterministic).
+        if best is None or score > best[0]:
+            best = (score, frame)
+    if best is not None and best[0] > 0:
+        return best[1]
+    return first
 
 
 def cast_characters(
@@ -1169,7 +1345,9 @@ def _v2v_keyframe_prompt(
     in the source frame. Copying the drawn anime eye proportions produced
     Pixar doll faces instead of real humans, so the old
     "preserve every exact visual detail ... exact eye color and shape"
-    formula is PROHIBITED. Faceless/aura/torso-only shots (when
+    formula is PROHIBITED. The FACING LOCK clause keeps the direction the
+    character faces in picture 1 (a back-facing or prone character is never
+    turned toward the camera). Faceless/aura/torso-only shots (when
     ``scene_prompt`` explicitly says so via ``_FACELESS_SHOT_MARKERS``)
     instead preserve silhouettes, darkness and glowing aura highlights
     WITHOUT any facial formula, so no extra human head is invented (a cast
@@ -1179,13 +1357,19 @@ def _v2v_keyframe_prompt(
     scene/character context.
     """
     framing = "widescreen 16:9 anamorphic" if landscape else "vertical 9:16"
-    # Framing/zoom + environment preservation: Qwen Edit kept re-zooming out
-    # and inventing background objects that were not in the source frame.
+    # Framing/zoom + environment + facing preservation: Qwen Edit kept
+    # re-zooming out, inventing background objects that were not in the source
+    # frame, and — worst — turning back-facing or prone characters toward the
+    # camera, destroying the source composition it must reproduce shot for shot.
     preservation = (
         " Preserve picture 1's exact framing, camera distance and zoom level — "
         "do NOT zoom out, reframe or crop differently. Keep picture 1's "
         "background environment exactly as it is: same location, same objects, "
-        "same lighting; never add, remove or replace background objects."
+        "same lighting; never add, remove or replace background objects. "
+        "FACING LOCK: preserve the exact direction the character faces in "
+        "picture 1 — if they face away from the camera, are seen from behind, "
+        "or lie prone/face-down, keep that exact orientation; NEVER turn a "
+        "back-facing or prone character toward the camera."
     )
     lowered = scene_prompt.lower()
     if any(marker in lowered for marker in _FACELESS_SHOT_MARKERS):
@@ -1409,6 +1593,21 @@ def _resolve_source_segment(project_dir: Path, scene: Scene) -> Path | None:
     return candidate if candidate.is_file() else None
 
 
+def _resolve_end_image(project_dir: Path, scene: Scene) -> Path | None:
+    """The scene's FLF2V end keyframe on disk, or None.
+
+    Scenes without ``end_image_path`` (the normal case) never touch the
+    First-Last-Frame route: a missing end frame degrades to plain Wan 2.2 I2V
+    instead of failing the clip.
+    """
+    if not scene.end_image_path:
+        return None
+    candidate = Path(scene.end_image_path)
+    if not candidate.is_absolute():
+        candidate = project_dir / candidate
+    return candidate if candidate.is_file() else None
+
+
 def _resolve_vace_clip_size(
     manifest: ProjectManifest,
     width: int | None,
@@ -1511,6 +1710,52 @@ def _render_one_clip(
     return download_view(client, base_url, items[0], dest), seed
 
 
+def _render_one_clip_flf2v(
+    project_dir: Path,
+    scene: Scene,
+    keyframe: Path,
+    end_image: Path,
+    settings: Settings,
+    client: httpx.Client,
+    width: int,
+    height: int,
+    hq: bool = False,
+) -> tuple[Path, int]:
+    """One clip animated from the start keyframe to the end keyframe (FLF2V).
+
+    Mirrors :func:`_render_one_clip` but queues ``wan22_flf2v_api.json``:
+    both keyframes are uploaded and wired into ``WanFirstLastFrameToVideo``
+    (start_image/end_image), so the clip interpolates between the two poses
+    instead of drifting freely from the first one.
+    """
+    base_url = settings.comfyui_url
+    client_id = uuid.uuid4().hex
+    seed = scene.seed
+    if seed is None:
+        seed = _new_seed()
+        scene.seed = seed
+    uploaded_start = upload_image(client, base_url, keyframe)
+    uploaded_end = upload_image(client, base_url, end_image)
+    workflow = patch_wan_flf2v_workflow(
+        load_workflow(WAN_FLF2V_WORKFLOW),
+        image=uploaded_start,
+        end_image=uploaded_end,
+        motion_prompt=scene.motion_prompt,
+        width=width,
+        height=height,
+        duration_sec=scene.duration_sec,
+        seed=seed,
+        hq=hq,
+    )
+    prompt_id = queue_prompt(client, base_url, workflow, client_id)
+    entry = wait_for_completion(client, base_url, prompt_id, client_id=client_id)
+    items = extract_output_items(entry)
+    if not items:
+        raise RuntimeError("ComfyUI returned no output for the FLF2V prompt")
+    dest = project_dir / "02_clips" / scene_asset_filename(scene.scene_id, "mp4")
+    return download_view(client, base_url, items[0], dest), seed
+
+
 def _resolve_clip_size(
     manifest: ProjectManifest,
     width: int | None,
@@ -1543,7 +1788,7 @@ def render_clips(
     width: int | None = None,
     height: int | None = None,
     hq: bool = False,
-    use_vace: bool = True,
+    use_vace: bool = False,
 ) -> list[SceneRenderResult]:
     """Render Wan 2.2 I2V clips for scenes that already have a keyframe.
 
@@ -1554,15 +1799,21 @@ def render_clips(
     720x1280 or 1280x720 with ``hq=True``). ``manifest.json`` is persisted
     immediately after each clip.
 
-    Bloque 7: in ``v2v_mode`` manifests (with the VACE workflow installed),
-    scenes whose ``source_clip_path`` segment is on disk instead render through
-    Wan VACE over the source segment at the VACE sizes (544x960 / 720x1280;
-    16:9 transposes); scenes without a segment keep the I2V route.
+    Wan 2.2 I2V (keyframe -> clip via ``wan22_i2v_api.json``) is the safe
+    DEFAULT route everywhere, ``v2v_mode`` projects included: the VACE depth
+    preprocessor can misread burned-in subtitles and 2D cel art as 3D bumps,
+    deforming faces and baking garbage text into the clip.
 
-    ``use_vace=False`` forces the plain Wan 2.2 I2V route (keyframe -> clip via
-    ``wan22_i2v_api.json``) even in ``v2v_mode`` projects whose segments are on
-    disk: the VACE depth preprocessor can misread burned-in subtitles and 2D cel
-    art as 3D bumps, deforming faces and baking garbage text into the clip.
+    Bloque 7 opt-in: ``use_vace=True`` in ``v2v_mode`` manifests (with the VACE
+    workflow installed) renders scenes whose ``source_clip_path`` segment is on
+    disk through Wan VACE over the source segment at the VACE sizes
+    (544x960 / 720x1280; 16:9 transposes); scenes without a segment keep the
+    I2V route.
+
+    First-Last-Frame route: a scene whose ``end_image_path`` is set AND on disk
+    (with ``wan22_flf2v_api.json`` installed) animates from the start keyframe
+    to the end keyframe through ``WanFirstLastFrameToVideo`` instead of drifting
+    freely; this route only applies when the VACE route is not active.
     """
     settings = settings or get_settings()
     selected = {
@@ -1572,12 +1823,14 @@ def render_clips(
         )
     }
     clip_width, clip_height = _resolve_clip_size(manifest, width, height, hq)
-    # Bloque 7: when the manifest is in v2v_mode and the VACE workflow is
-    # installed, scenes whose source segment is on disk animate through Wan
-    # VACE (source segment + keyframe); everything else keeps the I2V route.
-    # ``use_vace=False`` (CLI ``--i2v``) opts out and always animates the
-    # transformed keyframe directly with wan22_i2v_api.json.
+    # Wan 2.2 I2V is the default route. Bloque 7's VACE route is an explicit
+    # opt-in (CLI ``--vace``): when the manifest is in v2v_mode and the VACE
+    # workflow is installed, scenes whose source segment is on disk animate
+    # through Wan VACE (source segment + keyframe); everything else keeps the
+    # I2V route. Scenes with an end keyframe instead take the First-Last-Frame
+    # route when the VACE route is not active.
     route_vace = use_vace and manifest.v2v_mode and vace_workflow_path() is not None
+    route_flf2v = flf2v_workflow_path() is not None
     vace_width, vace_height = _resolve_vace_clip_size(manifest, width, height, hq)
     owns_client = client is None
     client = client or default_client()
@@ -1631,17 +1884,36 @@ def render_clips(
                     )
                 )
                 continue
+            # First-Last-Frame route: an end keyframe on disk (and the FLF2V
+            # workflow installed) interpolates start -> end; otherwise plain
+            # Wan 2.2 I2V drifts freely from the start keyframe.
+            end_image = _resolve_end_image(project_dir, target) if route_flf2v else None
+            route_detail = ""
             try:
-                path, seed = _render_one_clip(
-                    project_dir,
-                    target,
-                    keyframe,
-                    settings,
-                    client,
-                    clip_width,
-                    clip_height,
-                    hq,
-                )
+                if end_image is not None:
+                    path, seed = _render_one_clip_flf2v(
+                        project_dir,
+                        target,
+                        keyframe,
+                        end_image,
+                        settings,
+                        client,
+                        clip_width,
+                        clip_height,
+                        hq,
+                    )
+                    route_detail = " (flf2v)"
+                else:
+                    path, seed = _render_one_clip(
+                        project_dir,
+                        target,
+                        keyframe,
+                        settings,
+                        client,
+                        clip_width,
+                        clip_height,
+                        hq,
+                    )
             except _RENDER_ERRORS as exc:
                 results.append(SceneRenderResult(target.scene_id, "failed", detail=str(exc)))
                 continue
@@ -1650,7 +1922,7 @@ def render_clips(
             persist_manifest(project_dir, manifest)
             results.append(
                 SceneRenderResult(
-                    target.scene_id, "rendered", path=path, detail=f"seed {seed}"
+                    target.scene_id, "rendered", path=path, detail=f"seed {seed}{route_detail}"
                 )
             )
     finally:

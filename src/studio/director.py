@@ -229,6 +229,7 @@ def _build_v2v_user_prompt(
     style_mode: str,
     aspect_ratio: str,
     subtitle_language: str | None,
+    script: str | None = None,
 ) -> str:
     """Director prompt for the v2v route: one scene per source segment."""
     lines = [
@@ -261,6 +262,26 @@ def _build_v2v_user_prompt(
         )
         # Real glowing eyes, zero cartoon doll eyes, zero invented faces.
         lines.append(V2V_AURA_EYE_RULES)
+    if script is not None:
+        script_lines = [line.strip() for line in script.splitlines() if line.strip()]
+        if script_lines:
+            numbered = "; ".join(
+                f'[{index}] "{line}"' for index, line in enumerate(script_lines, start=1)
+            )
+            lines.append(
+                "SCRIPT LOCK — the user supplied the EXACT narration script for "
+                f"this reel. Use ONLY these lines, in this order, one per scene: "
+                f"{numbered}. Scene i uses script line i; scenes beyond the last "
+                'line get narration_text: "". NEVER invent, replace, translate or '
+                "extend the script, and NEVER take dialogue from the whisper "
+                "transcript hints (they are reference context only)."
+            )
+            if language == "ja":
+                lines.append(
+                    "For language ja, write every script line phoneticized in "
+                    "hiragana/katakana ONLY (never kanji), keeping the exact "
+                    "wording, order and intent of each line."
+                )
     lines += [
         (
             f"You MUST write exactly {len(segments)} scenes, in the same order, with "
@@ -271,8 +292,8 @@ def _build_v2v_user_prompt(
         f"Reel language: {language} (narration in this language).",
         f"Style mode: {style_mode}. Aspect ratio: {aspect_ratio}.",
         (
-            "Each scene covers one short source window (typically 1.6-3.2 s) and "
-            "long sources can yield up to ~40 scenes: keep narration_text to "
+            "Each scene covers one short source window (typically 2.5-5.0 s) and "
+            "long sources are capped at 14 scenes: keep narration_text to "
             "7-10 words or empty it for pure-action scenes with a descriptive "
             "sfx_cue, and never truncate, merge or renumber the scene list."
         ),
@@ -372,6 +393,7 @@ def generate_v2v_manifest(
     style_mode: str = "story",
     aspect_ratio: str = "9:16",
     subtitle_language: str | None = None,
+    script: str | None = None,
 ) -> ProjectManifest:
     """Generate a v2v-mode :class:`ProjectManifest` from source-video segments.
 
@@ -382,12 +404,14 @@ def generate_v2v_manifest(
     are stamped from the segment data (never from the LLM). The Director writes
     the creative fields: ``character_profiles``, per-character ``voice_instruct``,
     ``narration_text`` (hiragana/katakana ja by default), ``subtitle_text``,
-    ``image_prompt`` and ``motion_prompt``.
+    ``image_prompt`` and ``motion_prompt``. When ``script`` is given (one line
+    per scene), the Director uses ONLY those exact lines for ``narration_text``
+    — never inventing dialogue from the whisper transcript hints.
     """
     if not segments:
         raise DirectorError("v2v generation needs at least one source segment")
     total = sum(float(segment["duration_sec"]) for segment in segments)
-    # Segment durations are rounded to 3 decimals; with up to ~40 segments the
+    # Segment durations are rounded to 3 decimals; with up to 14 segments the
     # accumulated rounding drift (~0.02 s) must not reject a source that sits
     # exactly on the 15-95 s boundary (e.g. a full 95.0 s clip).
     if not 15.0 - 0.05 <= total <= 95.0 + 0.05:
@@ -407,7 +431,14 @@ def generate_v2v_manifest(
         {
             "role": "user",
             "content": _build_v2v_user_prompt(
-                idea, segments, language, slug, style_mode, aspect_ratio, subtitle_language
+                idea,
+                segments,
+                language,
+                slug,
+                style_mode,
+                aspect_ratio,
+                subtitle_language,
+                script,
             ),
         },
     ]

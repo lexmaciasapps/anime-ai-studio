@@ -334,7 +334,7 @@ def _segmentation_mocks(
         "_export_segment",
         lambda source, dest, start, length, *, aspect_ratio="9:16": dest.write_bytes(b"seg"),
     )
-    monkeypatch.setattr(v2v, "_export_frame", lambda video, dest, at: dest.write_bytes(b"frame"))
+    monkeypatch.setattr(v2v, "_export_frame", lambda video, dest, length: dest.write_bytes(b"frame"))
     monkeypatch.setattr(v2v, "_transcribe_segment", lambda source, start, length, *, model: "hola mundo")
 
 
@@ -351,9 +351,13 @@ def test_segment_source_video_stores_visual_hints(
     project = _make_project(tmp_path)
     _segmentation_mocks(monkeypatch, cuts=[2.5, 5.0, 7.5])
     seen: list[list[Path]] = []
+    contexts: list[str] = []
 
-    def fake_describe(paths: Any, *, settings: Any = None, no_unload: bool = False) -> list[str]:
+    def fake_describe(
+        paths: Any, *, settings: Any = None, no_unload: bool = False, context: str = ""
+    ) -> list[str]:
         seen.append([Path(p) for p in paths])
+        contexts.append(context)
         # One blank hint: it must be omitted, keeping Bloque 7-shaped segments.
         return ["young boy in the rain", "", "faceless shadow specter", ""]
 
@@ -372,9 +376,35 @@ def test_segment_source_video_stores_visual_hints(
     assert "visual_hint" not in segments[1]
     assert segments[2]["visual_hint"] == "faceless shadow specter"
     assert "visual_hint" not in segments[3]
+    # No vision_context passed: the continuity context stays empty.
+    assert contexts == [""]
     # Bloque 7 fields are untouched.
     assert segments[0]["source_frame_path"] == "00_source/frame_01.png"
     assert segments[0]["transcript_hint"] == "hola mundo"
+
+
+def test_segment_source_video_passes_vision_context_to_describe_frames(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``vision_context`` (the episode idea) reaches the VLM pass verbatim so
+    the Director's continuity brief conditions every frame description."""
+    project = _make_project(tmp_path)
+    _segmentation_mocks(monkeypatch, cuts=[2.5, 5.0, 7.5])
+    contexts: list[str] = []
+
+    def fake_describe(
+        paths: Any, *, settings: Any = None, no_unload: bool = False, context: str = ""
+    ) -> list[str]:
+        contexts.append(context)
+        return ["hint"] * len(list(paths))
+
+    monkeypatch.setattr(vision, "describe_frames", fake_describe)
+
+    v2v.segment_source_video(
+        project, settings=make_settings(), vision_context="Gon vs Pitou in the rain"
+    )
+
+    assert contexts == ["Gon vs Pitou in the rain"]
 
 
 def test_segment_source_video_describe_visuals_false_skips_vision(
@@ -652,3 +682,72 @@ def test_mcp_create_from_video_no_vision_opt_out(
 
     mcp_server.create_from_video("/videos/source.mp4", "Naruto defends")
     assert seen[-1]["describe_visuals"] is True
+
+
+# ---------------------------------------------------------------------------
+# Vision continuity: _frame_context wording + previous-hint chaining
+# ---------------------------------------------------------------------------
+
+
+def test_frame_context_wording() -> None:
+    only_context = vision._frame_context("Gon vs Pitou in the rain", "")
+    assert only_context == (
+        "Episode context (for character/room continuity only — describe "
+        "ONLY what is literally visible in THIS frame): Gon vs Pitou in the rain"
+    )
+
+    only_prev = vision._frame_context("", "A young man with orange hair")
+    assert only_prev == (
+        "Previous shot context (for character/room continuity only — "
+        "describe ONLY what is literally visible in THIS frame): "
+        "A young man with orange hair"
+    )
+
+    both = vision._frame_context("idea", "prev")
+    assert both.startswith("Episode context")
+    assert "\n\nPrevious shot context" in both
+    assert both.endswith(": prev")
+
+    assert vision._frame_context("", "") == ""
+
+
+def test_describe_frames_chains_previous_hint_from_same_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Each frame after the first receives the PREVIOUS frame's description
+    # from the SAME describe_frames pass, under the continuity-only wording.
+    frames = [tmp_path / f"frame_{index:02d}.png" for index in range(1, 4)]
+    for frame in frames:
+        frame.write_bytes(png_bytes())
+    settings = make_settings(vision_device="cpu")
+    model = _FakeModel()
+    processor = _FakeProcessor("A small child with spiky black hair stands in the rain.")
+
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("cpu vision must not run the VRAM handshake")
+
+    monkeypatch.setattr(vision, "unload_strata", _boom)
+    monkeypatch.setattr(vision, "free_comfyui", _boom)
+
+    hints = vision.describe_frames(
+        frames,
+        settings=settings,
+        model=model,
+        processor=processor,
+        context="Gon vs Pitou in the rain",
+    )
+    assert hints == ["A small child with spiky black hair stands in the rain."] * 3
+
+    texts = [call[0][0]["content"][1]["text"] for call in processor.chat_calls]
+    assert len(texts) == 3
+    # First frame: episode context only.
+    assert "Episode context (for character/room continuity only" in texts[0]
+    assert "Previous shot context" not in texts[0]
+    # Later frames: episode context + the previous frame's hint.
+    for text in texts[1:]:
+        assert "Episode context (for character/room continuity only" in text
+        assert (
+            "Previous shot context (for character/room continuity only — "
+            "describe ONLY what is literally visible in THIS frame): "
+            "A small child with spiky black hair stands in the rain."
+        ) in text
