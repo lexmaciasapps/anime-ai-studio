@@ -1090,10 +1090,16 @@ def _find_character_image(project_dir: Path, slug: str) -> Path | None:
 #: framing) are good casting references; shots carrying a penalty marker
 #: (hidden, turned-away, degraded or un-castable content) are avoided.
 #: "no face" also matches the "face" bonus, but the penalty dominates.
+#: The occlusion penalty is NARROWED to "no visible face/person/human": the
+#: broad "no visible" false-positived on VLM hints like "no visible
+#: non-human traits" (missing feline ears, not an occluded face), zeroing
+#: otherwise castable frames.
 _V2V_CAST_BONUS_MARKERS = ("face", "close-up", "eyes", "medium", "portrait")
 _V2V_CAST_PENALTY_MARKERS = (
     "no face",
-    "no visible",
+    "no visible face",
+    "no visible person",
+    "no visible human",
     "faceless",
     "from behind",
     "back of",
@@ -1330,7 +1336,11 @@ _FACELESS_SHOT_MARKERS = (
 
 
 def _v2v_keyframe_prompt(
-    landscape: bool, portraits: int, scene_prompt: str = ""
+    landscape: bool,
+    portraits: int,
+    scene_prompt: str = "",
+    *,
+    has_characters: bool = True,
 ) -> str:
     """Qwen Edit prompt for the v2v keyframe route (Bloque 7).
 
@@ -1352,7 +1362,14 @@ def _v2v_keyframe_prompt(
     instead preserve silhouettes, darkness and glowing aura highlights
     WITHOUT any facial formula, so no extra human head is invented (a cast
     portrait joining a faceless shot keeps the picture-2 performer
-    addendum). Burned-in subtitles are erased; only the 2D cel-shaded style
+    addendum). Pure environment / aura / energy shots
+    (``scene.character_refs == []``, passed as ``has_characters=False``)
+    take a DEDICATED people-free branch: the human-anatomy and performer
+    vocabulary made Qwen Edit hallucinate strangers (a child, a doll, a
+    neon back) inside abstract frames, so that branch forbids people,
+    characters, human bodies, stranger silhouettes and faces outright
+    while preserving the source framing and glowing energy highlights.
+    Burned-in subtitles are erased; only the 2D cel-shaded style
     is replaced. The scene's own ``image_prompt`` joins at the end as
     scene/character context.
     """
@@ -1372,7 +1389,26 @@ def _v2v_keyframe_prompt(
         "back-facing or prone character toward the camera."
     )
     lowered = scene_prompt.lower()
-    if any(marker in lowered for marker in _FACELESS_SHOT_MARKERS):
+    if not has_characters:
+        # Pure environment / aura / energy shot (scene.character_refs == []):
+        # NO human or performer vocabulary at all. The human branch below
+        # made Qwen Edit invent people inside abstract frames
+        # (gon_vs_pitou_v2 S02-S05/S07/S08: a child in a tube, a chibi
+        # doll, a neon back). No FACING LOCK either — there is no character
+        # to orient; the shot's own preservation wording covers framing.
+        prompt = (
+            f"Convert the 2D anime frame in picture 1 into an "
+            f"ultra-photorealistic 35mm live-action film still in {framing} "
+            f"framing. Pure environment, darkness, atmosphere, or "
+            f"energy-effect shot: strictly NO people, NO characters, NO "
+            f"human bodies, NO silhouettes of strangers, and NO faces. "
+            f"Preserve picture 1's exact framing, camera distance, zoom "
+            f"level, shadows, and glowing energy highlights. Remove and "
+            f"cleanly erase any burned-in subtitle text at the bottom. "
+            f"Render realistic volumetric smoke, dark energy, concrete "
+            f"texture, lighting, and 35mm film grain."
+        )
+    elif any(marker in lowered for marker in _FACELESS_SHOT_MARKERS):
         prompt = (
             "Convert the 2D anime frame in picture 1 into an "
             "ultra-photorealistic 35mm dark fantasy live-action film still in "
@@ -1459,7 +1495,10 @@ def _render_one_image(
             load_workflow(QWEN_WORKFLOW),
             uploaded_images=uploaded_images,
             prompt=_v2v_keyframe_prompt(
-                landscape, portraits, scene_prompt=scene.image_prompt
+                landscape,
+                portraits,
+                scene_prompt=scene.image_prompt,
+                has_characters=bool(scene.character_refs),
             ),
             # Empty negative on the image-edit path: a scene negative could push
             # Qwen Edit to erase tattoos or dye anime hair back to natural colors.

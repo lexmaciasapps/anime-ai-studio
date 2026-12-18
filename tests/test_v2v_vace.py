@@ -984,6 +984,70 @@ def test_v2v_keyframe_prompt_detects_every_faceless_marker(marker: str) -> None:
     assert "eye color" not in prompt
 
 
+def test_v2v_keyframe_prompt_pure_environment_shot_has_no_human_vocabulary() -> None:
+    # Regression (gon_vs_pitou_v2 S02-S05/S07/S08): scenes with
+    # character_refs == [] (pure environment / aura / energy shots) fell into
+    # the human branch, whose "realistic HUMAN anatomy ... build the
+    # performer" wording made Qwen Edit hallucinate people (a child in a
+    # tube, a chibi doll, a neon back) inside abstract frames.
+    prompt = comfy._v2v_keyframe_prompt(
+        landscape=False, portraits=0, has_characters=False
+    )
+    lowered = prompt.lower()
+    assert "human anatomy" not in lowered
+    assert "build the performer" not in lowered
+    assert "picture 2" not in lowered
+    assert "performer" not in lowered
+    # The dedicated pure-shot rule is present, verbatim.
+    assert "vertical 9:16 framing" in prompt
+    assert (
+        "Pure environment, darkness, atmosphere, or energy-effect shot: "
+        "strictly NO people, NO characters, NO human bodies, NO silhouettes "
+        "of strangers, and NO faces" in prompt
+    )
+    assert (
+        "Preserve picture 1's exact framing, camera distance, zoom level, "
+        "shadows, and glowing energy highlights" in prompt
+    )
+    assert (
+        "Remove and cleanly erase any burned-in subtitle text at the bottom"
+        in prompt
+    )
+    assert (
+        "Render realistic volumetric smoke, dark energy, concrete texture, "
+        "lighting, and 35mm film grain." in prompt
+    )
+    # No character-orientation vocabulary in a people-free shot.
+    assert "FACING LOCK" not in prompt
+
+
+def test_v2v_keyframe_prompt_pure_environment_keeps_scene_context() -> None:
+    prompt = comfy._v2v_keyframe_prompt(
+        landscape=True,
+        portraits=0,
+        scene_prompt="vast dark cavernous concrete hall",
+        has_characters=False,
+    )
+    assert "widescreen 16:9 anamorphic framing" in prompt
+    assert prompt.endswith(
+        "Scene and character context: vast dark cavernous concrete hall"
+    )
+
+
+def test_v2v_keyframe_prompt_pure_environment_wins_over_faceless_marker() -> None:
+    # character_refs == [] is authoritative: even a faceless-marker
+    # image_prompt gets the people-free environment branch (no
+    # silhouette-casting wording that implies a body to preserve).
+    prompt = comfy._v2v_keyframe_prompt(
+        landscape=False,
+        portraits=0,
+        scene_prompt="faceless dark aura, no head visible",
+        has_characters=False,
+    )
+    assert "Pure environment" in prompt
+    assert "Strictly preserve the exact silhouettes" not in prompt
+
+
 # ---------------------------------------------------------------------------
 # Bloque 7: v2v auto-cast fallback (offline casting from source frames)
 # ---------------------------------------------------------------------------
@@ -2073,6 +2137,40 @@ def test_v2v_cast_score_markers() -> None:
     assert comfy._v2v_cast_score("frontal portrait, face and eyes clear") > (
         comfy._v2v_cast_score("back of the head, from behind")
     )
+
+
+def test_v2v_cast_score_no_visible_marker_narrowed() -> None:
+    # Regression (gon_vs_pitou_v2 S9/S10): the broad "no visible" penalty
+    # fired on "no visible non-human traits" — the VLM reporting that the
+    # frame shows NO feline ears/tail, not an occluded face — zeroing an
+    # otherwise perfectly castable close-up (face + close-up + eyes bonuses).
+    hint = (
+        "A close-up shows a young woman with wavy white-silver hair and "
+        "golden-amber eyes, appearing feminine, with no visible non-human "
+        "traits. Her face is partially in shadow, with visible skin texture "
+        "and sweat droplets, and her eyes are wide and expressive."
+    )
+    assert comfy._v2v_cast_score(hint) == 3.0
+    # The bare "no visible" marker is gone; the narrowed ones remain.
+    assert "no visible" not in comfy._V2V_CAST_PENALTY_MARKERS
+    assert "no visible face" in comfy._V2V_CAST_PENALTY_MARKERS
+    assert "no visible person" in comfy._V2V_CAST_PENALTY_MARKERS
+    assert "no visible human" in comfy._V2V_CAST_PENALTY_MARKERS
+
+
+@pytest.mark.parametrize(
+    "hint",
+    [
+        "no visible face, only shadow",
+        "no visible person in frame",
+        "no visible human form",
+    ],
+)
+def test_v2v_cast_score_narrowed_no_visible_markers_still_penalize(
+    hint: str,
+) -> None:
+    # Genuine occlusion wording still carries the penalty.
+    assert comfy._v2v_cast_score(hint) < 0
 
 
 def test_v2v_fallback_ref_picks_best_scored_frame(tmp_path: Path) -> None:
