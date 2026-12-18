@@ -232,6 +232,33 @@ V2V_AURA_EYE_RULES = """\
   describe the darkness, the silhouette, the aura and whatever is literally
   visible instead.
 
+# EXACT HEADCOUNT (v2v — ZERO EXTRA BODIES, ZERO DUPLICATED CHARACTERS)
+- The `visual_hint` person count is law: when it says "1 person visible" or
+  "0 people visible", it is FORBIDDEN to write a 2nd character, a companion,
+  a crowd, or a body lying on the floor into `image_prompt`. The hint counts
+  EXACTLY the people literally visible in the source frame.
+- NEVER duplicate the same character in one frame: one person means one head,
+  one body, one pair of arms — never a clone, a reflection or a second
+  instance of the same performer.
+
+# NO LASER HUMAN EYES (v2v — ZERO EYE BEAMS ON NORMAL FACES)
+- When the `visual_hint` describes a normal human face with bright eyes (not a
+  black silhouette with flat white no-iris orbs), `image_prompt` MUST use the
+  exact phrasing "natural normal-sized human eyes catching dim ambient light".
+  Luminous eyes, glowing pupils, light rays or laser beams shooting FROM a
+  normal human face are FORBIDDEN — those belong exclusively to faceless dark
+  silhouettes with flat white no-iris eye orbs.
+
+# SHOT CONTINUITY (v2v — ZOOMS AND BACK SHOTS BELONG TO THE SAME CHARACTER)
+- An extreme close-up of an eye (oval eye zoom) that follows a face shot
+  belongs to THAT character's eye: keep the same eye color, skin tone and
+  hairline context in `image_prompt`; never cast a different person for the
+  zoom.
+- A back-facing shot whose hair texture/length and clothing colors match the
+  previous scene's character keeps the SAME `character_refs`: same performer,
+  seen from behind. Never re-cast or add characters because the face is not
+  visible.
+
 # OBJECT AND ENVIRONMENT PRESERVATION (v2v — ZERO INVENTED PROPS)
 - The `visual_hint` is the COMPLETE inventory of what exists in the frame:
   it is FORBIDDEN to invent weapons, props, wounds, characters or background

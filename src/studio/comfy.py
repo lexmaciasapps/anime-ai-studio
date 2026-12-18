@@ -1366,9 +1366,13 @@ def _v2v_keyframe_prompt(
     (``scene.character_refs == []``, passed as ``has_characters=False``)
     take a DEDICATED people-free branch: the human-anatomy and performer
     vocabulary made Qwen Edit hallucinate strangers (a child, a doll, a
-    neon back) inside abstract frames, so that branch forbids people,
-    characters, human bodies, stranger silhouettes and faces outright
-    while preserving the source framing and glowing energy highlights.
+    neon back) inside abstract frames, and noun-negations ("NO people, NO
+    characters, NO human bodies, NO silhouettes of strangers") backfired —
+    the negated nouns themselves became tokens the model drew anyway — so
+    that branch uses 100% POSITIVE wording: it describes the empty scene
+    that must be there ("Pure uninhabited empty environment, dark
+    architecture, atmosphere, and energy-effect shot only") and gives the
+    model nothing to populate.
     Burned-in subtitles are erased; only the 2D cel-shaded style
     is replaced. The scene's own ``image_prompt`` joins at the end as
     scene/character context.
@@ -1391,17 +1395,21 @@ def _v2v_keyframe_prompt(
     lowered = scene_prompt.lower()
     if not has_characters:
         # Pure environment / aura / energy shot (scene.character_refs == []):
-        # NO human or performer vocabulary at all. The human branch below
-        # made Qwen Edit invent people inside abstract frames
-        # (gon_vs_pitou_v2 S02-S05/S07/S08: a child in a tube, a chibi
-        # doll, a neon back). No FACING LOCK either — there is no character
-        # to orient; the shot's own preservation wording covers framing.
+        # 100% POSITIVE wording only. The human branch below made Qwen Edit
+        # invent people inside abstract frames (gon_vs_pitou_v2 S02-S05/
+        # S07/S08: a child in a tube, a chibi doll, a neon back), and the
+        # noun-negations that followed ("NO people, NO characters, NO human
+        # bodies, NO silhouettes of strangers") backfired the same way: the
+        # negated nouns themselves became tokens the model drew anyway.
+        # Describe the empty scene that must be there instead — the model
+        # gets nothing to populate. No FACING LOCK either: there is no
+        # character to orient; the shot's own preservation wording covers
+        # framing.
         prompt = (
             f"Convert the 2D anime frame in picture 1 into an "
             f"ultra-photorealistic 35mm live-action film still in {framing} "
-            f"framing. Pure environment, darkness, atmosphere, or "
-            f"energy-effect shot: strictly NO people, NO characters, NO "
-            f"human bodies, NO silhouettes of strangers, and NO faces. "
+            f"framing. Pure uninhabited empty environment, dark architecture, "
+            f"atmosphere, and energy-effect shot only. "
             f"Preserve picture 1's exact framing, camera distance, zoom "
             f"level, shadows, and glowing energy highlights. Remove and "
             f"cleanly erase any burned-in subtitle text at the bottom. "
@@ -1606,6 +1614,135 @@ def render_images(
         if owns_client:
             client.close()
     return results
+
+
+# ---------------------------------------------------------------------------
+# Auto-QA: targeted reinforcement + single smart retry for failed keyframes
+# ---------------------------------------------------------------------------
+
+#: Positive reinforcements appended to a failed scene's image_prompt per QA
+#: defect. ``stray_person`` has NO text reinforcement: its fix is mechanical
+#: (clear ``character_refs`` so the scene routes through the people-free
+#: ``has_characters=False`` branch). Every reinforcement is 100% positive —
+#: negations with nouns make Qwen Edit draw the negated noun.
+_QA_DEFECT_REINFORCEMENTS = {
+    "extra_person": (
+        ", single solo subject only, completely empty floor and background "
+        "around them"
+    ),
+    "doll_or_laser_eyes": (
+        ", natural normal-sized human eyes catching soft dim ambient light"
+    ),
+    "burned_text": (
+        ", completely clean bottom frame edge with uninterrupted floor surface"
+    ),
+}
+
+
+def qa_retry_keyframes(
+    project_dir: Path,
+    manifest: ProjectManifest,
+    *,
+    audit_results: list[dict[str, Any]],
+    settings: Settings | None = None,
+    client: httpx.Client | None = None,
+) -> list[SceneRenderResult]:
+    """Smart retry: reinforce each QA-failed keyframe ONCE, then re-render it.
+
+    Per failed scene: ``stray_person`` clears ``character_refs`` (pure empty
+    environment route); the other defects append their positive reinforcement
+    to ``image_prompt`` (:data:`_QA_DEFECT_REINFORCEMENTS`); every failed
+    scene gets a fresh ``seed`` (the old seed reproduced the defect) and is
+    re-rendered exactly once through the normal keyframe route. The manifest
+    is persisted before the retry and after every re-rendered scene.
+    """
+    settings = settings or get_settings()
+    by_id = {scene.scene_id: scene for scene in manifest.scenes}
+    targets: list[Scene] = []
+    for result in audit_results:
+        if result.get("pass"):
+            continue
+        scene = by_id.get(int(result["scene_id"]))
+        if scene is None:
+            continue
+        defect = str(result.get("defect", "none"))
+        if defect == "stray_person":
+            # Pure empty environment shot: clear the cast so the scene routes
+            # through the people-free branch instead of dragging a performer.
+            scene.character_refs = []
+        reinforcement = _QA_DEFECT_REINFORCEMENTS.get(defect)
+        if reinforcement:
+            scene.image_prompt = f"{scene.image_prompt}{reinforcement}"
+        scene.seed = None
+        scene.image_status = "needs_redo"
+        targets.append(scene)
+    if not targets:
+        return []
+    persist_manifest(project_dir, manifest)
+    results: list[SceneRenderResult] = []
+    owns_client = client is None
+    client = client or default_client()
+    try:
+        landscape = manifest.aspect_ratio == "16:9"
+        for scene in targets:
+            try:
+                path, seed = _render_one_image(
+                    project_dir, scene, settings, client, landscape, manifest.v2v_mode
+                )
+            except _RENDER_ERRORS as exc:
+                results.append(
+                    SceneRenderResult(scene.scene_id, "failed", detail=str(exc))
+                )
+                continue
+            scene.image_status = "rendered"
+            scene.image_path = f"01_images/{path.name}"
+            persist_manifest(project_dir, manifest)
+            results.append(
+                SceneRenderResult(
+                    scene.scene_id, "rendered", path=path, detail=f"seed {seed}"
+                )
+            )
+    finally:
+        if owns_client:
+            client.close()
+    return results
+
+
+def run_keyframe_qa(
+    project_dir: Path,
+    manifest: ProjectManifest,
+    *,
+    settings: Settings | None = None,
+    no_unload: bool = False,
+    client: httpx.Client | None = None,
+) -> tuple[list[dict[str, Any]], list[SceneRenderResult]]:
+    """Audit every existing keyframe, then smart-retry the failures once.
+
+    One VLM load audits all keyframes (:func:`studio.vision.audit_keyframes`,
+    which marks failures ``needs_redo`` and persists the manifest); each
+    failed scene then receives ONE targeted positive reinforcement per defect
+    and is re-rendered exactly once (:func:`qa_retry_keyframes`). Returns
+    ``(audit_verdicts, retry_results)`` — the verdicts are the PRE-retry
+    verdicts.
+    """
+    from studio.vision import audit_keyframes  # lazy: VLM domain, no import cycle
+
+    settings = settings or get_settings()
+    verdicts = audit_keyframes(
+        project_dir, manifest, settings=settings, no_unload=no_unload
+    )
+    retries = (
+        qa_retry_keyframes(
+            project_dir,
+            manifest,
+            audit_results=verdicts,
+            settings=settings,
+            client=client,
+        )
+        if any(not verdict["pass"] for verdict in verdicts)
+        else []
+    )
+    return verdicts, retries
 
 
 # ---------------------------------------------------------------------------

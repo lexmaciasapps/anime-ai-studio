@@ -2,11 +2,12 @@
 
 Exposes the studio pipeline as MCP tools so OpenCode can create episodes,
 adapt source videos (Bloque 7 v2v), inspect state, apply creative feedback,
-render, generate foley and soundtracks, assemble and upload TikTok drafts
-without shell commands. Every tool delegates to the real pipeline functions
-(:mod:`studio.director`, :mod:`studio.comfy`, :mod:`studio.tts`,
-:mod:`studio.subtitles`, :mod:`studio.assemble`, :mod:`studio.tiktok`,
-:mod:`studio.v2v`); project arguments are always resolved inside the
+render (with the auto-QA keyframe audit), audit keyframes, generate foley
+and soundtracks, assemble and upload TikTok drafts without shell commands.
+Every tool delegates to the real pipeline functions (:mod:`studio.director`,
+:mod:`studio.comfy`, :mod:`studio.tts`, :mod:`studio.subtitles`,
+:mod:`studio.assemble`, :mod:`studio.tiktok`, :mod:`studio.v2v`,
+:mod:`studio.vision`); project arguments are always resolved inside the
 configured ``projects/`` directory.
 """
 
@@ -276,6 +277,7 @@ def render_episode(
     scene: int | None = None,
     hq: bool = True,
     use_vace: bool = False,
+    auto_qa: bool = True,
 ) -> dict:
     """Render keyframes and clips through ComfyUI (stage: all|images|clips).
 
@@ -285,6 +287,11 @@ def render_episode(
     ``hq`` selects the Bloque 6 cinema-quality clip route (Wan 20 steps,
     CFG 3.5, no 4-step LoRAs); ``use_vace`` opts a v2v project into the Wan
     VACE source-segment route (the safe default is Wan 2.2 I2V).
+    ``auto_qa`` (default True) runs the VLM keyframe audit after the images
+    stage and smart-retries each failed keyframe once (targeted positive
+    reinforcement + fresh seed) before any clip renders; single-``scene``
+    runs skip it. The summary gains ``qa_audit`` (per-keyframe verdicts)
+    and ``qa_retry`` (re-render outcomes) keys when it runs.
     """
     if stage not in _RENDER_STAGES:
         msg = "stage must be one of: all, images, clips"
@@ -342,6 +349,26 @@ def render_episode(
                     force=force,
                 )
             )
+            # Auto-QA (mirrors the CLI): audit every keyframe with one VLM
+            # load and smart-retry the failures once BEFORE any clip spends
+            # GPU time on a defective keyframe. Single-scene runs skip it.
+            if auto_qa and scene is None and settings.vision_enabled:
+                verdicts, retries = comfy.run_keyframe_qa(
+                    project_dir,
+                    manifest,
+                    settings=settings,
+                    no_unload=no_unload,
+                    client=client,
+                )
+                summary["qa_audit"] = [
+                    {
+                        "label": f"scene {verdict['scene_id']:02d}",
+                        "status": "pass" if verdict["pass"] else "fail",
+                        "detail": f"{verdict['defect']}: {verdict['reason']}",
+                    }
+                    for verdict in verdicts
+                ]
+                summary["qa_retry"] = _asset_rows(retries)
         if stage in ("all", "clips"):
             summary["clips"] = _asset_rows(
                 comfy.render_clips(
@@ -361,6 +388,51 @@ def render_episode(
         # (previously an exception skipped free_comfyui and stranded VRAM).
         vram.free_comfyui(settings=settings)
     return summary
+
+
+@server.tool()
+def audit_episode(
+    project: str,
+    no_unload: bool = False,
+) -> dict:
+    """Auto-QA: audit every keyframe of an episode with the local VLM.
+
+    One VLM load reviews every ``01_images/scene_XX.png`` for four objective
+    defects (stray person in an empty scene, extra person/body, doll or laser
+    eyes on a normal face, burned-in bottom text). Failed scenes are marked
+    ``image_status = "needs_redo"`` and the manifest is persisted; the next
+    ``render_episode``/``studio build`` re-renders exactly those scenes with
+    a targeted positive reinforcement and a fresh seed. Returns one verdict
+    per audited keyframe: ``{"scene_id", "pass", "defect", "reason"}``.
+    No-ops (``verdicts: []``) when vision is disabled or no keyframe exists.
+    """
+    from studio.vision import audit_keyframes  # lazy: VLM domain
+
+    project_dir = _resolve_project_dir(project)
+    settings = get_settings()
+    manifest = load_manifest(project_dir)
+    if not settings.vision_enabled:
+        return {
+            "project_id": manifest.project_id,
+            "audited": 0,
+            "failed": 0,
+            "verdicts": [],
+            "detail": "vision disabled (VISION_ENABLED=false): nothing to audit",
+        }
+    verdicts = audit_keyframes(
+        project_dir, manifest, settings=settings, no_unload=no_unload
+    )
+    return {
+        "project_id": manifest.project_id,
+        "audited": len(verdicts),
+        "failed": sum(1 for verdict in verdicts if not verdict["pass"]),
+        "verdicts": verdicts,
+        "detail": (
+            "failed scenes marked needs_redo; render_episode/build smart-retries them"
+            if any(not verdict["pass"] for verdict in verdicts)
+            else "all audited keyframes passed"
+        ),
+    }
 
 
 @server.tool()

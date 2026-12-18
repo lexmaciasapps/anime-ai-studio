@@ -4,7 +4,10 @@
 copy, or ``yt-dlp`` download with an optional time section), and
 :func:`segment_source_video` cuts it into clean per-scene segments with ffmpeg:
 scene-change detection (``gt(scene,T)``), in-bounds cleaning
-(``min_seg_sec``-``max_seg_sec``), silent 16 fps exports
+(``min_seg_sec``-``max_seg_sec``), quality-gated Top-K selection when more
+windows survive than ``max_segments`` (each candidate is scored straight from
+the source — sharpness, luma-band exposure and distinction vs neighbors — so
+dead, blurry or repeated windows never reach the reel), silent 16 fps exports
 (``00_source/seg_XX.mp4``), the best representative frame of each segment
 (``00_source/frame_XX.png``: four candidates at 20/40/60/80%, scored by
 sharpness and visibility) and a faster-whisper transcript hint per segment
@@ -27,6 +30,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -54,6 +58,27 @@ _FRAME_CANDIDATE_RATIOS = (0.2, 0.4, 0.6, 0.8)
 #: needs a frame, so the closest-to-band candidate wins then).
 _FRAME_MIN_MEAN_LUMA = 12.0
 _FRAME_MAX_MEAN_LUMA = 243.0
+#: Top-K segment selection (quality gate replacing the old even-stride cap):
+#: one representative frame per candidate window is extracted straight from
+#: the source and scored as sharpness + exposure + neighbor distinction.
+#: ``sharp_norm = sharpness / (sharpness + saturation)`` saturates the raw
+#: gradient variance into [0, 1) so a few very sharp frames cannot dominate.
+_SHARPNESS_SATURATION = 400.0
+#: Mean-luma distance (in 0-255 units) beyond which the exposure penalty is
+#: fully saturated: a window 60+ units outside the visible band is dead.
+_EXPOSURE_BAND_CAP = 60.0
+#: Weight of the exposure penalty in the composite score. The other terms
+#: sum to at most 2.0 (sharp_norm < 1, distinction <= 1), so a fully gated
+#: window always loses to any window inside the visible band.
+_EXPOSURE_WEIGHT = 2.0
+#: Gradient variance below which a frame is flat/blurry (motion smear, dead
+#: transition): dead windows are never forced into the selection.
+_DEAD_SHARPNESS = 25.0
+#: Minimum midpoint separation (seconds) between two picked windows: the
+#: greedy Top-K fill never clusters picks on the same visual moment.
+_MIN_PICK_SEPARATION_SEC = 1.0
+#: Luma histogram resolution used for the neighbor-distinction term.
+_HISTOGRAM_BINS = 32
 _URL_RE = re.compile(r"^https?://", re.IGNORECASE)
 #: yt-dlp format selection: <=1080p mp4 with m4a audio, plain mp4 fallback.
 _YTDLP_FORMAT = "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
@@ -168,17 +193,17 @@ def _clean_boundaries(
     duration: float,
     min_seg_sec: float,
     max_seg_sec: float,
-    max_segments: int,
 ) -> list[tuple[float, float]]:
     """Turn raw cut points into clean ``(start, stop)`` segment bounds.
 
     Short segments merge forward (a trailing remainder merges backward), long
-    segments split evenly, and when more than ``max_segments`` survive, an even
-    stride keeps a representative spread across the whole source. The stride
-    always keeps the FINAL cleaned segment — which already ends at the source
-    end — so full coverage is preserved without stretching the tail, and the
-    cap is strict: the result never exceeds ``max_segments`` (the old
-    stretch-and-split tail could push it over, breaking --max-scenes).
+    segments split evenly, and the result is returned UNCAPPED: when more
+    windows survive than the caller may export, :func:`_select_top_windows`
+    scores them against the source and keeps the winners (quality-gated
+    Top-K). The old even-stride cap lived here, but a blind stride lands on
+    dead or blurry transitions whenever the source has a weak stretch — the
+    score-based selection replaces it without losing coverage of the story
+    bookends (the first and last cleaned windows are kept when valid).
     """
     bounds = sorted({0.0, duration, *[t for t in cuts if 0.0 < t < duration]})
     raw = [(a, b) for a, b in itertools.pairwise(bounds) if b - a > 1e-3]
@@ -211,17 +236,6 @@ def _clean_boundaries(
         step = length / parts
         for i in range(parts):
             cleaned.append((a + i * step, a + (i + 1) * step))
-    # Cap at max_segments with an even stride across the source. Forcing the
-    # final cleaned segment (it already ends at the source end) into the pick
-    # keeps full coverage WITHOUT stretching the tail, so the cap stays strict.
-    if max_segments > 0 and len(cleaned) > max_segments:
-        stride = len(cleaned) / max_segments
-        picked = {
-            cleaned[min(int(i * stride), len(cleaned) - 1)]
-            for i in range(max_segments - 1)
-        }
-        picked.add(cleaned[-1])
-        cleaned = sorted(picked)
     return cleaned
 
 
@@ -370,6 +384,216 @@ def _export_frame(video: Path, dest: Path, length: float) -> None:
         raise RuntimeError(f"ffmpeg frame export produced no file at {dest}")
 
 
+# ---------------------------------------------------------------------------
+# Quality-gated Top-K segment selection (replaces the old even-stride cap)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _WindowMetrics:
+    """Raw measurements of one candidate window's representative frame."""
+
+    sharpness: float
+    luma: float
+    histogram: tuple[float, ...] | None
+    readable: bool
+
+
+@dataclass(frozen=True)
+class _WindowScore:
+    """Composite quality score of one candidate window.
+
+    ``score = sharp_norm + distinction - exposure_weight * exposure_penalty``:
+    sharpness (saturated gradient variance), visual distinction against the
+    temporally adjacent windows (L1 histogram distance) and a penalty for
+    sitting outside the visible luma band. ``dead`` marks windows that must
+    never be forced into the selection (undecodable, flat/blurry, or fully
+    outside the luma band).
+    """
+
+    score: float
+    dead: bool
+
+
+def _luma_histogram(path: Path) -> tuple[float, ...] | None:
+    """Normalized ``_HISTOGRAM_BINS``-bin luma histogram, or None if unreadable.
+
+    Two windows whose histograms are nearly identical show the same visual
+    content (a repeated flash, a blurry transition, a static shot): the
+    distinction term uses the L1 distance between neighboring windows to
+    collapse those duplicates.
+    """
+    try:
+        import numpy as np
+        from PIL import Image
+
+        gray = np.asarray(Image.open(path).convert("L"), dtype=np.uint8)
+    except (OSError, ValueError):
+        return None
+    if gray.size == 0:
+        return None
+    hist, _edges = np.histogram(gray, bins=_HISTOGRAM_BINS, range=(0, 256))
+    total = float(hist.sum())
+    if total <= 0.0:
+        return None
+    return tuple(float(value) / total for value in hist)
+
+
+def _histogram_distance(left: tuple[float, ...], right: tuple[float, ...]) -> float:
+    """L1 distance between two normalized histograms, in [0, 1]."""
+    return 0.5 * sum(abs(a - b) for a, b in zip(left, right))
+
+
+def _measure_windows(
+    source: Path,
+    bounds: list[tuple[float, float]],
+    temp_dir: Path,
+    *,
+    aspect_ratio: str = "9:16",
+) -> list[_WindowMetrics]:
+    """One representative frame per candidate window, straight from the source.
+
+    Each window's midpoint is extracted with ``-vf <crop_filter>`` into
+    ``temp_dir`` — NO extra .mp4 encodes: the scoring pass never re-encodes
+    video, it only reads single frames. Extraction is best-effort: a failed
+    ffmpeg run marks the window unreadable (dead) instead of aborting
+    segmentation.
+    """
+    crop = _crop_filter(aspect_ratio)
+    metrics: list[_WindowMetrics] = []
+    for index, (start, stop) in enumerate(bounds):
+        midpoint = (start + stop) / 2.0
+        candidate = Path(temp_dir) / f"candidate_{index:03d}.png"
+        command = [
+            "ffmpeg",
+            "-y",
+            "-ss",
+            f"{midpoint:.3f}",
+            "-i",
+            str(source),
+            "-vf",
+            crop,
+            "-frames:v",
+            "1",
+            str(candidate),
+        ]
+        result = subprocess.run(command, capture_output=True, text=True, check=False)
+        if result.returncode != 0 or not candidate.is_file():
+            metrics.append(_WindowMetrics(0.0, 0.0, None, False))
+            continue
+        score = _score_frame(candidate)
+        histogram = _luma_histogram(candidate)
+        if score is None:
+            metrics.append(_WindowMetrics(0.0, 0.0, histogram, False))
+        else:
+            metrics.append(_WindowMetrics(score[0], score[1], histogram, True))
+    return metrics
+
+
+def _window_scores(metrics: list[_WindowMetrics]) -> list[_WindowScore]:
+    """Composite (score, dead) per candidate window, in window order."""
+    scores: list[_WindowScore] = []
+    for index, metric in enumerate(metrics):
+        if not metric.readable:
+            scores.append(_WindowScore(score=-1.0, dead=True))
+            continue
+        sharp_norm = metric.sharpness / (metric.sharpness + _SHARPNESS_SATURATION)
+        if metric.luma < _FRAME_MIN_MEAN_LUMA:
+            exposure = (_FRAME_MIN_MEAN_LUMA - metric.luma) / _EXPOSURE_BAND_CAP
+        elif metric.luma > _FRAME_MAX_MEAN_LUMA:
+            exposure = (metric.luma - _FRAME_MAX_MEAN_LUMA) / _EXPOSURE_BAND_CAP
+        else:
+            exposure = 0.0
+        exposure = min(exposure, 1.0)
+        # Distinction vs the temporally adjacent windows: repeated flashes and
+        # near-identical transitions collapse toward zero. A lone window (or a
+        # neighbor without a readable histogram) keeps the full distinction.
+        distinction = 1.0
+        for neighbor_index in (index - 1, index + 1):
+            if not 0 <= neighbor_index < len(metrics):
+                continue
+            neighbor = metrics[neighbor_index]
+            if metric.histogram is None or neighbor.histogram is None:
+                continue
+            distance = _histogram_distance(metric.histogram, neighbor.histogram)
+            distinction = min(distinction, distance)
+        dead = exposure >= 1.0 or metric.sharpness < _DEAD_SHARPNESS
+        scores.append(
+            _WindowScore(
+                score=sharp_norm + distinction - _EXPOSURE_WEIGHT * exposure,
+                dead=dead,
+            )
+        )
+    return scores
+
+
+def _pick_top_windows(
+    bounds: list[tuple[float, float]],
+    scores: list[_WindowScore],
+    max_segments: int,
+) -> list[tuple[float, float]]:
+    """Quality-gated Top-K pick, strict chronological order, dead-free.
+
+    The first and last cleaned windows (the story bookends) are kept when
+    valid; the remaining slots go to the highest-scoring windows under a
+    minimum temporal separation, so picks never cluster on one visual moment.
+    Dead windows are never forced in: a source with fewer good windows simply
+    yields fewer segments, and the cap ``max_segments`` is always strict.
+    """
+    total = len(bounds)
+    alive = [index for index in range(total) if not scores[index].dead]
+    if not alive:
+        # Every window dead (a genuinely dark or blurry source): keep them all
+        # rather than export nothing — the closest-to-band frame still wins.
+        alive = list(range(total))
+    picked: list[int] = []
+    for bookend in (0, total - 1):
+        if bookend in alive and len(picked) < max_segments:
+            picked.append(bookend)
+
+    def midpoint(index: int) -> float:
+        start, stop = bounds[index]
+        return (start + stop) / 2.0
+
+    ranked = sorted(alive, key=lambda index: (-scores[index].score, index))
+    for index in ranked:
+        if len(picked) >= max_segments:
+            break
+        if index in picked:
+            continue
+        if all(
+            abs(midpoint(index) - midpoint(chosen)) >= _MIN_PICK_SEPARATION_SEC
+            for chosen in picked
+        ):
+            picked.append(index)
+    return sorted((bounds[index] for index in picked), key=lambda window: window[0])
+
+
+def _select_top_windows(
+    source: Path,
+    bounds: list[tuple[float, float]],
+    max_segments: int,
+    *,
+    aspect_ratio: str = "9:16",
+) -> list[tuple[float, float]]:
+    """Keep the ``max_segments`` best cleaned windows (quality-gated Top-K).
+
+    Fast path: when ``max_segments <= 0`` (no cap) or every window already
+    fits, the bounds return untouched — no frame extraction, no scoring.
+    Otherwise one representative frame per window is measured straight from
+    ``source`` (:func:`_measure_windows`), scored (:func:`_window_scores`)
+    and the winners picked (:func:`_pick_top_windows`). Only the winners are
+    ever exported by :func:`segment_source_video`.
+    """
+    if max_segments <= 0 or len(bounds) <= max_segments:
+        return bounds
+    with tempfile.TemporaryDirectory(prefix="studio_v2v_topk_") as temp_dir:
+        metrics = _measure_windows(
+            source, bounds, Path(temp_dir), aspect_ratio=aspect_ratio
+        )
+    return _pick_top_windows(bounds, _window_scores(metrics), max_segments)
+
+
 def _load_whisper(settings: Settings) -> Any:
     """Load faster-whisper once for the whole segmentation pass."""
     from faster_whisper import WhisperModel  # lazy: heavy import, v2v path only
@@ -442,22 +666,28 @@ def segment_source_video(
     """Cut ``00_source/source.mp4`` into per-scene v2v segments.
 
     Detects scene changes with ffmpeg, cleans the cuts into
-    ``[min_seg_sec, max_seg_sec]`` segments capped at ``max_segments`` (even
-    stride; the default 14 covers a full 95 s source at ~2.5-5.0 s cuts), then
-    for each segment exports a silent 16 fps ``seg_XX.mp4`` center-cropped to
-    the project's ``aspect_ratio`` (never more than ~81 frames), the best
-    representative ``frame_XX.png`` of four scored candidates (20/40/60/80%)
-    and a faster-whisper ``transcript_hint`` from a temporary mono 16 kHz wav
-    that is deleted immediately after transcription.
+    ``[min_seg_sec, max_seg_sec]`` windows, then keeps the best
+    ``max_segments`` of them with a quality-gated Top-K selection
+    (:func:`_select_top_windows`: each candidate window is scored straight
+    from the source — sharpness, luma-band exposure and distinction vs
+    neighbors — so dead, blurry or repeated windows never reach the reel;
+    the default 14 covers a full 95 s source at ~2.5-5.0 s cuts). For each
+    winner the function exports a silent 16 fps ``seg_XX.mp4``
+    center-cropped to the project's ``aspect_ratio`` (never more than ~81
+    frames), the best representative ``frame_XX.png`` of four scored
+    candidates (20/40/60/80%) and a faster-whisper ``transcript_hint`` from
+    a temporary mono 16 kHz wav that is deleted immediately after
+    transcription. Whisper only ever runs over the winners.
 
     Bloque 8 ("Ojos del Director"): with ``describe_visuals=True`` (the
     default) one VLM pass (:func:`studio.vision.describe_frames`) describes
     every exported frame and stores the factual description as the segment's
     ``visual_hint`` — ground truth for the v2v Director. ``vision_context``
-    (the episode idea) is handed to the vision pass as character/setting
-    context, and each frame's prompt also receives the previous frame's hint
-    for character/room continuity. Blank hints (vision disabled or an empty
-    description) are omitted so the segments stay Bloque 7-shaped.
+    (the episode idea) is handed to the vision pass but deliberately NOT
+    injected per frame (idea text contaminated the descriptions); each
+    frame's prompt only receives the previous frame's hint, under hard guard
+    wording for character identity continuity. Blank hints (vision disabled
+    or an empty description) are omitted so the segments stay Bloque 7-shaped.
     ``no_unload`` skips the Strata VRAM unload during the vision handshake.
 
     Returns one dict per segment: ``index``, ``duration_sec``,
@@ -476,9 +706,15 @@ def segment_source_video(
     settings = settings or get_settings()
     duration = _probe_duration(source)
     cuts = _detect_scene_cuts(source, scene_threshold, duration)
-    bounds = _clean_boundaries(cuts, duration, min_seg_sec, max_seg_sec, max_segments)
+    bounds = _clean_boundaries(cuts, duration, min_seg_sec, max_seg_sec)
     if not bounds:
         raise RuntimeError(f"source video at {source} has no usable duration")
+    # Quality-gated Top-K: score the candidates straight from the source and
+    # export only the winners (dead/blurry/repeated windows never reach the
+    # reel; the cap stays strict).
+    bounds = _select_top_windows(
+        source, bounds, max_segments, aspect_ratio=aspect_ratio
+    )
     model = _load_whisper(settings)
     out_dir = project_dir / SOURCE_SUBDIR
     segments: list[dict[str, Any]] = []

@@ -41,8 +41,9 @@ class Settings(BaseSettings):
     # Bloque 8: "Ojos del Director" — local VLM analyzes each source frame
     # before the v2v Director writes the manifest (visual_hint per scene).
     # Qwen3-VL needs transformers >= 4.57 (Qwen3VLForConditionalGeneration);
+    # the 8B model is the default (fits an RTX 5090 with the VRAM handshake);
     # "Qwen/Qwen2.5-VL-7B-Instruct" is the fallback for older transformers.
-    vision_model: str = "Qwen/Qwen3-VL-4B-Instruct"
+    vision_model: str = "Qwen/Qwen3-VL-8B-Instruct"
     vision_device: str = "cuda:0"
     # False skips the VLM pass entirely (segments carry no visual_hint).
     vision_enabled: bool = True

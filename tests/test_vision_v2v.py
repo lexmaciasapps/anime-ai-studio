@@ -23,9 +23,9 @@ import pytest
 import torch
 from PIL import Image as PILImage
 
-from studio import cli, director, v2v, vision
+from studio import cli, comfy, director, v2v, vision
 from studio.config import Settings
-from studio.schemas import ProjectManifest
+from studio.schemas import ProjectManifest, Scene
 
 # ---------------------------------------------------------------------------
 # Shared fixtures (same patterns as test_v2v_vace)
@@ -689,23 +689,24 @@ def test_mcp_create_from_video_no_vision_opt_out(
 # ---------------------------------------------------------------------------
 
 
-def test_frame_context_wording() -> None:
-    only_context = vision._frame_context("Gon vs Pitou in the rain", "")
-    assert only_context == (
-        "Episode context (for character/room continuity only — describe "
-        "ONLY what is literally visible in THIS frame): Gon vs Pitou in the rain"
-    )
+def test_frame_context_never_injects_the_episode_idea() -> None:
+    # The free-form idea text contaminated the descriptions (the VLM echoed
+    # invented bodies, poses and objects instead of the actual pixels), so
+    # `context` is kept for back-compat and deliberately NEVER injected.
+    # Only the previous frame's hint survives, under hard guard wording.
+    assert vision._frame_context("Gon vs Pitou in the rain", "") == ""
 
     only_prev = vision._frame_context("", "A young man with orange hair")
     assert only_prev == (
-        "Previous shot context (for character/room continuity only — "
-        "describe ONLY what is literally visible in THIS frame): "
+        "Previous shot context (for character identity continuity ONLY — "
+        "describe ONLY what is literally visible in THIS frame; NEVER copy "
+        "bodies, poses, or objects from the previous shot): "
         "A young man with orange hair"
     )
 
-    both = vision._frame_context("idea", "prev")
-    assert both.startswith("Episode context")
-    assert "\n\nPrevious shot context" in both
+    both = vision._frame_context("Gon vs Pitou", "prev")
+    assert "Gon vs Pitou" not in both
+    assert both.startswith("Previous shot context")
     assert both.endswith(": prev")
 
     assert vision._frame_context("", "") == ""
@@ -715,7 +716,8 @@ def test_describe_frames_chains_previous_hint_from_same_pass(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Each frame after the first receives the PREVIOUS frame's description
-    # from the SAME describe_frames pass, under the continuity-only wording.
+    # from the SAME describe_frames pass, under the identity-continuity
+    # guard wording. The episode idea never reaches any frame's prompt.
     frames = [tmp_path / f"frame_{index:02d}.png" for index in range(1, 4)]
     for frame in frames:
         frame.write_bytes(png_bytes())
@@ -740,14 +742,536 @@ def test_describe_frames_chains_previous_hint_from_same_pass(
 
     texts = [call[0][0]["content"][1]["text"] for call in processor.chat_calls]
     assert len(texts) == 3
-    # First frame: episode context only.
-    assert "Episode context (for character/room continuity only" in texts[0]
+    # First frame: no continuity block at all (and never the episode idea).
     assert "Previous shot context" not in texts[0]
-    # Later frames: episode context + the previous frame's hint.
+    assert "Episode context" not in texts[0]
+    assert "Gon vs Pitou" not in texts[0]
+    # Later frames: the previous hint under the hard guard wording.
     for text in texts[1:]:
-        assert "Episode context (for character/room continuity only" in text
+        assert "Gon vs Pitou" not in text
         assert (
-            "Previous shot context (for character/room continuity only — "
-            "describe ONLY what is literally visible in THIS frame): "
+            "Previous shot context (for character identity continuity ONLY — "
+            "describe ONLY what is literally visible in THIS frame; NEVER copy "
+            "bodies, poses, or objects from the previous shot): "
             "A small child with spiky black hair stands in the rain."
         ) in text
+
+
+# ---------------------------------------------------------------------------
+# Auto-QA: keyframe audit (vision.audit_keyframes) + smart retry (comfy)
+# ---------------------------------------------------------------------------
+
+
+def _qa_scene(scene_id: int, **overrides: Any) -> dict[str, Any]:
+    scene: dict[str, Any] = {
+        "scene_id": scene_id,
+        "duration_sec": 4.0,
+        "narration_text": "",
+        "image_prompt": "Photorealistic 35mm live-action frame, dark fantasy film still",
+        "motion_prompt": "slow push-in over the composition",
+        "camera_movement": "static",
+        "sfx_cue": "wind, distant debris",
+        "character_refs": [],
+        "image_status": "rendered",
+        "seed": 777,
+    }
+    scene.update(overrides)
+    return scene
+
+
+def _qa_manifest(scenes: list[dict[str, Any]]) -> ProjectManifest:
+    return ProjectManifest.model_validate(
+        {
+            "project_id": "qa_stub",
+            "title": "QA stub episode",
+            "target_duration_sec": len(scenes) * 4.0,
+            "hook_text_overlay": "The darkness answers",
+            "caption": "Auto-QA unit test reel.",
+            "hashtags": ["darkfantasy", "aigc", "animeedit", "cinematic"],
+            "music_mood": "slow dark orchestral, royalty-free",
+            "cta_comment_question": "Lo harías?",
+            "characters": [],
+            "scenes": scenes,
+        }
+    )
+
+
+class _QueueProcessor(_FakeProcessor):
+    """Processor whose batch_decode returns one queued verdict per chat call."""
+
+    def __init__(self, responses: list[str]) -> None:
+        super().__init__(responses[0])
+        self.responses = responses
+
+    def batch_decode(self, sequences: Any, *, skip_special_tokens: bool) -> list[str]:
+        index = len(self.chat_calls) - 1
+        return [self.responses[min(index, len(self.responses) - 1)]]
+
+
+def test_parse_audit_response_variants() -> None:
+    ok = vision._parse_audit_response('{"pass": true, "defect": "none", "reason": "clean frame"}')
+    assert ok == {"pass": True, "defect": "none", "reason": "clean frame"}
+
+    wrapped = vision._parse_audit_response(
+        'Sure, here is the verdict:\n{"pass": false, "defect": "stray_person", '
+        '"reason": "a child appears"}\nHope that helps!'
+    )
+    assert wrapped == {"pass": False, "defect": "stray_person", "reason": "a child appears"}
+
+    # pass=true with a named defect is contradictory: the defect collapses.
+    forced = vision._parse_audit_response('{"pass": true, "defect": "extra_person", "reason": "x"}')
+    assert forced["defect"] == "none"
+
+    # Unknown defect names normalize to none (the verdict itself stands).
+    unknown = vision._parse_audit_response('{"pass": false, "defect": "wat", "reason": "x"}')
+    assert unknown["defect"] == "none"
+    assert unknown["pass"] is False
+
+    # Unparseable garbage FAILS OPEN: auto-QA never re-renders on a parser
+    # hiccup, and a false negative costs at most one keyframe.
+    garbage = vision._parse_audit_response("I cannot see any JSON here")
+    assert garbage["pass"] is True
+    assert garbage["defect"] == "none"
+    assert "fail-open" in garbage["reason"]
+
+
+def test_audit_scene_context_reports_mechanical_facts() -> None:
+    def scene(**overrides: Any) -> Scene:
+        base: dict[str, Any] = {
+            "scene_id": 1,
+            "duration_sec": 2.0,
+            "image_prompt": "Photorealistic 35mm live-action frame, dark fantasy film still",
+            "motion_prompt": "slow push-in over the composition",
+            "camera_movement": "static",
+            "sfx_cue": "wind",
+        }
+        base.update(overrides)
+        return Scene(**base)
+
+    assert "ZERO people are allowed" in vision._audit_scene_context(scene(), ("faceless",))
+    assert "EXACTLY ONE person is allowed" in vision._audit_scene_context(
+        scene(character_refs=["gon"]), ("faceless",)
+    )
+    assert "3 people are allowed" in vision._audit_scene_context(
+        scene(character_refs=["a", "b", "c"]), ("faceless",)
+    )
+    assert "faceless/dark-silhouette shot" in vision._audit_scene_context(
+        scene(image_prompt="faceless dark aura, no head visible, photorealistic film still"),
+        ("faceless",),
+    )
+    assert "Source-frame ground truth: 1 person visible" in vision._audit_scene_context(
+        scene(character_refs=["gon"], visual_hint="1 person visible"), ("faceless",)
+    )
+
+
+def test_audit_keyframes_marks_failures_and_persists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # One VLM load audits every existing keyframe; failed scenes flip to
+    # needs_redo and the manifest is persisted. Scenes without a keyframe on
+    # disk are skipped.
+    project = tmp_path / "proj"
+    (project / "01_images").mkdir(parents=True)
+    manifest = _qa_manifest(
+        [
+            _qa_scene(1),
+            _qa_scene(2, character_refs=["gon"], visual_hint="1 person visible"),
+            _qa_scene(3),  # no keyframe on disk -> skipped
+            _qa_scene(4, character_refs=["gon", "pitou"]),
+        ]
+    )
+    for scene_id in (1, 2, 4):
+        (project / "01_images" / f"scene_{scene_id:02d}.png").write_bytes(png_bytes())
+    responses = [
+        '{"pass": true, "defect": "none", "reason": "clean frame"}',
+        '{"pass": false, "defect": "extra_person", "reason": "extra body on the floor"}',
+        '{"pass": true, "defect": "none", "reason": "clean frame"}',
+    ]
+    processor = _QueueProcessor(responses)
+
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("cpu vision must not run the VRAM handshake")
+
+    monkeypatch.setattr(vision, "unload_strata", _boom)
+    monkeypatch.setattr(vision, "free_comfyui", _boom)
+
+    results = vision.audit_keyframes(
+        project,
+        manifest,
+        settings=make_settings(vision_device="cpu"),
+        model=_FakeModel(),
+        processor=processor,
+    )
+
+    assert [verdict["scene_id"] for verdict in results] == [1, 2, 4]
+    assert results[1]["pass"] is False
+    assert results[1]["defect"] == "extra_person"
+    # Only the failed scene flips; the manifest is persisted with the marking.
+    assert manifest.scenes[1].image_status == "needs_redo"
+    assert manifest.scenes[0].image_status == "rendered"
+    persisted = json.loads((project / "manifest.json").read_text())
+    assert persisted["scenes"][1]["image_status"] == "needs_redo"
+    # One VLM load -> exactly one call per existing keyframe (scene 3 skipped).
+    assert len(processor.chat_calls) == 3
+    # The prompt carries the strict QC instructions + the mechanical brief.
+    first_text = processor.chat_calls[0][0][0]["content"][1]["text"]
+    assert vision.AUDIT_PROMPT in first_text
+    assert "ZERO people are allowed" in first_text
+    solo_text = processor.chat_calls[1][0][0]["content"][1]["text"]
+    assert "EXACTLY ONE person is allowed" in solo_text
+    assert "Source-frame ground truth: 1 person visible" in solo_text
+
+
+def test_audit_keyframes_disabled_and_empty_short_circuits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "proj"
+    (project / "01_images").mkdir(parents=True)
+    manifest = _qa_manifest([_qa_scene(i) for i in range(1, 5)])
+
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("short-circuits must not touch the VLM or VRAM")
+
+    monkeypatch.setattr(vision, "_load_vlm", _boom)
+    monkeypatch.setattr(vision, "unload_strata", _boom)
+    monkeypatch.setattr(vision, "free_comfyui", _boom)
+
+    # Vision disabled: no-op.
+    assert (
+        vision.audit_keyframes(
+            project,
+            manifest,
+            settings=make_settings(vision_enabled=False),
+            model=_FakeModel(),
+            processor=_FakeProcessor("x"),
+        )
+        == []
+    )
+    # Vision enabled but no keyframes on disk: no-op, nothing persisted.
+    assert (
+        vision.audit_keyframes(
+            project,
+            manifest,
+            settings=make_settings(vision_device="cpu"),
+            model=_FakeModel(),
+            processor=_FakeProcessor("x"),
+        )
+        == []
+    )
+    assert not (project / "manifest.json").exists()
+
+
+def test_audit_keyframes_cuda_handshake_and_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Same VRAM discipline as describe_frames: Strata unloaded first, then
+    # ComfyUI freed, model loaded once, VRAM released in finally.
+    project = tmp_path / "proj"
+    (project / "01_images").mkdir(parents=True)
+    (project / "01_images" / "scene_01.png").write_bytes(png_bytes())
+    manifest = _qa_manifest([_qa_scene(1), _qa_scene(2), _qa_scene(3), _qa_scene(4)])
+    calls: list[str] = []
+    load_args: list[tuple[str, str]] = []
+    cache_calls: list[int] = []
+
+    monkeypatch.setattr(
+        vision, "unload_strata", lambda **kwargs: calls.append("unload_strata") or True
+    )
+    monkeypatch.setattr(
+        vision, "free_comfyui", lambda **kwargs: calls.append("free_comfyui") or True
+    )
+
+    def fake_load(model_id: str, device: str) -> tuple[Any, Any]:
+        load_args.append((model_id, device))
+        return _FakeModel(), _QueueProcessor(['{"pass": true, "defect": "none", "reason": "ok"}'])
+
+    monkeypatch.setattr(vision, "_load_vlm", fake_load)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: cache_calls.append(1))
+
+    results = vision.audit_keyframes(
+        project, manifest, settings=make_settings(vision_model="test/vlm", vision_device="cuda:0")
+    )
+
+    assert len(results) == 1
+    assert calls == ["unload_strata", "free_comfyui"]  # Strata first, then ComfyUI
+    assert load_args == [("test/vlm", "cuda:0")]  # ONE VLM load for the whole audit
+    assert cache_calls == [1]  # VRAM handed back in finally
+
+
+def test_qa_retry_keyframes_applies_targeted_reinforcements(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Every defect gets its targeted fix ONCE: stray_person clears the cast
+    # (pure people-free route, no text), the rest append 100% positive
+    # reinforcements; every failed scene gets a fresh seed and is re-rendered.
+    project = tmp_path / "proj"
+    (project / "01_images").mkdir(parents=True)
+    manifest = _qa_manifest(
+        [
+            _qa_scene(1, character_refs=["gon"]),
+            _qa_scene(2, character_refs=["gon"]),
+            _qa_scene(3, character_refs=["gon"]),
+            _qa_scene(4, character_refs=["gon"]),
+        ]
+    )
+    original_prompts = [scene.image_prompt for scene in manifest.scenes]
+    audit_results = [
+        {"scene_id": 1, "pass": False, "defect": "doll_or_laser_eyes", "reason": "lasers"},
+        {"scene_id": 2, "pass": False, "defect": "stray_person", "reason": "a child appears"},
+        {"scene_id": 3, "pass": False, "defect": "extra_person", "reason": "extra body"},
+        {"scene_id": 4, "pass": False, "defect": "burned_text", "reason": "burned text"},
+    ]
+    rendered: list[int] = []
+
+    def fake_render(project_dir: Path, scene: Scene, settings: Any, client: Any,
+                    landscape: bool = False, v2v_mode: bool = False) -> tuple[Path, int]:
+        rendered.append(scene.scene_id)
+        dest = project_dir / "01_images" / comfy.scene_asset_filename(scene.scene_id, "png")
+        dest.write_bytes(b"png")
+        return dest, 4242
+
+    monkeypatch.setattr(comfy, "_render_one_image", fake_render)
+
+    results = comfy.qa_retry_keyframes(
+        project, manifest, audit_results=audit_results,
+        settings=make_settings(), client=object(),
+    )
+
+    assert rendered == [1, 2, 3, 4]  # each failed scene re-rendered exactly once
+    assert [result.status for result in results] == ["rendered"] * 4
+    s1, s2, s3, s4 = manifest.scenes
+    # doll_or_laser_eyes: positive eye reinforcement, cast untouched.
+    assert s1.image_prompt == original_prompts[0] + (
+        ", natural normal-sized human eyes catching soft dim ambient light"
+    )
+    assert s1.character_refs == ["gon"]
+    # stray_person: cast cleared (people-free route), NO text reinforcement.
+    assert s2.character_refs == []
+    assert s2.image_prompt == original_prompts[1]
+    # extra_person: solo-subject reinforcement.
+    assert s3.image_prompt == original_prompts[2] + (
+        ", single solo subject only, completely empty floor and background around them"
+    )
+    # burned_text: clean-bottom-edge reinforcement.
+    assert s4.image_prompt == original_prompts[3] + (
+        ", completely clean bottom frame edge with uninterrupted floor surface"
+    )
+    # The old seed (which reproduced the defect) is gone; statuses persisted.
+    assert all(scene.seed is None for scene in manifest.scenes)
+    assert all(scene.image_status == "rendered" for scene in manifest.scenes)
+    persisted = json.loads((project / "manifest.json").read_text())
+    assert all(item["image_status"] == "rendered" for item in persisted["scenes"])
+
+
+def test_qa_retry_keyframes_pass_verdicts_are_noop(tmp_path: Path) -> None:
+    project = tmp_path / "proj"
+    (project / "01_images").mkdir(parents=True)
+    manifest = _qa_manifest([_qa_scene(i) for i in range(1, 5)])
+    audit_results = [
+        {"scene_id": i, "pass": True, "defect": "none", "reason": "clean"}
+        for i in range(1, 5)
+    ]
+    assert (
+        comfy.qa_retry_keyframes(
+            project, manifest, audit_results=audit_results,
+            settings=make_settings(), client=object(),
+        )
+        == []
+    )
+    # Nothing re-rendered, nothing persisted.
+    assert not (project / "manifest.json").exists()
+    assert all(scene.image_status == "rendered" for scene in manifest.scenes)
+
+
+def test_qa_retry_keyframes_render_failure_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "proj"
+    (project / "01_images").mkdir(parents=True)
+    manifest = _qa_manifest([_qa_scene(i) for i in range(1, 5)])
+
+    def fake_render(project_dir: Path, scene: Scene, settings: Any, client: Any,
+                    landscape: bool = False, v2v_mode: bool = False) -> tuple[Path, int]:
+        raise RuntimeError("ComfyUI exploded")
+
+    monkeypatch.setattr(comfy, "_render_one_image", fake_render)
+    audit_results = [
+        {"scene_id": 1, "pass": False, "defect": "extra_person", "reason": "extra body"},
+    ]
+    results = comfy.qa_retry_keyframes(
+        project, manifest, audit_results=audit_results,
+        settings=make_settings(), client=object(),
+    )
+    assert len(results) == 1
+    assert results[0].status == "failed"
+    assert "ComfyUI exploded" in results[0].detail
+
+
+def test_run_keyframe_qa_chains_audit_and_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "proj"
+    (project / "01_images").mkdir(parents=True)
+    manifest = _qa_manifest([_qa_scene(i) for i in range(1, 5)])
+    verdicts = [
+        {"scene_id": 1, "pass": True, "defect": "none", "reason": "clean"},
+        {"scene_id": 2, "pass": False, "defect": "extra_person", "reason": "extra body"},
+        {"scene_id": 3, "pass": True, "defect": "none", "reason": "clean"},
+        {"scene_id": 4, "pass": True, "defect": "none", "reason": "clean"},
+    ]
+    monkeypatch.setattr(vision, "audit_keyframes", lambda *args, **kwargs: verdicts)
+    retry_calls: list[list[dict[str, Any]]] = []
+
+    def fake_retry(project_dir: Path, manifest: ProjectManifest, *,
+                   audit_results: list[dict[str, Any]], settings: Any = None,
+                   client: Any = None) -> list[comfy.SceneRenderResult]:
+        retry_calls.append(audit_results)
+        return []
+
+    monkeypatch.setattr(comfy, "qa_retry_keyframes", fake_retry)
+
+    got_verdicts, got_retries = comfy.run_keyframe_qa(
+        project, manifest, settings=make_settings()
+    )
+    assert got_verdicts == verdicts
+    assert retry_calls == [verdicts]  # failures present: retry ran once
+    assert got_retries == []
+
+    # All-pass audit: no retry at all.
+    retry_calls.clear()
+    monkeypatch.setattr(
+        vision,
+        "audit_keyframes",
+        lambda *args, **kwargs: [
+            {"scene_id": i, "pass": True, "defect": "none", "reason": "clean"}
+            for i in range(1, 5)
+        ],
+    )
+    comfy.run_keyframe_qa(project, manifest, settings=make_settings())
+    assert retry_calls == []
+
+
+def test_cli_audit_command_reports_verdicts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    project = projects / "qa_stub"
+    (project / "01_images").mkdir(parents=True)
+    manifest = _qa_manifest([_qa_scene(i) for i in range(1, 5)])
+    comfy.persist_manifest(project, manifest)
+    for scene_id in (1, 2):
+        (project / "01_images" / f"scene_{scene_id:02d}.png").write_bytes(png_bytes())
+    # Drive the REAL audit_keyframes so the needs_redo marking + persist
+    # actually run; only the VLM load is faked (cpu device: no VRAM
+    # handshake, no model download).
+    monkeypatch.setattr(
+        cli, "get_settings",
+        lambda: make_settings(projects_dir=projects, vision_device="cpu"),
+    )
+    monkeypatch.setattr(
+        vision,
+        "_load_vlm",
+        lambda model_id, device: (
+            _FakeModel(),
+            _QueueProcessor(
+                [
+                    '{"pass": true, "defect": "none", "reason": "clean frame"}',
+                    '{"pass": false, "defect": "stray_person", "reason": "a doll appears"}',
+                ]
+            ),
+        ),
+    )
+
+    result = CliRunner().invoke(cli.app, ["audit", str(project)])
+    assert result.exit_code == 0, result.output
+    assert "scene 01" in result.output
+    assert "scene 02" in result.output
+    assert "FAIL" in result.output
+    assert "stray_person" in result.output
+    # The failed scene was marked needs_redo for the next build.
+    persisted = json.loads((project / "manifest.json").read_text())
+    assert persisted["scenes"][1]["image_status"] == "needs_redo"
+
+
+def test_cli_render_and_build_expose_no_qa() -> None:
+    from typer.testing import CliRunner
+
+    runner = CliRunner()
+    for command in ("render", "build"):
+        result = runner.invoke(cli.app, [command, "--help"])
+        assert result.exit_code == 0
+        assert "--no-qa" in result.output
+
+
+def test_mcp_render_episode_auto_qa_wiring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from studio import mcp_server
+
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    project = projects / "qa_stub"
+    project.mkdir(parents=True)
+    manifest = _qa_manifest([_qa_scene(i) for i in range(1, 5)])
+    comfy.persist_manifest(project, manifest)
+    monkeypatch.setattr(mcp_server, "get_settings", lambda: make_settings(projects_dir=projects))
+    monkeypatch.setattr(mcp_server.vram, "check_comfyui_health", lambda **kwargs: None)
+    monkeypatch.setattr(mcp_server.vram, "unload_strata", lambda **kwargs: True)
+    monkeypatch.setattr(mcp_server.vram, "free_comfyui", lambda **kwargs: True)
+    monkeypatch.setattr(
+        comfy, "default_client", lambda: SimpleNamespace(close=lambda: None)
+    )
+    monkeypatch.setattr(comfy, "render_images", lambda *args, **kwargs: [])
+    monkeypatch.setattr(comfy, "render_clips", lambda *args, **kwargs: [])
+    qa_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        comfy,
+        "run_keyframe_qa",
+        lambda *args, **kwargs: qa_calls.append(kwargs) or ([], []),
+    )
+
+    # auto_qa defaults True: the audit runs after the images stage.
+    summary = mcp_server.render_episode("qa_stub", stage="images")
+    assert len(qa_calls) == 1
+    assert summary["qa_audit"] == []
+    assert summary["qa_retry"] == []
+    # auto_qa=False opts out entirely.
+    qa_calls.clear()
+    mcp_server.render_episode("qa_stub", stage="images", auto_qa=False)
+    assert qa_calls == []
+
+
+def test_mcp_audit_episode_tool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from studio import mcp_server
+
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    project = projects / "qa_stub"
+    (project / "01_images").mkdir(parents=True)
+    manifest = _qa_manifest([_qa_scene(i) for i in range(1, 5)])
+    comfy.persist_manifest(project, manifest)
+    (project / "01_images" / "scene_01.png").write_bytes(png_bytes())
+    verdicts = [{"scene_id": 1, "pass": False, "defect": "burned_text", "reason": "text"}]
+    monkeypatch.setattr(mcp_server, "get_settings", lambda: make_settings(projects_dir=projects))
+    monkeypatch.setattr(vision, "audit_keyframes", lambda *args, **kwargs: verdicts)
+
+    out = mcp_server.audit_episode("qa_stub")
+    assert out["project_id"] == "qa_stub"
+    assert out["audited"] == 1
+    assert out["failed"] == 1
+    assert out["verdicts"] == verdicts
+
+    # Vision disabled: honest no-op with an explanatory detail.
+    monkeypatch.setattr(
+        mcp_server, "get_settings",
+        lambda: make_settings(projects_dir=projects, vision_enabled=False),
+    )
+    out = mcp_server.audit_episode("qa_stub")
+    assert out["audited"] == 0
+    assert out["verdicts"] == []
+    assert "disabled" in out["detail"]

@@ -619,6 +619,17 @@ def render(
             ),
         ),
     ] = False,
+    no_qa: Annotated[
+        bool,
+        typer.Option(
+            "--no-qa",
+            help=(
+                "Skip the auto-QA keyframe audit (VLM defect check + one "
+                "smart retry per failed keyframe) that normally runs after "
+                "the images stage."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Full pipeline: refs -> cast -> keyframes (images) -> Wan 2.2 clips (clips)."""
     manifest = _load_manifest(project_dir)
@@ -671,6 +682,42 @@ def render(
             failures += _print_results(
                 "images", _result_rows(image_results, lambda r: f"scene {r.scene_id:02d}")
             )
+            # Auto-QA: audit every keyframe with the local VLM and smart-retry
+            # the failures once (targeted positive reinforcement + fresh seed)
+            # BEFORE any clip spends GPU time on a defective keyframe. Single
+            # --scene runs skip it: a targeted re-render is already deliberate.
+            if not no_qa and scene is None and settings.vision_enabled:
+                console.print("Auto-QA: auditing keyframes (one VLM load) ...")
+                verdicts, retries = comfy.run_keyframe_qa(
+                    project_dir,
+                    manifest,
+                    settings=settings,
+                    no_unload=no_unload,
+                    client=client,
+                )
+                failed = [verdict for verdict in verdicts if not verdict["pass"]]
+                if not verdicts:
+                    console.print(
+                        "[yellow]Auto-QA: no keyframes on disk to audit.[/yellow]"
+                    )
+                elif not failed:
+                    console.print(
+                        f"[green]Auto-QA: {len(verdicts)} keyframe(s) passed.[/green]"
+                    )
+                else:
+                    console.print(
+                        f"[yellow]Auto-QA: {len(failed)} keyframe(s) failed — "
+                        "smart-retrying once ...[/yellow]"
+                    )
+                    for verdict in failed:
+                        console.print(
+                            f"  scene {verdict['scene_id']:02d}: "
+                            f"[red]{verdict['defect']}[/red] — {verdict['reason']}"
+                        )
+                    failures += _print_results(
+                        "qa retry",
+                        _result_rows(retries, lambda r: f"scene {r.scene_id:02d}"),
+                    )
         if stage in ("all", "clips"):
             console.print("Rendering Wan 2.2 clips (stage: clips) ...")
             clip_results = comfy.render_clips(
@@ -696,6 +743,76 @@ def render(
         console.print(f"[red]{failures} item(s) failed - see the tables above.[/red]")
         raise typer.Exit(code=1)
     console.print("[green]Render complete.[/green]")
+
+
+@app.command()
+def audit(
+    project_dir: Annotated[
+        Path,
+        typer.Argument(exists=True, file_okay=False, help="Project directory (with manifest.json)."),
+    ],
+    no_unload: Annotated[
+        bool,
+        typer.Option("--no-unload", help="Skip the Strata VRAM unload handshake."),
+    ] = False,
+) -> None:
+    """Auto-QA: audit every keyframe with the local VLM and mark failures needs_redo.
+
+    One VLM load reviews every ``01_images/scene_XX.png`` for four objective
+    defects (stray person, extra person, doll/laser eyes, burned-in text).
+    Failed scenes are marked ``needs_redo`` and the manifest is persisted;
+    ``studio build`` (or ``studio render --stage images``) then re-renders
+    exactly those scenes with a targeted positive reinforcement and a fresh
+    seed. Verdicts are reported one line per keyframe.
+    """
+    from studio.vision import audit_keyframes
+
+    manifest = _load_manifest(project_dir)
+    settings = get_settings()
+    if not settings.vision_enabled:
+        console.print(
+            "[yellow]Vision is disabled (VISION_ENABLED=false): "
+            "nothing to audit.[/yellow]"
+        )
+        return
+    console.print("Auto-QA: auditing keyframes (one VLM load) ...")
+    try:
+        verdicts = audit_keyframes(
+            project_dir, manifest, settings=settings, no_unload=no_unload
+        )
+    except Exception as exc:  # CLI boundary: report, don't traceback
+        console.print(f"[red]Auto-QA failed: {escape(str(exc))}[/red]")
+        raise typer.Exit(code=1) from exc
+    if not verdicts:
+        console.print("[yellow]No keyframes on disk to audit.[/yellow]")
+        return
+    table = Table(title="Keyframe audit")
+    table.add_column("scene")
+    table.add_column("verdict")
+    table.add_column("defect")
+    table.add_column("reason", max_width=72)
+    failed = 0
+    for verdict in verdicts:
+        if verdict["pass"]:
+            style, label = "green", "pass"
+        else:
+            failed += 1
+            style, label = "red", "FAIL"
+        table.add_row(
+            f"scene {verdict['scene_id']:02d}",
+            f"[{style}]{label}[/{style}]",
+            verdict["defect"],
+            escape(verdict["reason"]),
+        )
+    console.print(table)
+    if failed:
+        console.print(
+            f"[yellow]{failed} keyframe(s) failed and were marked "
+            "[bold]needs_redo[/bold]. Run [bold]studio build[/bold] to "
+            "smart-retry them once.[/yellow]"
+        )
+    else:
+        console.print(f"[green]All {len(verdicts)} keyframe(s) passed.[/green]")
 
 
 @app.command()
@@ -1017,6 +1134,16 @@ def build(
             help="Skip the Bloque 6 35mm grade in the final assembly.",
         ),
     ] = False,
+    no_qa: Annotated[
+        bool,
+        typer.Option(
+            "--no-qa",
+            help=(
+                "Skip the auto-QA keyframe audit (VLM defect check + one "
+                "smart retry per failed keyframe)."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Run everything pending in order: render -> foley -> music -> tts -> subtitles -> assemble."""
     render(
@@ -1027,6 +1154,7 @@ def build(
         no_unload=no_unload,
         hq=hq,
         vace=vace,
+        no_qa=no_qa,
     )
     if stop_after_images:
         console.print(

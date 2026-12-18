@@ -454,62 +454,289 @@ def test_fetch_source_video_yt_dlp_failure_raises(
 
 
 def test_clean_boundaries_splits_long_span_without_cuts() -> None:
-    bounds = v2v._clean_boundaries([], 10.0, 1.6, 3.2, 14)
+    bounds = v2v._clean_boundaries([], 10.0, 1.6, 3.2)
     assert bounds == [(0.0, 2.5), (2.5, 5.0), (5.0, 7.5), (7.5, 10.0)]
 
 
 def test_clean_boundaries_merges_short_leading_segment() -> None:
-    bounds = v2v._clean_boundaries([0.5], 5.0, 1.6, 3.2, 14)
+    bounds = v2v._clean_boundaries([0.5], 5.0, 1.6, 3.2)
     assert bounds == [(0.0, 2.5), (2.5, 5.0)]
 
 
 def test_clean_boundaries_folds_trailing_remainder_back() -> None:
-    bounds = v2v._clean_boundaries([4.7], 5.0, 1.6, 3.2, 14)
+    bounds = v2v._clean_boundaries([4.7], 5.0, 1.6, 3.2)
     assert bounds == [(0.0, 2.5), (2.5, 5.0)]
 
 
-def test_clean_boundaries_caps_at_max_segments() -> None:
+def test_clean_boundaries_returns_uncapped_windows() -> None:
+    # The cap moved OUT of _clean_boundaries into the quality-gated Top-K
+    # selection (_select_top_windows): cleaning only produces the full set of
+    # valid windows, never a blind even-stride subsample.
     cuts = [2.0 * i for i in range(1, 12)]  # 11 cuts -> 12 raw segments
-    bounds = v2v._clean_boundaries(cuts, 25.0, 1.6, 3.2, 8)
+    bounds = v2v._clean_boundaries(cuts, 25.0, 1.6, 3.2)
     assert bounds[0][0] == 0.0
     assert bounds[-1][1] == 25.0
-    # The cap is STRICT: exactly max_segments survive, none oversized. The
-    # final cleaned segment (which ends at the source end) is forced into the
-    # stride pick, so coverage needs no stretch-and-split tail.
-    assert len(bounds) == 8
+    assert len(bounds) == 12
     assert all(stop - start <= 3.2 for start, stop in bounds)
 
 
-def test_clean_boundaries_stride_cap_keeps_spread_and_coverage() -> None:
-    # 92 s source, cuts every 2.75 s -> 33 cleaned segments. Under the new
-    # DEFAULT cap (14) the even stride subsamples to a representative spread
-    # across the whole source; every segment stays within the 5.0 s effective
-    # cap and coverage of [0, 92] is preserved: the final cleaned segment (ends
-    # at the source end) is forced into the stride pick, so the cap stays
-    # strict — no stretch-and-split tail can exceed max_segments.
+def test_clean_boundaries_92s_source_returns_all_thirty_three_windows() -> None:
+    # 92 s source, cuts every 2.75 s -> 33 cleaned segments (the trailing
+    # 1.25 s remainder folds back into the last 2.75 s segment -> 4.0 s).
+    # Uncapped cleaning keeps ALL of them; the max_segments cap is applied
+    # afterwards by _select_top_windows on measured quality.
     cuts = [2.75 * i for i in range(1, 34)]  # 2.75 .. 90.75
-    bounds = v2v._clean_boundaries(cuts, 92.0, 2.5, 5.0, 14)
-    assert len(bounds) == 14
+    bounds = v2v._clean_boundaries(cuts, 92.0, 2.5, 5.0)
+    assert len(bounds) == 33
     assert all(stop - start <= 5.0 for start, stop in bounds)
     assert bounds[0][0] == 0.0
     assert bounds[-1][1] == 92.0
-    # Representative spread: the stride keeps picks across the source, not the
-    # first 14 consecutive segments.
-    assert bounds[1][0] > 2.75
 
 
-def test_clean_boundaries_strict_cap_regression() -> None:
-    # Regression (gon_pitou_full.mp4: 87 s, 13 cuts, --max-scenes 12 produced
-    # 13 segments; the default cap 14 produced 15): the stride tail used to be
-    # stretched to the source end and split, pushing the result OVER
-    # max_segments. The cap is now strict for every cap value.
-    cuts = [2.75 * i for i in range(1, 34)]  # 33 cleaned segments over 92 s
-    for cap in range(2, 15):
-        bounds = v2v._clean_boundaries(cuts, 92.0, 2.5, 5.0, cap)
-        assert len(bounds) == cap, f"cap {cap} produced {len(bounds)} segments"
-        assert bounds[0][0] == 0.0
-        assert bounds[-1][1] == 92.0
-        assert all(stop - start <= 5.0 for start, stop in bounds)
+# ---------------------------------------------------------------------------
+# Quality-gated Top-K selection (replaces the old even-stride cap)
+# ---------------------------------------------------------------------------
+
+
+def test_window_scores_flags_unreadable_windows_dead() -> None:
+    metrics = [
+        v2v._WindowMetrics(0.0, 0.0, None, False),
+        v2v._WindowMetrics(500.0, 128.0, None, True),
+    ]
+    scores = v2v._window_scores(metrics)
+    assert scores[0].dead is True
+    assert scores[0].score == -1.0
+    assert scores[1].dead is False
+    assert scores[1].score > 0.0
+
+
+def test_window_scores_dead_for_blurry_frames() -> None:
+    # sharpness below _DEAD_SHARPNESS: a blurry/motion-smeared window is never
+    # forced into the selection even when its exposure is fine.
+    metrics = [v2v._WindowMetrics(10.0, 128.0, None, True)]
+    assert v2v._window_scores(metrics)[0].dead is True
+
+
+def test_window_scores_penalize_out_of_band_exposure() -> None:
+    # Same sharpness/distinction, one window inside the luma band and one
+    # blown: the blown window scores strictly lower (exposure penalty).
+    good = v2v._WindowMetrics(500.0, 128.0, None, True)
+    blown = v2v._WindowMetrics(500.0, 250.0, None, True)
+    good_score, blown_score = v2v._window_scores([good, blown])
+    assert not good_score.dead and not blown_score.dead
+    assert blown_score.score < good_score.score
+
+
+def test_window_scores_collapse_identical_neighbor_histograms() -> None:
+    # A repeated flash / blurry transition: identical luma histograms against
+    # the temporal neighbors collapse the distinction term to zero. Windows
+    # 1-2 share the same histogram; window 0 differs from both.
+    same = (0.25, 0.25, 0.25, 0.25)
+    other = (0.5, 0.0, 0.5, 0.0)
+    metrics = [
+        v2v._WindowMetrics(500.0, 128.0, other, True),
+        v2v._WindowMetrics(500.0, 128.0, same, True),
+        v2v._WindowMetrics(500.0, 128.0, same, True),
+    ]
+    scores = v2v._window_scores(metrics)
+    # Window 1 keeps its full distinction only against window 0, but window 2
+    # (identical to window 1) collapses to distinction 0; window 0 differs
+    # from its only neighbor and keeps distinction 0.5.
+    assert scores[2].score < scores[0].score
+    assert scores[1].score < scores[0].score
+
+
+def test_histogram_distance_is_bounded_l1() -> None:
+    assert v2v._histogram_distance((0.5, 0.5), (0.5, 0.5)) == pytest.approx(0.0)
+    assert v2v._histogram_distance((1.0, 0.0), (0.0, 1.0)) == pytest.approx(1.0)
+
+
+def test_measure_windows_extracts_png_frames_with_crop_and_survives_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # One representative frame per window, straight from the source: single
+    # PNG extractions with the project crop filter (never extra .mp4 encodes),
+    # and a failed ffmpeg run marks the window dead instead of raising.
+    from PIL import Image
+
+    def fake_run(command: list[str], **kwargs: Any) -> Any:
+        dest = Path(command[-1])
+        assert dest.suffix == ".png"
+        assert "-frames:v" in command
+        assert command[command.index("-vf") + 1] == v2v._crop_filter("9:16")
+        if "fail" in str(command[command.index("-i") + 1]):
+            return SimpleNamespace(returncode=1, stderr="ERROR: boom")
+        # Gradient variance in BOTH axes so the Laplacian sharpness is
+        # measurable (> 0); a single-axis ramp cancels out in the kernel.
+        img = Image.new("L", (64, 64))
+        img.putdata(
+            [(x * 4 + y * 13) % 256 for y in range(64) for x in range(64)]
+        )
+        img.convert("RGB").save(dest)
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr(v2v, "subprocess", SimpleNamespace(run=fake_run))
+    bounds = [(0.0, 2.0), (2.0, 4.0)]
+    metrics = v2v._measure_windows(tmp_path / "source.mp4", bounds, tmp_path)
+    assert len(metrics) == 2
+    assert all(m.readable for m in metrics)
+    assert all(m.sharpness > 0.0 for m in metrics)
+    assert all(m.histogram is not None for m in metrics)
+
+    # Failure path: unreadable windows are flagged dead, never raised.
+    metrics = v2v._measure_windows(tmp_path / "fail.mp4", bounds, tmp_path)
+    assert all(not m.readable for m in metrics)
+    assert all(score.dead for score in v2v._window_scores(metrics))
+
+
+def test_pick_top_windows_strict_cap_bookends_and_chronology() -> None:
+    # 33 windows over 92 s (the gon_pitou_full shape), uniform scores: the cap
+    # stays STRICT, the story bookends (first + last) are kept and the result
+    # is in strict chronological order.
+    bounds = v2v._clean_boundaries(
+        [2.75 * i for i in range(1, 34)], 92.0, 2.5, 5.0
+    )
+    assert len(bounds) == 33
+    scores = [v2v._WindowScore(1.0, False)] * len(bounds)
+    picked = v2v._pick_top_windows(bounds, scores, 14)
+    assert len(picked) == 14
+    assert picked[0] == bounds[0]
+    assert picked[-1] == bounds[-1]
+    assert picked == sorted(picked, key=lambda window: window[0])
+
+
+def test_pick_top_windows_never_forces_dead_windows() -> None:
+    # Fewer ALIVE windows than the cap: the selection yields the alive ones
+    # only — dead/blurry scenes are never forced in to fill the quota.
+    bounds = [(float(i), float(i + 2)) for i in range(0, 20, 2)]  # 10 windows
+    scores = [v2v._WindowScore(1.0, False)] * len(bounds)
+    scores[3] = v2v._WindowScore(-1.0, True)
+    scores[5] = v2v._WindowScore(-1.0, True)
+    scores[7] = v2v._WindowScore(-1.0, True)
+    picked = v2v._pick_top_windows(bounds, scores, 14)
+    assert len(picked) == 7  # 10 windows - 3 dead: the alive ones only
+    dead_windows = {bounds[3], bounds[5], bounds[7]}
+    assert not (dead_windows & set(picked))
+
+
+def test_pick_top_windows_respects_minimum_separation() -> None:
+    # Tight 0.6 s windows (midpoints 0.6 s apart): picks must never cluster —
+    # every pair of chosen windows stays >= _MIN_PICK_SEPARATION_SEC apart.
+    bounds = [(round(i * 0.6, 3), round(i * 0.6 + 0.6, 3)) for i in range(10)]
+    scores = [v2v._WindowScore(1.0, False)] * len(bounds)
+    picked = v2v._pick_top_windows(bounds, scores, 10)
+    midpoints = [(start + stop) / 2.0 for start, stop in picked]
+    for i, left in enumerate(midpoints):
+        for right in midpoints[i + 1 :]:
+            assert abs(left - right) >= v2v._MIN_PICK_SEPARATION_SEC
+
+
+def test_pick_top_windows_all_dead_falls_back_to_something() -> None:
+    # A genuinely dark/blurry source: every window dead still yields a
+    # chronological, capped selection rather than exporting nothing.
+    bounds = [(float(i), float(i + 2)) for i in range(0, 20, 2)]
+    scores = [v2v._WindowScore(-1.0, True)] * len(bounds)
+    picked = v2v._pick_top_windows(bounds, scores, 14)
+    assert 0 < len(picked) <= 14
+    assert picked == sorted(picked, key=lambda window: window[0])
+    assert picked[0] == bounds[0]
+    assert picked[-1] == bounds[-1]
+
+
+def test_select_top_windows_fast_path_skips_extraction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bounds = [(float(i), float(i + 2)) for i in range(0, 10, 2)]
+
+    def explode(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("must not extract frames on the fast path")
+
+    monkeypatch.setattr(v2v, "_measure_windows", explode)
+    # No cap (<= 0) and cap >= window count both return the bounds untouched.
+    assert v2v._select_top_windows(tmp_path / "s.mp4", bounds, 0) is bounds
+    assert v2v._select_top_windows(tmp_path / "s.mp4", bounds, 5) is bounds
+    assert v2v._select_top_windows(tmp_path / "s.mp4", bounds, 10) is bounds
+
+
+def test_select_top_windows_scores_and_keeps_winners(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 8 windows, window 3 unreadable (dead): bookends 0 + 7 plus the three
+    # highest-scoring alive windows win; the dead window never appears.
+    bounds = [(float(i), float(i + 2)) for i in range(0, 16, 2)]
+    metrics = [
+        v2v._WindowMetrics(sharpness=100.0 * (i + 1), luma=128.0, histogram=None, readable=True)
+        for i in range(8)
+    ]
+    metrics[3] = v2v._WindowMetrics(0.0, 0.0, None, False)
+    monkeypatch.setattr(v2v, "_measure_windows", lambda *a, **k: metrics)
+    picked = v2v._select_top_windows(tmp_path / "s.mp4", bounds, 5)
+    assert len(picked) == 5
+    assert picked[0] == bounds[0] and picked[-1] == bounds[7]
+    assert bounds[3] not in picked
+    assert picked == sorted(picked, key=lambda window: window[0])
+
+
+def test_segment_source_video_exports_only_top_k_winners(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # End-to-end: 12 cleaned windows over 24 s, max_segments=5, three windows
+    # dead. Only the five winners are exported (segments, frames and whisper),
+    # in strict chronological order — dead/blurry trams never reach the reel.
+    assert inspect.signature(v2v.segment_source_video).parameters["max_segments"].default == 14
+    project = tmp_path / "proj"
+    source_dir = project / "00_source"
+    source_dir.mkdir(parents=True)
+    (source_dir / "source.mp4").write_bytes(b"x")
+    monkeypatch.setattr(v2v, "_probe_duration", lambda p: 24.0)
+    monkeypatch.setattr(v2v, "_detect_scene_cuts", lambda p, t, d: [2.0 * i for i in range(1, 12)])
+    monkeypatch.setattr(v2v, "_load_whisper", lambda settings: object())
+    # Deterministic quality: sharpness grows with the window index; windows
+    # 2, 5 and 9 are unreadable (dead).
+    metrics = [
+        v2v._WindowMetrics(sharpness=100.0 * (i + 1), luma=128.0, histogram=None, readable=True)
+        for i in range(12)
+    ]
+    for dead_index in (2, 5, 9):
+        metrics[dead_index] = v2v._WindowMetrics(0.0, 0.0, None, False)
+    monkeypatch.setattr(v2v, "_measure_windows", lambda *a, **k: metrics)
+    exported: list[float] = []
+    transcribed: list[float] = []
+    frames: list[str] = []
+
+    def fake_export_segment(
+        source: Path, dest: Path, start: float, length: float, *, aspect_ratio: str = "9:16"
+    ) -> None:
+        exported.append(start)
+        dest.write_bytes(b"seg")
+
+    monkeypatch.setattr(v2v, "_export_segment", fake_export_segment)
+
+    def fake_export_frame(video: Path, dest: Path, length: float) -> None:
+        frames.append(video.name)
+        dest.write_bytes(b"frame")
+
+    monkeypatch.setattr(v2v, "_export_frame", fake_export_frame)
+    monkeypatch.setattr(
+        v2v,
+        "_transcribe_segment",
+        lambda source, start, length, *, model: transcribed.append(start) or "",
+    )
+
+    segments = v2v.segment_source_video(
+        project, describe_visuals=False, max_segments=5, min_seg_sec=1.6
+    )
+    # Bookends 0 and 11 + top scores 10 (1100), 8 (900), 7 (800) -> winners
+    # 0, 7, 8, 10, 11 (window 6 at 700 loses the separation-free tie to 7).
+    assert exported == [0.0, 14.0, 16.0, 20.0, 22.0]
+    assert transcribed == [0.0, 14.0, 16.0, 20.0, 22.0]  # whisper over winners only
+    assert frames == ["seg_01.mp4", "seg_02.mp4", "seg_03.mp4", "seg_04.mp4", "seg_05.mp4"]
+    assert len(segments) == 5
+    assert [segment["index"] for segment in segments] == [1, 2, 3, 4, 5]
+    assert all(segment["duration_sec"] == 2.0 for segment in segments)
+    # Only five winners exported: no seg_06..seg_12, no frames beyond them.
+    assert not (source_dir / "seg_06.mp4").exists()
+    assert not (source_dir / "frame_06.png").exists()
 
 
 def test_segment_source_video_92s_long_source_keeps_segments_within_max(
@@ -989,7 +1216,12 @@ def test_v2v_keyframe_prompt_pure_environment_shot_has_no_human_vocabulary() -> 
     # character_refs == [] (pure environment / aura / energy shots) fell into
     # the human branch, whose "realistic HUMAN anatomy ... build the
     # performer" wording made Qwen Edit hallucinate people (a child in a
-    # tube, a chibi doll, a neon back) inside abstract frames.
+    # tube, a chibi doll, a neon back) inside abstract frames. The follow-up
+    # noun-negations ("NO people, NO characters, NO human bodies, NO
+    # silhouettes of strangers") backfired the same way — the negated nouns
+    # became tokens the model drew anyway — so the branch is 100% POSITIVE:
+    # it describes the empty scene that must be there and gives the model
+    # nothing to populate.
     prompt = comfy._v2v_keyframe_prompt(
         landscape=False, portraits=0, has_characters=False
     )
@@ -998,12 +1230,17 @@ def test_v2v_keyframe_prompt_pure_environment_shot_has_no_human_vocabulary() -> 
     assert "build the performer" not in lowered
     assert "picture 2" not in lowered
     assert "performer" not in lowered
-    # The dedicated pure-shot rule is present, verbatim.
+    # No noun-negation vocabulary at all: negated nouns draw the noun.
+    assert "NO people" not in prompt
+    assert "NO characters" not in prompt
+    assert "NO human bodies" not in prompt
+    assert "NO silhouettes" not in prompt
+    assert "NO faces" not in prompt
+    # The dedicated positive pure-shot rule is present, verbatim.
     assert "vertical 9:16 framing" in prompt
     assert (
-        "Pure environment, darkness, atmosphere, or energy-effect shot: "
-        "strictly NO people, NO characters, NO human bodies, NO silhouettes "
-        "of strangers, and NO faces" in prompt
+        "Pure uninhabited empty environment, dark architecture, atmosphere, "
+        "and energy-effect shot only." in prompt
     )
     assert (
         "Preserve picture 1's exact framing, camera distance, zoom level, "
@@ -1044,7 +1281,7 @@ def test_v2v_keyframe_prompt_pure_environment_wins_over_faceless_marker() -> Non
         scene_prompt="faceless dark aura, no head visible",
         has_characters=False,
     )
-    assert "Pure environment" in prompt
+    assert "Pure uninhabited empty environment" in prompt
     assert "Strictly preserve the exact silhouettes" not in prompt
 
 
