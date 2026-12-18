@@ -1813,6 +1813,12 @@ def test_wan_motion_negative_guards() -> None:
     guards = comfy._wan_motion_negative_guards("the corpse lies motionless in the rain")
     assert "smiling, grinning, laughing" in guards
     assert "sitting up, standing up, lifting head" in guards
+    # An unconscious body trips the anti-motion guard too.
+    guards = comfy._wan_motion_negative_guards("the hero lies unconscious in the rain")
+    assert "sitting up, standing up, lifting head" in guards
+    # Regression: "still" (film still / still running) is NOT a motionless cue.
+    guards = comfy._wan_motion_negative_guards("hold on the film still, still running")
+    assert "sitting up, standing up, lifting head" not in guards
 
 
 def test_patch_wan_i2v_workflow_appends_negative_guards() -> None:
@@ -2146,8 +2152,10 @@ def test_build_stop_after_images_only_renders_keyframes(
 
 
 def test_generate_v2v_manifest_script_lock_in_prompt() -> None:
-    """A user-supplied ``script`` becomes a SCRIPT LOCK block: exact lines,
-    exact order, one per scene (ja reels phoneticized, never kanji)."""
+    """A user-supplied ``script`` becomes a SCRIPT LOCK block: the exact lines
+    distributed chronologically where they land dramatically best; ja reels
+    keep the user lines verbatim in subtitle_text and phoneticize the dramatic
+    equivalent (never kanji) in narration_text."""
     segments = _segments(6)
     script = (
         "el dolor nunca muere\n"
@@ -2173,8 +2181,28 @@ def test_generate_v2v_manifest_script_lock_in_prompt() -> None:
     assert '[2] "el poder del viento despierta"' in up
     assert '[3] "la aldea cae en silencio"' in up
     assert '[6] "ningún dios detendrá esto"' in up
-    assert "hiragana/katakana ONLY (never kanji)" in up
+    # Chronological dramatic distribution, not scene-index forcing.
+    assert "IN CHRONOLOGICAL ORDER" in up
+    assert 'narration_text: ""' in up
     assert "NEVER take dialogue from the whisper" in up
+    # ja + subtitle_language: user lines verbatim in subtitle_text, dramatic
+    # phoneticized equivalent (never kanji) in narration_text.
+    assert "VERBATIM" in up
+    assert "hiragana/katakana ONLY (never kanji)" in up
+
+    # ja WITHOUT subtitle_language keeps the phoneticized-narration rule.
+    no_sub_client = _FakeOpenAIClient([json.dumps(_v2v_llm_payload(6))])
+    director.generate_v2v_manifest(
+        "Pain returns",
+        segments,
+        language="ja",
+        settings=make_settings(),
+        client=no_sub_client,
+        script=script,
+    )
+    up3 = no_sub_client.chat.completions.calls[0]["messages"][1]["content"]
+    assert "keeping the exact wording, order and intent" in up3
+    assert "VERBATIM" not in up3
 
     # A blank/whitespace-only script adds no lock block.
     blank_client = _FakeOpenAIClient([json.dumps(_v2v_llm_payload(6))])
@@ -2209,7 +2237,9 @@ def test_v2v_keyframe_prompt_facing_lock_in_both_branches() -> None:
         scene_prompt="faceless shadow silhouette in the dark",
     )
     assert facing in faceless
-    # The faceless branch keeps its no-invented-heads wording.
+    # The faceless branch keeps its no-invented-heads wording and casts the
+    # performer's SILHOUETTE (never their face) into the shadow body.
+    assert "match their exact silhouette, hairstyle, build and wardrobe" in faceless
     assert "without inventing extra human heads" in faceless
 
 

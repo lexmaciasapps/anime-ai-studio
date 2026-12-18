@@ -269,19 +269,31 @@ def _build_v2v_user_prompt(
                 f'[{index}] "{line}"' for index, line in enumerate(script_lines, start=1)
             )
             lines.append(
-                "SCRIPT LOCK — the user supplied the EXACT narration script for "
-                f"this reel. Use ONLY these lines, in this order, one per scene: "
-                f"{numbered}. Scene i uses script line i; scenes beyond the last "
-                'line get narration_text: "". NEVER invent, replace, translate or '
-                "extend the script, and NEVER take dialogue from the whisper "
-                "transcript hints (they are reference context only)."
+                "SCRIPT LOCK — the user supplied the EXACT narration script "
+                f"for this reel: {numbered}. Use EXCLUSIVELY these lines — "
+                "never invent, replace, translate or extend the script, and "
+                "NEVER take dialogue from the whisper transcript hints (they "
+                "are reference context only). Distribute the lines IN "
+                "CHRONOLOGICAL ORDER across the scenes where they land "
+                'dramatically best: each line enters ONE scene verbatim, and '
+                'scenes without a line get narration_text: "".'
             )
             if language == "ja":
-                lines.append(
-                    "For language ja, write every script line phoneticized in "
-                    "hiragana/katakana ONLY (never kanji), keeping the exact "
-                    "wording, order and intent of each line."
-                )
+                if subtitle_language:
+                    lines.append(
+                        "For language ja with a user-supplied script: copy "
+                        "each user line VERBATIM into the scene's "
+                        "subtitle_text, and write its dramatic equivalent "
+                        "phoneticized in hiragana/katakana ONLY (never "
+                        "kanji) into narration_text."
+                    )
+                else:
+                    lines.append(
+                        "For language ja, write every script line "
+                        "phoneticized in hiragana/katakana ONLY (never "
+                        "kanji), keeping the exact wording, order and intent "
+                        "of each line."
+                    )
     lines += [
         (
             f"You MUST write exactly {len(segments)} scenes, in the same order, with "

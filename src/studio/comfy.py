@@ -448,7 +448,7 @@ def _apply_wan_hq_mode(patched: dict[str, Any]) -> None:
 #: negative tokens, appended ONLY when the motion_prompt does not already ask
 #: for that expression/motion, so the workflow's own negative base is kept.
 _SMILE_REQUEST_WORDS = ("smil", "laugh", "grin", "cheerful")
-_MOTIONLESS_REQUEST_WORDS = ("motionless", "corpse", "dead", "still", "lying")
+_MOTIONLESS_REQUEST_WORDS = ("motionless", "corpse", "dead", "lying", "unconscious")
 _ANTI_SMILE_GUARD = (
     ", smiling, grinning, laughing, cheerful happy expression, "
     "wide open laughing mouth"
@@ -1386,7 +1386,7 @@ def _v2v_keyframe_prompt(
         if portraits:
             prompt += (
                 " Picture 2 shows the live-action performer(s) cast for this "
-                "scene: match their exact face, hairstyle, build and wardrobe "
+                "scene: match their exact silhouette, hairstyle, build and wardrobe "
                 "in the transformed frame."
             )
         prompt += preservation
