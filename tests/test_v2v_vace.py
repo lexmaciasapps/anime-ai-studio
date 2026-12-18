@@ -512,9 +512,21 @@ def test_window_scores_flags_unreadable_windows_dead() -> None:
 
 def test_window_scores_dead_for_blurry_frames() -> None:
     # sharpness below _DEAD_SHARPNESS: a blurry/motion-smeared window is never
-    # forced into the selection even when its exposure is fine.
-    metrics = [v2v._WindowMetrics(10.0, 128.0, None, True)]
+    # forced into the selection even when its exposure is fine. The floor is
+    # 4.0 (recalibrated for dark anime footage); 3.9 is still dead smear.
+    metrics = [v2v._WindowMetrics(3.9, 128.0, None, True)]
     assert v2v._window_scores(metrics)[0].dead is True
+
+
+def test_dead_sharpness_floor_calibrated_for_anime() -> None:
+    # gon_vs_pitou_v3 regression: the old 25.0 floor (calibrated for
+    # live-action) killed 13 of 22 windows of dark anime footage. 4.0 keeps
+    # dark-but-real frames alive while 3.9 (motion smear) stays dead.
+    assert v2v._DEAD_SHARPNESS == 4.0
+    alive = v2v._window_scores([v2v._WindowMetrics(10.0, 128.0, None, True)])[0]
+    assert alive.dead is False
+    dead = v2v._window_scores([v2v._WindowMetrics(3.9, 128.0, None, True)])[0]
+    assert dead.dead is True
 
 
 def test_window_scores_penalize_out_of_band_exposure() -> None:
@@ -735,6 +747,43 @@ def test_select_top_windows_scores_and_keeps_winners(
     assert picked == sorted(picked, key=lambda window: window[0])
 
 
+def test_topk_dynamic_separation_balances_coverage() -> None:
+    # 8 x 2 s windows (span 16 s), cap 4: dynamic_sep = max(1.0, 16/4*0.6) =
+    # 2.4 s. Scores peak at windows 5/6 (the "best visual moment" the old
+    # fixed 1.0 s separation stacked onto). Bookends 0/7 + pass 1 under 2.4 s
+    # spread the picks: 5 (mid 11) joins, 6 (mid 13, only 2 s from 15) and 4
+    # (only 2 s from 11) are rejected, 3 (mid 7) fills the last slot.
+    bounds = [(float(2 * i), float(2 * i + 2)) for i in range(8)]
+    scores = [
+        v2v._WindowScore(score=float(i), dead=False) for i in range(8)
+    ]
+    scores[5] = v2v._WindowScore(score=7.5, dead=False)
+    scores[6] = v2v._WindowScore(score=7.4, dead=False)
+    picked = v2v._pick_top_windows(bounds, scores, 4)
+    # {0, 3, 5, 7} -> starts [0, 6, 10, 14]: coverage across the whole span,
+    # not 5 consecutive scenes around the peak.
+    assert [start for start, _ in picked] == [0.0, 6.0, 10.0, 14.0]
+    assert bounds[6] not in picked  # clustered next to bookend 7 under 2.4 s
+
+
+def test_topk_second_pass_relaxes_separation_to_fill_slots() -> None:
+    # 10 x 4 s windows (span 40 s), cap 5: dynamic_sep = max(1.0, 40/5*0.6) =
+    # 4.8 s. Only windows {0, 1, 2, 9} are alive; 1 scores below 2 (the fill
+    # pass must rescue it, not drop it). Bookends 0/9; pass 1 takes 2 (mid 10,
+    # 8 s from bookend 0) but rejects 1 (mid 6, only 4 s from bookend 0 <
+    # 4.8 s); pass 2 relaxes to the 1.0 s floor and rescues 1.
+    bounds = [(float(4 * i), float(4 * i + 4)) for i in range(10)]
+    scores = [v2v._WindowScore(score=-1.0, dead=True) for _ in range(10)]
+    scores[0] = v2v._WindowScore(score=1.0, dead=False)
+    scores[9] = v2v._WindowScore(score=5.0, dead=False)
+    scores[2] = v2v._WindowScore(score=4.0, dead=False)
+    scores[1] = v2v._WindowScore(score=3.0, dead=False)
+    picked = v2v._pick_top_windows(bounds, scores, 5)
+    # {0, 1, 2, 9} -> starts [0, 4, 8, 36]: the relaxed floor fills the slot
+    # the dynamic separation would have left empty.
+    assert [start for start, _ in picked] == [0.0, 4.0, 8.0, 36.0]
+
+
 def test_segment_source_video_exports_only_top_k_winners(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -784,10 +833,14 @@ def test_segment_source_video_exports_only_top_k_winners(
     segments = v2v.segment_source_video(
         project, describe_visuals=False, max_segments=5, min_seg_sec=1.6
     )
-    # Bookends 0 and 11 + top scores 10 (1100), 8 (900), 7 (800) -> winners
-    # 0, 7, 8, 10, 11 (window 6 at 700 loses the separation-free tie to 7).
-    assert exported == [0.0, 14.0, 16.0, 20.0, 22.0]
-    assert transcribed == [0.0, 14.0, 16.0, 20.0, 22.0]  # whisper over winners only
+    # Balanced Top-K: bookends 0 and 11, dynamic_sep = max(1.0, 24/5*0.6) =
+    # 2.88 s. Pass 1 spreads the picks: 10 (mid 21) is only 2 s from bookend
+    # 11 (mid 23) -> rejected; 8, 6 and 4 fill the remaining slots under the
+    # dynamic separation -> winners 0, 4, 6, 8, 11. The old fixed 1.0 s
+    # separation stacked 7/8/10 around the peak (the gon_vs_pitou_v3
+    # clustering pathology); the dynamic value forces coverage instead.
+    assert exported == [0.0, 8.0, 12.0, 16.0, 22.0]
+    assert transcribed == [0.0, 8.0, 12.0, 16.0, 22.0]  # whisper over winners only
     assert frames == ["seg_01.mp4", "seg_02.mp4", "seg_03.mp4", "seg_04.mp4", "seg_05.mp4"]
     assert len(segments) == 5
     assert [segment["index"] for segment in segments] == [1, 2, 3, 4, 5]
@@ -1368,6 +1421,13 @@ def _v2v_cast_project(tmp_path: Path, *, v2v_mode: bool = True) -> Path:
                 duration_sec=4.0,
                 character_refs=["gon_freecss"],
                 source_frame_path="00_source/frame_02.png",
+                # Positively scored hint (face/close-up/eyes markers): the
+                # hybrid auto-cast takes the offline source-frame route and
+                # never reaches the web reference search.
+                visual_hint=(
+                    "1 person visible: close-up of a young man's face with "
+                    "spiky black hair and amber eyes"
+                ),
             ),
             make_scene(scene_id=3, duration_sec=4.0),
             make_scene(scene_id=4, duration_sec=3.0),
@@ -1451,6 +1511,221 @@ def test_cast_characters_v2v_fallback_requires_character_in_scene_refs(
     assert [result.status for result in results] == ["failed"]
     assert state["uploads"] == 0
     assert not (project / "00_refs" / "unknown_stranger.png").exists()
+
+
+# ---------------------------------------------------------------------------
+# Bloque 7 hybrid auto-cast: scored frames vs web reference (Point 3)
+# ---------------------------------------------------------------------------
+
+
+def _v2v_hint_project(
+    tmp_path: Path, hints: list[str | None], *, v2v_mode: bool = True
+) -> Path:
+    """v2v project with one ``visual_hint`` per scene (4 scenes x 4.0s)."""
+    project = tmp_path / "proj"
+    (project / "00_source").mkdir(parents=True)
+    scenes = []
+    for index, hint in enumerate(hints, start=1):
+        (project / "00_source" / f"frame_{index:02d}.png").write_bytes(png_bytes())
+        scenes.append(
+            make_scene(
+                scene_id=index,
+                duration_sec=4.0,
+                character_refs=["kite"],
+                source_frame_path=f"00_source/frame_{index:02d}.png",
+                visual_hint=hint,
+            )
+        )
+    data = make_manifest(
+        title="Hunter x Hunter",
+        characters=["Kite"],
+        v2v_mode=v2v_mode,
+        scenes=scenes,
+    )
+    (project / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+    return project
+
+
+def test_v2v_fallback_ref_scored_picks_best_positive_frame(tmp_path: Path) -> None:
+    project = _v2v_hint_project(
+        tmp_path,
+        [
+            "1 person visible: back of a head, faceless, from behind",
+            "1 person visible: close-up of a face with long white hair",
+            None,
+            None,
+        ],
+    )
+    frame, score = comfy._v2v_fallback_ref_scored(project, "kite")
+    # The only positively scored frame wins over the earlier negatives.
+    assert frame == project / "00_source" / "frame_02.png"
+    assert score == 2.0  # "face" + "close-up" bonus markers
+
+
+def test_v2v_fallback_ref_scored_all_negative_returns_first_frame(
+    tmp_path: Path,
+) -> None:
+    project = _v2v_hint_project(
+        tmp_path,
+        [
+            "1 person visible: faceless, from behind",
+            "1 person visible: faceless shadow",
+            None,
+            None,
+        ],
+    )
+    frame, score = comfy._v2v_fallback_ref_scored(project, "kite")
+    # No frame scores positively: the FIRST on-disk frame is returned with its
+    # (non-positive) best score so the caller may try a web reference instead.
+    assert frame == project / "00_source" / "frame_01.png"
+    assert score <= 0
+
+
+def test_v2v_fallback_ref_scored_none_without_frames_or_v2v(tmp_path: Path) -> None:
+    # Outside v2v_mode: the classic "run studio refs first" failure stays.
+    project = _v2v_hint_project(tmp_path, [None, None, None, None], v2v_mode=False)
+    assert comfy._v2v_fallback_ref_scored(project, "kite") == (None, 0.0)
+    # v2v_mode but no scene frame on disk.
+    empty = tmp_path / "empty"
+    (empty / "00_source").mkdir(parents=True)
+    data = make_manifest(
+        v2v_mode=True,
+        characters=["Kite"],
+        scenes=[
+            make_scene(
+                scene_id=index,
+                duration_sec=4.0,
+                character_refs=["kite"],
+                source_frame_path="00_source/missing.png",
+            )
+            for index in range(1, 5)
+        ],
+    )
+    (empty / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+    assert comfy._v2v_fallback_ref_scored(empty, "kite") == (None, 0.0)
+
+
+def test_cast_characters_v2v_hybrid_uses_web_ref_when_all_frames_score_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every frame scores <= 0 -> the web image search runs FIRST (with the
+    series-title context); a clean reference that lands replaces the frame."""
+    project = _v2v_hint_project(
+        tmp_path,
+        [
+            "1 person visible: faceless shadow from behind, no visible face",
+            "1 person visible: dark silhouette from behind",
+            None,
+            None,
+        ],
+    )
+    contexts: list[tuple[tuple[str, ...], str]] = []
+
+    def fake_ensure(names: list[str], project_dir: Path, *, context: str = "") -> list[Any]:
+        contexts.append((tuple(names), context))
+        refs_dir = project_dir / "00_refs"
+        refs_dir.mkdir(parents=True, exist_ok=True)
+        (refs_dir / "kite.jpg").write_bytes(png_bytes())  # clean full-body ref
+        return []
+
+    monkeypatch.setattr(comfy, "ensure_character_refs", fake_ensure)
+    client, state = make_comfy_mock(view_content=png_bytes())
+    results = comfy.cast_characters(
+        project, ["Kite"], settings=make_settings(), client=client
+    )
+    assert [result.status for result in results] == ["cast"]
+    # The series context comes from the manifest title.
+    assert contexts == [(("Kite",), "Hunter x Hunter")]
+    # The web reference was used: the source-frame copy never happened.
+    assert (project / "00_refs" / "kite.jpg").is_file()
+    assert not (project / "00_refs" / "kite.png").exists()
+    assert state["uploads"] == 1
+
+
+def test_cast_characters_v2v_hybrid_falls_back_to_frame_when_web_finds_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Web step returns without landing a reference -> the offline frame copy
+    still happens (offline mode never breaks)."""
+    project = _v2v_hint_project(
+        tmp_path,
+        ["1 person visible: faceless, from behind"] * 4,
+    )
+    monkeypatch.setattr(
+        comfy, "ensure_character_refs", lambda *a, **kw: []
+    )
+    client, _state = make_comfy_mock(view_content=png_bytes())
+    results = comfy.cast_characters(
+        project, ["Kite"], settings=make_settings(), client=client
+    )
+    assert [result.status for result in results] == ["cast"]
+    assert (project / "00_refs" / "kite.png").read_bytes() == png_bytes()
+
+
+def test_cast_characters_v2v_hybrid_survives_web_step_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A crashing web step warns and still casts from the best frame."""
+    project = _v2v_hint_project(
+        tmp_path,
+        ["1 person visible: faceless, from behind"] * 4,
+    )
+
+    def boom(*args: Any, **kwargs: Any) -> list[Any]:
+        raise RuntimeError("network down")
+
+    monkeypatch.setattr(comfy, "ensure_character_refs", boom)
+    client, _state = make_comfy_mock(view_content=png_bytes())
+    with pytest.warns(UserWarning, match="web reference search failed"):
+        results = comfy.cast_characters(
+            project, ["Kite"], settings=make_settings(), client=client
+        )
+    assert [result.status for result in results] == ["cast"]
+    assert (project / "00_refs" / "kite.png").read_bytes() == png_bytes()
+
+
+def test_render_images_v2v_no_refs_uploads_only_source_frame(
+    tmp_path: Path,
+) -> None:
+    """``use_refs=False`` (``studio render --no-refs``): the v2v keyframe
+    renders from picture 1 alone; the cast portrait is never uploaded."""
+    project = tmp_path / "proj"
+    (project / "00_source").mkdir(parents=True)
+    (project / "00_source" / "frame_01.png").write_bytes(png_bytes())
+    (project / "00_refs").mkdir()
+    (project / "00_refs" / "pain_real.png").write_bytes(png_bytes())
+    data = make_manifest(
+        v2v_mode=True,
+        scenes=[
+            make_scene(
+                scene_id=1,
+                duration_sec=4.0,
+                character_refs=["pain"],
+                source_frame_path="00_source/frame_01.png",
+            ),
+            make_scene(scene_id=2, duration_sec=4.0),
+            make_scene(scene_id=3, duration_sec=4.0),
+            make_scene(scene_id=4, duration_sec=3.0),
+        ],
+    )
+    manifest = ProjectManifest.model_validate(data)
+    client, state = make_comfy_mock(view_content=png_bytes())
+    results = comfy.render_images(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+        use_refs=False,
+    )
+    assert [result.status for result in results] == ["rendered"]
+    # One upload only: the source frame. pain_real.png was NOT uploaded.
+    assert state["uploads"] == 1
+    workflow = state["workflows"][0]
+    positive, _ = comfy.qwen_text_encode_nodes(workflow)
+    text = workflow[positive]["inputs"]["prompt"]
+    assert "No cast portrait was uploaded" in text
+    assert "Match the live-action performer in picture 2" not in text
 
 
 def test_render_images_v2v_uses_source_frame_and_portrait(tmp_path: Path) -> None:
@@ -2028,6 +2303,81 @@ def test_cli_render_non_v2v_keeps_refs_and_cast_preflight(
     assert result.exit_code == 0, result.output
     # Non-v2v projects keep the classic refs -> cast -> images preflight.
     assert calls == {"refs": 1, "cast": 1, "images": 1}
+
+
+def _v2v_cli_project(projects: Path) -> Path:
+    """Minimal healthy v2v project (frames on disk) for CLI render tests."""
+    project = projects / "gon_vs_pitou"
+    (project / "00_source").mkdir(parents=True)
+    for index in range(1, 5):
+        (project / "00_source" / f"frame_{index:02d}.png").write_bytes(png_bytes())
+    data = make_manifest(
+        v2v_mode=True,
+        characters=["gon"],
+        scenes=[
+            make_scene(
+                scene_id=index,
+                duration_sec=4.0,
+                character_refs=["gon"],
+                source_frame_path=f"00_source/frame_{index:02d}.png",
+            )
+            for index in range(1, 5)
+        ],
+    )
+    (project / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+    return project
+
+
+def test_cli_render_no_refs_flag_reaches_render_images(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``studio render --no-refs`` threads ``use_refs=False`` into render_images
+    so v2v keyframes render from picture 1 only."""
+    from typer.testing import CliRunner
+
+    projects = tmp_path / "projects"
+    project = _v2v_cli_project(projects)
+    calls = {"refs": 0, "cast": 0, "images": 0}
+    _render_cli_mocks(monkeypatch, projects, calls)
+    seen: list[dict[str, Any]] = []
+
+    def _capture_images(*args: Any, **kwargs: Any) -> list[Any]:
+        seen.append(kwargs)
+        return []
+
+    monkeypatch.setattr(cli.comfy, "render_images", _capture_images)
+    result = CliRunner().invoke(
+        cli.app,
+        ["render", str(project), "--stage", "images", "--no-unload", "--no-refs"],
+    )
+    assert result.exit_code == 0, result.output
+    assert len(seen) == 1
+    assert seen[0]["use_refs"] is False
+
+
+def test_cli_render_defaults_to_uploading_refs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without the flag the historical behavior holds: cast portraits upload."""
+    from typer.testing import CliRunner
+
+    projects = tmp_path / "projects"
+    project = _v2v_cli_project(projects)
+    calls = {"refs": 0, "cast": 0, "images": 0}
+    _render_cli_mocks(monkeypatch, projects, calls)
+    seen: list[dict[str, Any]] = []
+
+    def _capture_images(*args: Any, **kwargs: Any) -> list[Any]:
+        seen.append(kwargs)
+        return []
+
+    monkeypatch.setattr(cli.comfy, "render_images", _capture_images)
+    result = CliRunner().invoke(
+        cli.app, ["render", str(project), "--stage", "images", "--no-unload"]
+    )
+    assert result.exit_code == 0, result.output
+    assert len(seen) == 1
+    assert seen[0]["use_refs"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -2701,3 +3051,136 @@ def test_mcp_render_episode_parity_with_cli() -> None:
     create_sig = inspect.signature(mcp_server.create_from_video)
     assert create_sig.parameters["max_scenes"].default == 14
     assert create_sig.parameters["script"].default is None
+
+# ---------------------------------------------------------------------------
+# Points 4+5: key-character detection + anonymous-extras handling
+# ---------------------------------------------------------------------------
+
+
+def test_generate_v2v_manifest_key_character_detection_prompt_lock() -> None:
+    """Point 4: the v2v Director prompt MUST order the LLM to auto-include
+    every named/key character visible in a visual_hint, using the series
+    context from the idea (the Kite example)."""
+    segments = _segments(6)
+    segments[0]["visual_hint"] = (
+        "1 person visible: pale scarred man with long white hair lying on the ground"
+    )
+    client = _FakeOpenAIClient([json.dumps(_v2v_llm_payload(6))])
+    director.generate_v2v_manifest(
+        "Hunter x Hunter Gon vs Pitou",
+        segments,
+        settings=make_settings(),
+        client=client,
+    )
+    up = client.chat.completions.calls[0]["messages"][1]["content"]
+    assert "KEY-CHARACTER DETECTION (mandatory)" in up
+    assert "'characters' AND 'character_profiles' EVERY named/key character" in up
+    # The canonical example: the idea mentions only Gon vs Pitou, yet the
+    # hint of the pale scarred white-haired man must force Kite into the cast.
+    assert "Hunter x Hunter Gon vs Pitou" in up
+    assert "that figure is KITE" in up
+    assert "include 'Kite' in 'characters'" in up
+    assert "'kite' in that scene's 'character_refs'" in up
+
+
+def test_generate_v2v_manifest_anonymous_extras_rule_prompt_lock() -> None:
+    """Point 5: 'characters'/'character_profiles' are ONLY for named/key
+    characters; anonymous extras stay uncasted ('character_refs': [])."""
+    client = _FakeOpenAIClient([json.dumps(_v2v_llm_payload(6))])
+    director.generate_v2v_manifest(
+        "Hunter x Hunter",
+        _segments(6),
+        settings=make_settings(),
+        client=client,
+    )
+    up = client.chat.completions.calls[0]["messages"][1]["content"]
+    assert "ONLY for named/key" in up
+    assert "NEVER add anonymous extras" in up
+    assert "nameless guards" in up
+    assert "'character_refs': []" in up
+
+
+def _v2v_extras_project(tmp_path: Path, hint: str | None) -> Path:
+    """v2v project whose scene 1 has NO cast refs; the hint decides the shot."""
+    project = tmp_path / "proj"
+    (project / "00_source").mkdir(parents=True)
+    (project / "00_source" / "frame_01.png").write_bytes(png_bytes())
+    data = make_manifest(
+        v2v_mode=True,
+        scenes=[
+            make_scene(
+                scene_id=1,
+                duration_sec=4.0,
+                character_refs=[],
+                source_frame_path="00_source/frame_01.png",
+                visual_hint=hint,
+            ),
+            make_scene(scene_id=2, duration_sec=4.0),
+            make_scene(scene_id=3, duration_sec=4.0),
+            make_scene(scene_id=4, duration_sec=3.0),
+        ],
+    )
+    (project / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+    return project
+
+
+def test_render_images_v2v_extras_scene_keeps_human_branch_without_portraits(
+    tmp_path: Path,
+) -> None:
+    """character_refs=[] + a hint showing people -> ANONYMOUS EXTRAS shot:
+    human-anatomy branch, ZERO portraits, Qwen Edit translates picture 1."""
+    project = _v2v_extras_project(
+        tmp_path, "3 people visible: nameless soldiers looking up"
+    )
+    manifest = ProjectManifest.model_validate(
+        json.loads((project / "manifest.json").read_text())
+    )
+    client, state = make_comfy_mock(view_content=png_bytes())
+    results = comfy.render_images(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+    )
+    assert [result.status for result in results] == ["rendered"]
+    # One upload only: the source frame (no cast portrait exists to upload).
+    assert state["uploads"] == 1
+    workflow = state["workflows"][0]
+    positive, _ = comfy.qwen_text_encode_nodes(workflow)
+    text = workflow[positive]["inputs"]["prompt"]
+    # Human branch, NOT the environment branch, and no picture-2 clause.
+    assert "Strictly render realistic HUMAN anatomy" in text
+    assert "No cast portrait was uploaded" in text
+    assert "Pure uninhabited empty environment" not in text
+    assert "Match the live-action performer in picture 2" not in text
+
+
+def test_render_images_v2v_empty_shot_takes_environment_branch(
+    tmp_path: Path,
+) -> None:
+    """character_refs=[] with NO hint (or a zero-person hint) -> truly empty
+    shot: the people-free environment branch."""
+    for hint in (None, "0 people visible: empty ruined street"):
+        project = _v2v_extras_project(tmp_path, hint)
+        sub = tmp_path / f"case-{hint is None}"
+        project.rename(sub)
+        tmp_path.mkdir(exist_ok=True)
+        project = sub
+        manifest = ProjectManifest.model_validate(
+            json.loads((project / "manifest.json").read_text())
+        )
+        client, state = make_comfy_mock(view_content=png_bytes())
+        results = comfy.render_images(
+            project,
+            manifest,
+            settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+            client=client,
+            scene=1,
+        )
+        assert [result.status for result in results] == ["rendered"]
+        workflow = state["workflows"][0]
+        positive, _ = comfy.qwen_text_encode_nodes(workflow)
+        text = workflow[positive]["inputs"]["prompt"]
+        assert "Pure uninhabited empty environment" in text
+        assert "Strictly render realistic HUMAN anatomy" not in text

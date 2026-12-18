@@ -549,10 +549,16 @@ def test_jikan_fallback_when_anilist_has_no_character(tmp_path) -> None:
 
 
 @pytest.mark.filterwarnings("ignore::UserWarning")
-def test_provider_network_failures_degrade_cleanly_without_abort(tmp_path) -> None:
+def test_provider_network_failures_degrade_cleanly_without_abort(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """AniList/Jikan network or timeout failures warn and continue; a character
     only ends as 'failed' when no provider produced a valid image."""
     project = _make_project(tmp_path)
+    # The web-image ladder step is blocked here: this test is about the
+    # curated providers failing cleanly, and the real ddgs client would hit
+    # the network (unit tests must stay 100% offline).
+    monkeypatch.setattr(refs, "_try_web_image_search", lambda *a, **kw: None)
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.host == "graphql.anilist.co":
@@ -568,8 +574,12 @@ def test_provider_network_failures_degrade_cleanly_without_abort(tmp_path) -> No
 
 
 @pytest.mark.filterwarnings("ignore::UserWarning")
-def test_corrupt_download_is_rejected_and_reported(tmp_path) -> None:
+def test_corrupt_download_is_rejected_and_reported(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     project = _make_project(tmp_path)
+    # Block the web-image ladder step: real ddgs would leave the mock.
+    monkeypatch.setattr(refs, "_try_web_image_search", lambda *a, **kw: None)
 
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=b"this-is-not-an-image")
@@ -579,6 +589,207 @@ def test_corrupt_download_is_rejected_and_reported(tmp_path) -> None:
     assert results[0].status == "failed"
     assert results[0].path is None
     assert not (project / "00_refs" / "ryomen_sukuna.jpg").exists()
+
+
+# ---------------------------------------------------------------------------
+# refs: web-image search ladder step + quality filter (ddgs fully mocked)
+# ---------------------------------------------------------------------------
+
+
+def _ref_image_bytes(width: int, height: int, color: tuple[int, int, int] = (120, 120, 120)) -> bytes:
+    """A Pillow-verifiable PNG of the requested size (quality-filter tests)."""
+    buffer = io.BytesIO()
+    PILImage.new("RGB", (width, height), color).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+class _FakeDDGS:
+    """Stand-in for ``ddgs.DDGS``: records queries, replays canned results."""
+
+    def __init__(self, results: list[dict[str, Any]], error: Exception | None = None) -> None:
+        self._results = results
+        self._error = error
+        self.queries: list[str] = []
+
+    def images(self, query: str, **kwargs: Any) -> list[dict[str, Any]]:
+        self.queries.append(query)
+        if self._error is not None:
+            raise self._error
+        return list(self._results)
+
+
+def test_web_search_query_is_context_aware() -> None:
+    # The series context disambiguates names like "Kite" when it is known.
+    assert (
+        refs._web_search_query("Kite", "Hunter x Hunter")
+        == "Kite Hunter x Hunter anime official character"
+    )
+    assert refs._web_search_query("Gon", "") == "Gon anime official character"
+    # Only the first 4 context words survive: a long title must not drown the name.
+    query = refs._web_search_query("Kite", "Hunter x Hunter 2011 anime series wiki")
+    assert query == "Kite Hunter x Hunter 2011 anime official character"
+
+
+def test_quality_filter_rejects_small_extreme_and_degraded_images() -> None:
+    # A normal 3:4 portrait passes every gate.
+    assert refs._passes_ref_quality_filter(_ref_image_bytes(300, 400)) is True
+    # Thumbnails: min side below 256 px.
+    assert refs._passes_ref_quality_filter(_ref_image_bytes(128, 300)) is False
+    # Extreme aspects: panorama (5.0 > 2.5) and sliver (0.2 < 0.35).
+    assert refs._passes_ref_quality_filter(_ref_image_bytes(1000, 200)) is False
+    assert refs._passes_ref_quality_filter(_ref_image_bytes(200, 1000)) is False
+    # Near-black and near-white frames.
+    assert refs._passes_ref_quality_filter(_ref_image_bytes(300, 300, (0, 0, 0))) is False
+    assert refs._passes_ref_quality_filter(_ref_image_bytes(300, 300, (255, 255, 255))) is False
+    # Corrupt bytes fail closed.
+    assert refs._passes_ref_quality_filter(b"not-an-image") is False
+
+
+def test_web_image_search_downloads_first_result_passing_quality(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _make_project(tmp_path)
+    good = _ref_image_bytes(300, 400)
+    fake = _FakeDDGS(
+        [
+            {"image": "https://img.example/broken.jpg"},  # corrupt -> verify fails
+            {"image": "https://img.example/thumb.jpg"},  # 64px -> quality fails
+            {"url": "https://img.example/good.jpg"},  # passes ("url" fallback key)
+        ]
+    )
+    monkeypatch.setattr("ddgs.DDGS", lambda: fake)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/broken.jpg":
+            return httpx.Response(200, content=b"not-an-image")
+        if request.url.path == "/thumb.jpg":
+            return httpx.Response(200, content=_ref_image_bytes(64, 64))
+        if request.url.path == "/good.jpg":
+            return httpx.Response(200, content=good)
+        return httpx.Response(404)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    result = refs._try_web_image_search(
+        "Kite", "Hunter x Hunter", "kite", project / "00_refs", client
+    )
+    assert result is not None
+    assert result.status == "downloaded"
+    assert result.source == "web"
+    dest = project / "00_refs" / "kite.jpg"
+    assert dest.read_bytes() == good
+    assert fake.queries == ["Kite Hunter x Hunter anime official character"]
+
+
+def test_web_image_search_returns_none_when_no_result_is_usable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _make_project(tmp_path)
+    fake = _FakeDDGS(
+        [
+            {"image": "https://img.example/broken.jpg"},  # corrupt bytes
+            {"image": "https://img.example/thumb.jpg"},  # fails quality filter
+            {"image": "https://img.example/error.jpg"},  # HTTP 500
+        ]
+    )
+    monkeypatch.setattr("ddgs.DDGS", lambda: fake)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/error.jpg":
+            return httpx.Response(500)
+        if request.url.path == "/thumb.jpg":
+            return httpx.Response(200, content=_ref_image_bytes(64, 64))
+        return httpx.Response(200, content=b"not-an-image")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    result = refs._try_web_image_search("Kite", "", "kite", project / "00_refs", client)
+    assert result is None
+    assert not (project / "00_refs" / "kite.jpg").exists()
+
+
+def test_web_image_search_only_tries_first_six_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _make_project(tmp_path)
+    # The only usable image sits at index 6 (the 7th result): never reached.
+    results = [{"image": f"https://img.example/r{i}.jpg"} for i in range(8)]
+    fake = _FakeDDGS(results)
+    monkeypatch.setattr("ddgs.DDGS", lambda: fake)
+    fetched: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        fetched.append(request.url.path)
+        if request.url.path == "/r6.jpg":
+            return httpx.Response(200, content=_ref_image_bytes(300, 400))
+        return httpx.Response(200, content=b"not-an-image")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    result = refs._try_web_image_search("Kite", "", "kite", project / "00_refs", client)
+    assert result is None
+    assert "/r6.jpg" not in fetched
+    assert len(fetched) == refs._WEB_SEARCH_MAX_RESULTS
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_web_image_search_swallows_ddgs_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _make_project(tmp_path)
+    fake = _FakeDDGS([], error=RuntimeError("rate limited"))
+    monkeypatch.setattr("ddgs.DDGS", lambda: fake)
+    client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200)))
+    result = refs._try_web_image_search("Kite", "", "kite", project / "00_refs", client)
+    assert result is None
+    assert not (project / "00_refs" / "kite.jpg").exists()
+
+
+def test_ensure_character_refs_ladder_ends_in_web_search_with_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every curated API source empty -> the web step runs with the context."""
+    project = _make_project(tmp_path)
+    good = _ref_image_bytes(300, 400)
+    fake = _FakeDDGS([{"image": "https://img.example/good.jpg"}])
+    monkeypatch.setattr("ddgs.DDGS", lambda: fake)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        if host == "safebooru.org":
+            return httpx.Response(200, json=[])  # no model sheet exists
+        if host == "api.jikan.moe":
+            return httpx.Response(200, json={"data": []})  # character not found
+        if host == "graphql.anilist.co":
+            return httpx.Response(
+                200, json={"data": {"Page": {"characters": []}}}
+            )
+        if request.url.path == "/good.jpg":
+            return httpx.Response(200, content=good)
+        return httpx.Response(404)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    results = refs.ensure_character_refs(
+        ["Kite"], project, client=client, context="Hunter x Hunter"
+    )
+    assert results[0].status == "downloaded"
+    assert results[0].source == "web"
+    assert (project / "00_refs" / "kite.jpg").read_bytes() == good
+    # The ambiguous name never searched alone: the series context joined it.
+    assert fake.queries == ["Kite Hunter x Hunter anime official character"]
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_ensure_character_refs_failure_detail_lists_web_search(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _make_project(tmp_path)
+    monkeypatch.setattr(refs, "_try_web_image_search", lambda *a, **kw: None)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"data": {"Page": {"characters": []}}})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    results = refs.ensure_character_refs(["Ryomen Sukuna"], project, client=client)
+    assert results[0].status == "failed"
+    assert "web search" in results[0].detail
 
 
 # ---------------------------------------------------------------------------

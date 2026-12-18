@@ -3,8 +3,10 @@
 For every character in the manifest, fetch official artwork with a settei-first
 chain: Safebooru model sheet (``<slug>_settei.jpg``), then Jikan character
 pictures (up to 3 distinct angles as ``<slug>_1/2/3.jpg``), then the AniList ->
-Jikan single-portrait fallback (``<slug>.jpg``). Existing files — including
-images placed manually by the user — are NEVER overwritten. Every download is
+Jikan single-portrait fallback (``<slug>.jpg``), and finally — when every
+curated API source fails — a DuckDuckGo web image search (``ddgs``, no API
+key) gated by a Pillow quality filter. Existing files — including images
+placed manually by the user — are NEVER overwritten. Every download is
 verified with Pillow (``Image.verify()``) before being kept, so corrupt bytes
 never reach the pipeline.
 """
@@ -18,6 +20,7 @@ from pathlib import Path
 
 import httpx
 from PIL import Image as PILImage
+from PIL import ImageStat
 
 from studio.schemas import slugify_name
 
@@ -37,6 +40,19 @@ _REF_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp")
 # literal "+" (the danbooru-family dapi tag separator).
 _SAFEBOORU_TAG_SUFFIXES = ("model_sheet", "settei")
 _SAFEBOORU_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+
+# Quality gate for the untrusted web-image search step (Pillow-measured, the
+# only ladder step that may pull arbitrary bytes off the open web; the curated
+# Safebooru/Jikan/AniList sources keep their verify-only path). Rejects
+# thumbnails, extreme panoramas/squares and near-black/near-white frames so a
+# bad search hit never becomes a casting reference.
+_WEB_REF_MIN_SIDE_PX = 256
+_WEB_REF_MIN_ASPECT = 0.35
+_WEB_REF_MAX_ASPECT = 2.5
+_WEB_REF_MIN_LUMA = 10.0
+_WEB_REF_MAX_LUMA = 248.0
+#: Only the first N search results are tried (each download costs a request).
+_WEB_SEARCH_MAX_RESULTS = 6
 
 # Page-based query: never answers HTTP 404 when there is no exact match.
 _ANILIST_CHARACTERS_QUERY = """\
@@ -64,7 +80,7 @@ class RefResult:
     slug: str
     status: str  # "kept" | "downloaded" | "failed"
     path: Path | None = None
-    source: str | None = None  # "safebooru" | "jikan-pictures" | "anilist" | "jikan"
+    source: str | None = None  # "safebooru" | "jikan-pictures" | "anilist" | "jikan" | "web"
     detail: str = ""
 
 
@@ -80,13 +96,20 @@ def ensure_character_refs(
     project_dir: Path,
     *,
     client: httpx.Client | None = None,
+    context: str = "",
 ) -> list[RefResult]:
     """Fetch missing references for ``characters`` into ``00_refs/``; never overwrite.
 
     For each name: keep any existing reference untouched (settei sheet, numbered
     multi-angle photos or plain portrait — see :func:`find_character_refs`),
-    otherwise try the Safebooru model sheet, then Jikan character pictures, then
-    AniList -> Jikan single portraits. Every download is verified with Pillow.
+    otherwise try the Safebooru model sheet, then Jikan character pictures,
+    then AniList -> Jikan single portraits, and finally a DuckDuckGo web image
+    search. Every download is verified with Pillow; web-search hits must also
+    pass the quality filter.
+
+    ``context`` carries short series-title keywords (e.g. "Hunter x Hunter")
+    for the web-search step: ambiguous names ("Kite") must never search alone
+    when the series is known. It is ignored by the curated API sources.
     """
     refs_dir = ensure_refs_dir(project_dir)
     owns_client = client is None
@@ -94,7 +117,7 @@ def ensure_character_refs(
     results: list[RefResult] = []
     try:
         for name in characters:
-            results.append(_ensure_one(name, refs_dir, client))
+            results.append(_ensure_one(name, refs_dir, client, context=context))
     finally:
         if owns_client:
             client.close()
@@ -130,7 +153,9 @@ def _ref_files(refs_dir: Path, slug: str, suffix: str) -> list[Path]:
     return sorted(found)
 
 
-def _ensure_one(name: str, refs_dir: Path, client: httpx.Client) -> RefResult:
+def _ensure_one(
+    name: str, refs_dir: Path, client: httpx.Client, *, context: str = ""
+) -> RefResult:
     slug = slugify_name(name)
     existing = find_character_refs(refs_dir, slug)
     if existing:
@@ -174,11 +199,16 @@ def _ensure_one(name: str, refs_dir: Path, client: httpx.Client) -> RefResult:
             source=source,
             detail=f"fetched from {source}",
         )
+    # Last resort: DuckDuckGo web image search (no API key). Only reached when
+    # every curated API source failed; hits pass verify + quality filter.
+    result = _try_web_image_search(name, context, slug, refs_dir, client)
+    if result is not None:
+        return result
     return RefResult(
         name,
         slug,
         "failed",
-        detail="no usable artwork found on Safebooru, Jikan or AniList",
+        detail="no usable artwork found on Safebooru, Jikan, AniList or web search",
     )
 
 
@@ -376,6 +406,96 @@ def _fetch_jikan_image_url(name: str, client: httpx.Client) -> str | None:
         url = images.get("large_image_url")
         if isinstance(url, str) and url:
             return url
+    return None
+
+
+def _web_search_query(name: str, context: str) -> str:
+    """Query for the web-image ladder step: ``"<name> <context> anime official character"``.
+
+    ``context`` carries short series-title keywords (e.g. "Hunter x Hunter")
+    so ambiguous names ("Kite") never search alone when the series is known.
+    Only the first 4 context words are kept: a long title would drown the
+    character name in search noise.
+    """
+    keywords = context.split()[:4]
+    parts = [name, *keywords, "anime", "official", "character"]
+    return " ".join(parts)
+
+
+def _passes_ref_quality_filter(data: bytes) -> bool:
+    """Pillow quality gate for untrusted web-search images (True when usable).
+
+    Rejects: a min side below 256 px (thumbnails), an aspect ratio below 0.35
+    or above 2.5 (extreme panoramas/squares), and a mean luma below 10 or
+    above 248 (near-black/near-white frames). Invalid bytes fail closed.
+    """
+    try:
+        with PILImage.open(io.BytesIO(data)) as image:
+            width, height = image.size
+            if min(width, height) < _WEB_REF_MIN_SIDE_PX:
+                return False
+            aspect = width / height if height else 0.0
+            if aspect < _WEB_REF_MIN_ASPECT or aspect > _WEB_REF_MAX_ASPECT:
+                return False
+            luma = ImageStat.Stat(image.convert("L")).mean[0]
+    except Exception:  # noqa: BLE001 -- corrupt bytes, bad format, zero dims...
+        return False
+    return _WEB_REF_MIN_LUMA <= luma <= _WEB_REF_MAX_LUMA
+
+
+def _try_web_image_search(
+    name: str,
+    context: str,
+    slug: str,
+    refs_dir: Path,
+    client: httpx.Client,
+) -> RefResult | None:
+    """Last-resort DuckDuckGo web image search -> ``<slug>.jpg``; None if unusable.
+
+    Queries ``"<name> <context> anime official character"`` (:func:`_web_search_query`)
+    and downloads the first of the first :data:`_WEB_SEARCH_MAX_RESULTS` results
+    that passes Pillow verify AND :func:`_passes_ref_quality_filter`. The
+    ``ddgs`` import is lazy: the package is only needed when every curated API
+    source failed, and unit tests mock this function (or ``DDGS``) instead of
+    hitting the network.
+    """
+    query = _web_search_query(name, context)
+    try:
+        from ddgs import DDGS  # lazy: web fallback only
+
+        results = DDGS().images(query)
+    except Exception as exc:  # noqa: BLE001 -- ddgs errors, import failure, net...
+        warnings.warn(f"web image search failed for '{name}': {exc}", stacklevel=2)
+        return None
+    dest = refs_dir / f"{slug}.jpg"
+    for result in results[:_WEB_SEARCH_MAX_RESULTS]:
+        if not isinstance(result, dict):
+            continue
+        url = result.get("image") or result.get("url")
+        if not isinstance(url, str) or not url:
+            continue
+        try:
+            response = client.get(url)
+            response.raise_for_status()
+            data = response.content
+            _verify_image_bytes(data)
+            if not _passes_ref_quality_filter(data):
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+        except (httpx.HTTPError, OSError, ValueError) as exc:
+            warnings.warn(
+                f"web image download failed for '{name}': {exc}", stacklevel=2
+            )
+            continue
+        return RefResult(
+            name,
+            slug,
+            "downloaded",
+            path=dest,
+            source="web",
+            detail=f"fetched from web image search ({url})",
+        )
     return None
 
 

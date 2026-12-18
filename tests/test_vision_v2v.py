@@ -1275,3 +1275,211 @@ def test_mcp_audit_episode_tool(
     assert out["audited"] == 0
     assert out["verdicts"] == []
     assert "disabled" in out["detail"]
+
+# ---------------------------------------------------------------------------
+# validate_character_ref: VLM gate for downloaded casting references (mocked)
+# ---------------------------------------------------------------------------
+
+
+def test_validate_character_ref_missing_file_never_loads_vlm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(vision, "_load_vlm", lambda *a, **kw: (_ for _ in ()).throw(
+        AssertionError("missing file must not load the VLM")
+    ))
+    usable, reason = vision.validate_character_ref(
+        tmp_path / "nope.jpg", "Kite", "scarred man with long white hair",
+        settings=make_settings(vision_device="cpu"),
+    )
+    assert usable is False
+    assert "not found" in reason
+
+
+def test_validate_character_ref_disabled_accepts_unvalidated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(vision, "_load_vlm", lambda *a, **kw: (_ for _ in ()).throw(
+        AssertionError("disabled vision must not load the VLM")
+    ))
+    image = tmp_path / "kite.jpg"
+    image.write_bytes(b"fake-bytes")
+    usable, reason = vision.validate_character_ref(
+        image, "Kite", "scarred man", settings=make_settings(vision_enabled=False)
+    )
+    assert usable is True
+    assert "disabled" in reason
+
+
+def test_validate_character_ref_parses_verdict_and_fails_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    image = tmp_path / "kite.jpg"
+    image.write_bytes(b"fake-bytes")
+    responses = [
+        '{"usable": true, "reason": "clear single person, matches brief"}',
+        '{"usable": false, "reason": "group shot, character unidentifiable"}',
+        'Sure:\n{"usable": true, "reason": ""}\nbye',  # wrapped + empty reason
+        "I cannot see any JSON here",  # garbage -> fail-open
+    ]
+    prompts_seen: list[str] = []
+
+    def fake_generate(model: Any, processor: Any, path: Path, prompt: str) -> str:
+        prompts_seen.append(prompt)
+        return responses[min(len(prompts_seen) - 1, len(responses) - 1)]
+
+    monkeypatch.setattr(vision, "_generate_for_image", fake_generate)
+
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("cpu vision must not run the VRAM handshake")
+
+    monkeypatch.setattr(vision, "unload_strata", _boom)
+    monkeypatch.setattr(vision, "free_comfyui", _boom)
+
+    settings = make_settings(vision_device="cpu")
+    assert vision.validate_character_ref(
+        image, "Kite", "scarred man with white hair", settings=settings,
+        model=_FakeModel(), processor=_FakeProcessor("x"),
+    ) == (True, "clear single person, matches brief")
+    assert vision.validate_character_ref(
+        image, "Kite", "scarred man with white hair", settings=settings,
+        model=_FakeModel(), processor=_FakeProcessor("x"),
+    ) == (False, "group shot, character unidentifiable")
+    wrapped_usable, wrapped_reason = vision.validate_character_ref(
+        image, "Kite", "", settings=settings,
+        model=_FakeModel(), processor=_FakeProcessor("x"),
+    )
+    assert wrapped_usable is True
+    assert wrapped_reason == "usable reference"  # empty reason defaults
+    garbage_usable, garbage_reason = vision.validate_character_ref(
+        image, "Kite", "scarred man", settings=settings,
+        model=_FakeModel(), processor=_FakeProcessor("x"),
+    )
+    assert garbage_usable is True
+    assert "fail-open" in garbage_reason
+
+    # The prompt carries the character name and the Director's brief.
+    assert "Kite" in prompts_seen[0]
+    assert "scarred man with white hair" in prompts_seen[0]
+    assert "(no brief provided)" in prompts_seen[2]
+
+
+def test_validate_character_ref_cuda_handshake_and_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Same VRAM discipline as describe_frames: handshake before, release in
+    finally — even when generation raises."""
+    image = tmp_path / "kite.jpg"
+    image.write_bytes(b"fake-bytes")
+    calls: list[str] = []
+    cache_calls: list[int] = []
+
+    monkeypatch.setattr(
+        vision, "unload_strata", lambda **kwargs: calls.append("unload_strata") or True
+    )
+    monkeypatch.setattr(
+        vision, "free_comfyui", lambda **kwargs: calls.append("free_comfyui") or True
+    )
+    monkeypatch.setattr(
+        vision,
+        "_load_vlm",
+        lambda model_id, device: (_FakeModel(), _FakeProcessor(
+            '{"usable": true, "reason": "ok"}'
+        )),
+    )
+    monkeypatch.setattr(
+        vision,
+        "_generate_for_image",
+        lambda model, processor, path, prompt: '{"usable": true, "reason": "ok"}',
+    )
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: cache_calls.append(1))
+
+    settings = make_settings(vision_model="test/vlm", vision_device="cuda:0")
+    usable, _ = vision.validate_character_ref(
+        image, "Kite", "scarred man", settings=settings
+    )
+    assert usable is True
+    assert calls == ["unload_strata", "free_comfyui"]
+    assert cache_calls == [1]
+
+    # Generation crash: VRAM is still handed back in the finally block.
+    def _crash(*args: Any, **kwargs: Any) -> str:
+        raise RuntimeError("VLM exploded")
+
+    monkeypatch.setattr(vision, "_generate_for_image", _crash)
+    with pytest.raises(RuntimeError, match="VLM exploded"):
+        vision.validate_character_ref(image, "Kite", "scarred man", settings=settings)
+    # One release per call: the finally block ran even on the crash path.
+    assert cache_calls == [1, 1]
+
+
+# ---------------------------------------------------------------------------
+# Point 5: anonymous-extras detection (v2v_scene_has_people + audit brief)
+# ---------------------------------------------------------------------------
+
+
+def _extras_scene(**overrides: Any) -> Scene:
+    base: dict[str, Any] = {
+        "scene_id": 1,
+        "duration_sec": 2.0,
+        "image_prompt": "Photorealistic 35mm live-action frame, dark fantasy",
+        "motion_prompt": "slow push-in",
+        "camera_movement": "static",
+        "sfx_cue": "wind",
+        "character_refs": [],
+    }
+    base.update(overrides)
+    return Scene(**base)
+
+
+def test_v2v_scene_has_people_reads_the_block8_hint() -> None:
+    # The requirement's canonical extras case.
+    assert (
+        vision.v2v_scene_has_people(
+            _extras_scene(visual_hint="3 people visible: nameless soldiers looking up")
+        )
+        is True
+    )
+    # Explicit counts decide directly.
+    assert vision.v2v_scene_has_people(_extras_scene(visual_hint="1 person visible")) is True
+    assert vision.v2v_scene_has_people(_extras_scene(visual_hint="0 people visible")) is False
+    # No count: literal zero-person declarations still mark an empty shot.
+    assert (
+        vision.v2v_scene_has_people(
+            _extras_scene(visual_hint="no face or person is visible, only darkness")
+        )
+        is False
+    )
+    assert vision.v2v_scene_has_people(_extras_scene(visual_hint="nobody around")) is False
+    # No count and no zero marker: a described figure means people.
+    assert (
+        vision.v2v_scene_has_people(
+            _extras_scene(visual_hint="a lone figure standing in the rain")
+        )
+        is True
+    )
+    # Empty hint (vision disabled / --no-vision): treated as empty shot.
+    assert vision.v2v_scene_has_people(_extras_scene()) is False
+    assert vision.v2v_scene_has_people(_extras_scene(visual_hint="")) is False
+
+
+def test_audit_scene_context_extras_vs_empty_shot() -> None:
+    """character_refs == [] splits in two audit briefs: anonymous extras keep
+    stray_person OFF; a truly empty shot keeps it ON."""
+    extras = vision._audit_scene_context(
+        _extras_scene(visual_hint="3 people visible: nameless soldiers looking up"),
+        ("faceless",),
+    )
+    assert "ANONYMOUS EXTRAS only" in extras
+    assert "stray_person does NOT apply" in extras
+    assert "ZERO people are allowed" not in extras
+    # The Bloque 8 ground truth still rides along.
+    assert "Source-frame ground truth: 3 people visible" in extras
+
+    empty = vision._audit_scene_context(
+        _extras_scene(visual_hint="0 people visible: empty street"), ("faceless",)
+    )
+    assert "ZERO people are allowed" in empty
+    assert "ANONYMOUS EXTRAS" not in empty
+
+    no_hint = vision._audit_scene_context(_extras_scene(), ("faceless",))
+    assert "ZERO people are allowed" in no_hint

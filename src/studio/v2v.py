@@ -76,11 +76,27 @@ _EXPOSURE_BAND_CAP = 12.0
 #: window always loses to any window inside the visible band.
 _EXPOSURE_WEIGHT = 2.0
 #: Gradient variance below which a frame is flat/blurry (motion smear, dead
-#: transition): dead windows are never forced into the selection.
-_DEAD_SHARPNESS = 25.0
+#: transition): dead windows are never forced into the selection. Calibrated
+#: for dark anime footage: gradient variance on 9:16 anime frames is far lower
+#: than on live-action (flat color fields, soft cel shading), so the old
+#: 25.0 floor killed most windows of a real episode (gon_vs_pitou_v3: 13 of
+#: 22 windows dead, including the Kite reveal and adult Gon's body, leaving a
+#: 38-second hole). 4.0 still rejects motion smear and dead transitions while
+#: keeping dark-but-real frames alive.
+_DEAD_SHARPNESS = 4.0
 #: Minimum midpoint separation (seconds) between two picked windows: the
-#: greedy Top-K fill never clusters picks on the same visual moment.
+#: greedy Top-K fill never clusters picks on the same visual moment. This is
+#: also the FLOOR of the dynamic separation used by ``_pick_top_windows``:
+#: with few candidates the dynamic value collapses to this floor and the old
+#: 1.0-second behavior is preserved exactly.
 _MIN_PICK_SEPARATION_SEC = 1.0
+#: Fraction of the per-window span that drives the balanced Top-K separation:
+#: ``dynamic_sep = _MIN_PICK_SEPARATION_SEC or (span / max_segments) * this``
+#: (the larger of the two). The old fixed 1.0-second separation let the
+#: greedy fill stack picks on the single best visual moment (gon_vs_pitou_v3:
+#: 5 consecutive Pitou scenes); the dynamic value spreads picks across the
+#: whole source while still preferring the highest-scoring windows.
+_DYNAMIC_SEPARATION_FRACTION = 0.60
 #: Minimum-guarantee floors for the Top-K pick. ``ProjectManifest`` rejects
 #: episodes with fewer than 4 scenes, and a very dark source can kill most
 #: candidate windows; when the cleaned bounds and the cap allow it, the pick
@@ -547,9 +563,22 @@ def _pick_top_windows(
 
     The first and last cleaned windows (the story bookends) are kept when
     valid; the remaining slots go to the highest-scoring windows under a
-    minimum temporal separation, so picks never cluster on one visual moment.
-    Dead windows are never forced in: a source with fewer good windows simply
-    yields fewer segments, and the cap ``max_segments`` is always strict.
+    dynamic minimum temporal separation, so picks spread across the source
+    instead of clustering on the single best visual moment. Two passes:
+
+    1. **Balanced pass** — candidates are ranked by score and accepted under
+       ``dynamic_sep = max(_MIN_PICK_SEPARATION_SEC, span/max_segments *
+       _DYNAMIC_SEPARATION_FRACTION)``: with few windows the dynamic value
+       collapses to the 1.0-second floor (the old behavior); with a long
+       source and a small cap it forces coverage across the whole episode.
+    2. **Fill pass** — if slots remain, the best still-unpicked alive
+       candidates fill them under the relaxed ``_MIN_PICK_SEPARATION_SEC``
+       floor, so quality still wins when balance has nothing left to spread.
+
+    Dead windows are never forced in by either pass: a source with fewer
+    good windows simply yields fewer segments, and the cap ``max_segments``
+    is always strict (the minimum-guarantee backfill below is the only place
+    dead windows may appear, and only when the floors are not met).
     """
     total = len(bounds)
     alive = [index for index in range(total) if not scores[index].dead]
@@ -567,16 +596,42 @@ def _pick_top_windows(
         return (start + stop) / 2.0
 
     ranked = sorted(alive, key=lambda index: (-scores[index].score, index))
+
+    def satisfies(index: int, separation: float) -> bool:
+        return all(
+            abs(midpoint(index) - midpoint(chosen)) >= separation
+            for chosen in picked
+        )
+
+    span = bounds[-1][1] - bounds[0][0] if total else 0.0
+    if max_segments > 0 and span > 0:
+        dynamic_sep = max(
+            _MIN_PICK_SEPARATION_SEC,
+            (span / max_segments) * _DYNAMIC_SEPARATION_FRACTION,
+        )
+    else:
+        dynamic_sep = _MIN_PICK_SEPARATION_SEC
+
+    # Pass 1: balanced coverage under the dynamic separation.
     for index in ranked:
         if len(picked) >= max_segments:
             break
         if index in picked:
             continue
-        if all(
-            abs(midpoint(index) - midpoint(chosen)) >= _MIN_PICK_SEPARATION_SEC
-            for chosen in picked
-        ):
+        if satisfies(index, dynamic_sep):
             picked.append(index)
+
+    # Pass 2: fill leftover slots with the best remaining alive candidates,
+    # relaxing to the 1.0-second floor (quality beats spread once balance is
+    # exhausted; dead windows still never enter here).
+    if len(picked) < max_segments:
+        for index in ranked:
+            if len(picked) >= max_segments:
+                break
+            if index in picked:
+                continue
+            if satisfies(index, _MIN_PICK_SEPARATION_SEC):
+                picked.append(index)
 
     # Minimum guarantee: ProjectManifest rejects fewer than 4 scenes, and a
     # very dark source can leave the alive set tiny (a 2-window pick would
@@ -584,7 +639,6 @@ def _pick_top_windows(
     # _MIN_PICK_TOTAL_SEC seconds and the cap allows it, backfill with the
     # best remaining windows — separation relaxed, dead windows last (they
     # score -1.0) — until both floors are met or nothing is left.
-    span = bounds[-1][1] - bounds[0][0] if total else 0.0
     if (
         total >= _MIN_PICK_WINDOWS
         and max_segments >= _MIN_PICK_WINDOWS

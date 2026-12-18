@@ -630,6 +630,17 @@ def render(
             ),
         ),
     ] = False,
+    no_refs: Annotated[
+        bool,
+        typer.Option(
+            "--no-refs",
+            help=(
+                "Render v2v keyframes from picture 1 (the source frame) "
+                "only: skip uploading the 00_refs/*_real.png cast portraits "
+                "as picture 2/3."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Full pipeline: refs -> cast -> keyframes (images) -> Wan 2.2 clips (clips)."""
     manifest = _load_manifest(project_dir)
@@ -678,6 +689,7 @@ def render(
                 client=client,
                 scene=scene,
                 force=force,
+                use_refs=not no_refs,
             )
             failures += _print_results(
                 "images", _result_rows(image_results, lambda r: f"scene {r.scene_id:02d}")

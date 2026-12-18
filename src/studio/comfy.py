@@ -33,6 +33,7 @@ import shutil
 import subprocess
 import time
 import uuid
+import warnings
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,7 +44,7 @@ import websockets.asyncio.client
 from websockets.exceptions import WebSocketException
 
 from studio.config import Settings, get_settings
-from studio.refs import find_character_refs
+from studio.refs import ensure_character_refs, find_character_refs
 from studio.schemas import ProjectManifest, Scene, slugify_name
 
 QWEN_WORKFLOW = "qwen_edit_api.json"
@@ -1124,29 +1125,35 @@ def _v2v_cast_score(visual_hint: str) -> float:
     return score
 
 
-def _v2v_fallback_ref(project_dir: Path, slug: str) -> Path | None:
-    """Bloque 7 auto-cast: source frame to cast from when ``00_refs/`` is empty.
+def _v2v_fallback_ref_scored(
+    project_dir: Path, slug: str
+) -> tuple[Path | None, float]:
+    """Bloque 7 auto-cast: best source frame to cast from + its score.
 
     A v2v project is driven entirely by the source video, so casting must
     never depend on internet anime references: every scene frame where the
     character appears is scored by its ``visual_hint`` (bonus for face and
     frontal-framing markers, strong penalty for faceless / turned-away /
-    degraded shots) and the BEST on-disk frame becomes the casting reference
-    (the caller copies it to ``00_refs/<slug>.png``). Ties go to the earliest
-    scene. Only when no frame scores positively — the character is genuinely
-    faceless in every shot — does the first on-disk frame win. Returns
-    ``None`` outside ``v2v_mode``, when the manifest is unreadable, or when
-    no scene frame exists — keeping the classic "run studio refs first"
-    failure for ordinary text-to-image projects.
+    degraded shots). Returns ``(frame, best_score)``:
+
+    * ``best_score > 0``: the BEST on-disk frame (ties go to the earliest
+      scene) — a faithful, offline casting reference.
+    * ``best_score <= 0``: the FIRST on-disk frame with its (non-positive)
+      best score — the character is genuinely faceless in every shot, so the
+      caller may prefer a clean web reference instead, falling back to this
+      frame to keep offline mode unbroken.
+    * ``(None, 0.0)``: outside ``v2v_mode``, unreadable manifest, or no scene
+      frame on disk — keeping the classic "run studio refs first" failure for
+      ordinary text-to-image projects.
     """
     if not (project_dir / "manifest.json").is_file():
-        return None
+        return None, 0.0
     try:
         manifest = load_manifest(project_dir)
     except (OSError, ValueError):  # unreadable/corrupt manifest: no fallback
-        return None
+        return None, 0.0
     if not manifest.v2v_mode:
-        return None
+        return None, 0.0
     best: tuple[float, Path] | None = None
     first: Path | None = None
     for scene in manifest.scenes:
@@ -1161,9 +1168,35 @@ def _v2v_fallback_ref(project_dir: Path, slug: str) -> Path | None:
         # Strict > keeps the earliest scene on ties (deterministic).
         if best is None or score > best[0]:
             best = (score, frame)
-    if best is not None and best[0] > 0:
-        return best[1]
-    return first
+    if best is None:
+        return None, 0.0
+    if best[0] > 0:
+        return best[1], best[0]
+    return first, best[0]
+
+
+def _v2v_fallback_ref(project_dir: Path, slug: str) -> Path | None:
+    """Back-compatible wrapper: the fallback frame only, score discarded."""
+    frame, _score = _v2v_fallback_ref_scored(project_dir, slug)
+    return frame
+
+
+def _v2v_series_context(project_dir: Path) -> str:
+    """Short series-title keywords for the web reference search (v2v projects).
+
+    Derived from the manifest ``title`` (e.g. "Hunter x Hunter"), falling back
+    to the ``project_id`` slug with separators restored ("gon_vs_pitou" ->
+    "gon vs pitou"). The web-search step uses it so ambiguous character names
+    ("Kite") never search alone when the series is known.
+    """
+    try:
+        manifest = load_manifest(project_dir)
+    except (OSError, ValueError):
+        return ""
+    title = (manifest.title or "").strip()
+    if title:
+        return title
+    return manifest.project_id.replace("_", " ").strip()
 
 
 def cast_characters(
@@ -1192,11 +1225,14 @@ def cast_characters(
     fidelity anchor`` so the fixed visual sheet survives the 2D -> live-action
     translation. The workflow's 25-step non-turbo path is never modified.
 
-    Bloque 7 auto-cast: in a ``v2v_mode`` project a character with NO
-    references in ``00_refs/`` falls back to the representative source frame
-    of its first scene (copied to ``00_refs/<slug>.png``), so every v2v
-    project can produce ``*_real.png`` portraits fully offline — no anime
-    wiki fetch, ``studio refs`` not required.
+    Bloque 7 hybrid auto-cast: in a ``v2v_mode`` project a character with NO
+    references in ``00_refs/`` is cast from its source frames — the best
+    ``visual_hint``-scored frame (copied to ``00_refs/<slug>.png``) when one
+    scores positively, so every v2v project can produce ``*_real.png``
+    portraits fully offline. When every frame scores <= 0 (faceless in every
+    shot), a clean full-body reference is first attempted via the web image
+    search (series-title context), falling back to the best frame so offline
+    mode never breaks.
     """
     settings = settings or get_settings()
     base_url = settings.comfyui_url
@@ -1225,16 +1261,40 @@ def cast_characters(
                 )
                 continue
             if not refs:
-                # Bloque 7 auto-cast: a v2v project never needs internet anime
-                # references — the first source frame of one of the character's
-                # scenes becomes the casting reference, so v2v projects always
-                # produce *_real.png portraits offline.
-                fallback = _v2v_fallback_ref(project_dir, slug)
-                if fallback is not None:
+                # Bloque 7 hybrid auto-cast: score the character's source
+                # frames by visual_hint. A positively scored frame (face /
+                # frontal markers) casts offline from the source video —
+                # faithful, no internet needed. When EVERY frame scores <= 0
+                # (the character is faceless in every shot), first try a clean
+                # full-body reference from the web image search (context-aware
+                # query from the series title), then fall back to the best
+                # frame so offline mode never breaks.
+                fallback, best_score = _v2v_fallback_ref_scored(project_dir, slug)
+                if fallback is not None and best_score > 0:
                     refs_dir = project_dir / "00_refs"
                     refs_dir.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(fallback, refs_dir / f"{slug}.png")
                     refs = find_character_refs(refs_dir, slug)
+                elif fallback is not None:
+                    try:
+                        ensure_character_refs(
+                            [name],
+                            project_dir,
+                            context=_v2v_series_context(project_dir),
+                        )
+                    except Exception as exc:  # noqa: BLE001 -- best-effort web step
+                        warnings.warn(
+                            f"web reference search failed for '{name}': {exc}",
+                            stacklevel=2,
+                        )
+                    refs = find_character_refs(project_dir / "00_refs", slug)
+                    if not refs:
+                        # Offline guarantee: no web reference landed, cast from
+                        # the best available source frame anyway.
+                        refs_dir = project_dir / "00_refs"
+                        refs_dir.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(fallback, refs_dir / f"{slug}.png")
+                        refs = find_character_refs(refs_dir, slug)
             if not refs:
                 results.append(
                     CastResult(
@@ -1478,6 +1538,7 @@ def _render_one_image(
     client: httpx.Client,
     landscape: bool = False,
     v2v_mode: bool = False,
+    use_refs: bool = True,
 ) -> tuple[Path, int]:
     base_url = settings.comfyui_url
     client_id = uuid.uuid4().hex
@@ -1492,13 +1553,24 @@ def _render_one_image(
         # Bloque 7 v2v: picture 1 is the source segment's representative frame;
         # cast live-action portraits (*_real.png) join as picture 2/3 so the
         # performer identity is pinned while Qwen Edit remakes the composition.
+        # ``use_refs=False`` (``studio render --no-refs``) skips the portrait
+        # uploads: the keyframe renders from picture 1 alone.
+        from studio.vision import v2v_scene_has_people  # lazy: VLM domain, no import cycle
+
         uploaded_images = [upload_image(client, base_url, source_frame)]
         portraits = 0
-        for ref in scene.character_refs:
-            real_path = project_dir / "00_refs" / f"{ref}_real.png"
-            if real_path.is_file() and len(uploaded_images) < _MAX_REF_IMAGES:
-                uploaded_images.append(upload_image(client, base_url, real_path))
-                portraits += 1
+        if use_refs:
+            for ref in scene.character_refs:
+                real_path = project_dir / "00_refs" / f"{ref}_real.png"
+                if real_path.is_file() and len(uploaded_images) < _MAX_REF_IMAGES:
+                    uploaded_images.append(upload_image(client, base_url, real_path))
+                    portraits += 1
+        # character_refs == [] does NOT mean "empty shot": an anonymous-extras
+        # shot (visual_hint shows 1+ people) keeps the human-anatomy branch
+        # with ZERO portraits — Qwen Edit translates picture 1 directly, no
+        # picture-2 performer clause. Only a truly empty shot (no hint or a
+        # zero-person hint) takes the people-free environment branch.
+        has_characters = bool(scene.character_refs) or v2v_scene_has_people(scene)
         workflow = patch_qwen_edit_workflow(
             load_workflow(QWEN_WORKFLOW),
             uploaded_images=uploaded_images,
@@ -1506,7 +1578,7 @@ def _render_one_image(
                 landscape,
                 portraits,
                 scene_prompt=scene.image_prompt,
-                has_characters=bool(scene.character_refs),
+                has_characters=has_characters,
             ),
             # Empty negative on the image-edit path: a scene negative could push
             # Qwen Edit to erase tattoos or dye anime hair back to natural colors.
@@ -1563,6 +1635,7 @@ def render_images(
     client: httpx.Client | None = None,
     scene: int | None = None,
     force: bool = False,
+    use_refs: bool = True,
 ) -> list[SceneRenderResult]:
     """Render keyframes for every selected scene (stage ``images``).
 
@@ -1570,8 +1643,10 @@ def render_images(
     without references go through Z-Image-Turbo text-to-image. In ``v2v_mode``
     manifests, a scene whose ``source_frame_path`` is on disk instead renders
     through Qwen Edit over that source frame (Bloque 7: shot-for-shot live-action
-    remake of the source composition). ``manifest.json`` is persisted
-    immediately after each scene.
+    remake of the source composition). ``use_refs=False`` (``studio render
+    --no-refs``) skips the ``00_refs/*_real.png`` portrait uploads on the v2v
+    path: the keyframe renders from picture 1 alone. ``manifest.json`` is
+    persisted immediately after each scene.
     """
     settings = settings or get_settings()
     selected = {
@@ -1597,7 +1672,13 @@ def render_images(
                 continue
             try:
                 path, seed = _render_one_image(
-                    project_dir, target, settings, client, landscape, manifest.v2v_mode
+                    project_dir,
+                    target,
+                    settings,
+                    client,
+                    landscape,
+                    manifest.v2v_mode,
+                    use_refs,
                 )
             except _RENDER_ERRORS as exc:
                 results.append(SceneRenderResult(target.scene_id, "failed", detail=str(exc)))

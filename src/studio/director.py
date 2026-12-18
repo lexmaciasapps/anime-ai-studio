@@ -309,6 +309,27 @@ def _build_v2v_user_prompt(
             "7-10 words or empty it for pure-action scenes with a descriptive "
             "sfx_cue, and never truncate, merge or renumber the scene list."
         ),
+        (
+            "KEY-CHARACTER DETECTION (mandatory): identify and include in "
+            "'characters' AND 'character_profiles' EVERY named/key character "
+            "visible in any visual_hint, even when the idea only briefly "
+            "mentions the title or one fight. Use the anime/series context "
+            "from the idea to recognize each figure. Example: idea 'Hunter x "
+            "Hunter Gon vs Pitou' + a visual_hint of a pale scarred man with "
+            "long white hair lying on the ground -> that figure is KITE: "
+            "include 'Kite' in 'characters' with his own character_profile "
+            "and 'kite' in that scene's 'character_refs'. Missing a visible "
+            "key character loses its casting reference for the whole reel."
+        ),
+        (
+            "'characters' and 'character_profiles' are ONLY for named/key "
+            "characters (main characters and recognizable secondary characters "
+            "such as Kite). NEVER add anonymous extras - nameless guards, "
+            "soldiers, civilians, spectators, crowds: give those scenes "
+            "'character_refs': [] and describe the extras visually through "
+            "the scene's own image_prompt (the visual_hint already states "
+            "what is visible)."
+        ),
     ]
     for extra in (_trailer_line(style_mode), _subtitle_language_line(language, subtitle_language)):
         if extra:

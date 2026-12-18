@@ -32,6 +32,7 @@ dependencies = [
     # Bloque 8: the Qwen3-VL AutoProcessor pulls a video processor whose
     # backend check requires torchvision (image-only frames still need it).
     "torchvision>=0.29",
+    "ddgs>=9.16.1",
 ]
 
 [project.scripts]

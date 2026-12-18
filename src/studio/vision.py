@@ -174,6 +174,58 @@ def _frame_context(context: str, previous_hint: str) -> str:
     )
 
 
+# ---------------------------------------------------------------------------
+# Bloque 8 ground truth: does this source frame show people?
+# ---------------------------------------------------------------------------
+
+#: ``visual_hint`` counts the visible people first ("3 people visible: ..."),
+#: so the explicit count is the primary people signal for a v2v scene.
+_VLM_PEOPLE_COUNT_RE = re.compile(r"(\d+)\s+people?\s+visible", re.IGNORECASE)
+#: Fallback when the hint carries no explicit count: literal zero-person
+#: declarations still mark a truly empty environment shot. ``"no face or
+#: person"`` is deliberately stricter than ``"no face"``: a faceless
+#: silhouette still HAS a body (it must reach the faceless branch, not the
+#: environment branch), so only the explicit "no face OR PERSON" absence
+#: declaration counts as an empty shot.
+_VLM_ZERO_PEOPLE_MARKERS = (
+    "0 people",
+    "no people",
+    "no person",
+    "no face or person",
+    "no one is visible",
+    "nobody",
+)
+
+
+def v2v_scene_has_people(scene: Scene) -> bool:
+    """True when a v2v scene's source frame shows people (named or anonymous).
+
+    ``character_refs == []`` alone does NOT mean "empty shot": the source
+    frame may show anonymous extras (nameless soldiers, guards, civilians,
+    crowds) that the Director must NOT cast. The Bloque 8 ``visual_hint`` is
+    ground truth observed from the actual pixels and states the visible
+    person count first, so:
+
+    * an explicit "N people visible" count decides directly (N > 0);
+    * without a count, a literal zero-person declaration ("0 people visible",
+      "no face or person is visible", "nobody") means a truly empty shot;
+    * an empty hint (vision disabled / ``--no-vision``) means no data: the
+      shot is treated as a pure environment shot.
+
+    Callers use this to keep the human-anatomy keyframe branch (with ZERO
+    cast portraits — Qwen Edit translates picture 1 directly) and to keep the
+    QC inspector from flagging legitimate extras as ``stray_person``.
+    """
+    hint = (scene.visual_hint or "").strip()
+    if not hint:
+        return False
+    match = _VLM_PEOPLE_COUNT_RE.search(hint)
+    if match is not None:
+        return int(match.group(1)) > 0
+    lowered = hint.lower()
+    return not any(marker in lowered for marker in _VLM_ZERO_PEOPLE_MARKERS)
+
+
 def describe_frames(
     frame_paths: Sequence[Path | str],
     *,
@@ -241,6 +293,103 @@ def describe_frames(
 
 
 # ---------------------------------------------------------------------------
+# Casting-reference validation (VLM gate for downloaded references)
+# ---------------------------------------------------------------------------
+
+#: Strict validation prompt for one downloaded casting reference: the VLM
+#: answers ONE JSON verdict so a wrong-character hit, a group shot where the
+#: character is not identifiable, or a degraded web image never becomes a
+#: casting reference. Mirrors :func:`_parse_audit_response`'s fail-open
+#: philosophy: an unparseable answer accepts the reference (a false reject
+#: costs the character its offline fallback; a false accept costs one bad
+#: portrait the human reviewer can redo).
+_VALIDATE_REF_PROMPT_TEMPLATE = (
+    "You are validating a candidate reference image for casting the anime "
+    "character '{name}' as a live-action performer. Intended appearance "
+    "(character brief): {profile}. Reply with ONE single JSON object and "
+    "nothing else, matching exactly this structure: "
+    '{{"usable": true, "reason": "short sentence"}} or '
+    '{{"usable": false, "reason": "short sentence"}}. '
+    "Answer usable=false when the image does not clearly show a single "
+    "person who could be this character: a different character, a group "
+    "shot where this character is not identifiable, a text-only image, a "
+    "logo, a UI screenshot, or a blurry/degraded frame. Judge ONLY what is "
+    "literally visible; never guess."
+)
+
+
+def _parse_validation_response(text: str) -> tuple[bool, str]:
+    """Lenient extraction of the reference-validation JSON verdict.
+
+    The first ``{...}`` block is extracted and parsed; anything unparseable
+    FAILS OPEN (``True``) so a parser hiccup never deletes a usable reference.
+    """
+    match = re.search(r"\{.*\}", text, re.DOTALL)
+    if match is not None:
+        try:
+            data = json.loads(match.group(0))
+        except json.JSONDecodeError:
+            data = None
+        if isinstance(data, dict) and "usable" in data:
+            usable = bool(data.get("usable"))
+            reason = str(data.get("reason", "")).strip()
+            return usable, reason or ("usable reference" if usable else "unusable reference")
+    return True, "unparseable validation response; reference accepted (fail-open)"
+
+
+def validate_character_ref(
+    image_path: Path,
+    character_name: str,
+    profile: str,
+    *,
+    settings: Settings | None = None,
+    model: Any | None = None,
+    processor: Any | None = None,
+) -> tuple[bool, str]:
+    """VLM gate for one downloaded casting reference: ``(usable, reason)``.
+
+    Asks the local VLM whether ``image_path`` clearly shows a single person
+    who could be ``character_name`` given ``profile`` (the Director's
+    character brief). Missing file -> ``(False, ...)`` without loading the
+    model; ``VISION_ENABLED=false`` -> ``(True, ...)`` (validation skipped,
+    the reference is accepted unvalidated). Otherwise the same VRAM handshake
+    and release discipline as :func:`describe_frames` apply: on CUDA Strata
+    is unloaded and ComfyUI freed before the load, and the model, the
+    processor and the CUDA cache are always released — even when generation
+    raises. ``model`` and ``processor`` may be injected as a pair (tests).
+    """
+    from studio.config import get_settings
+
+    settings = settings or get_settings()
+    image_path = Path(image_path)
+    if not image_path.is_file():
+        return False, f"reference image not found: {image_path.name}"
+    if not settings.vision_enabled:
+        return True, "vision validation disabled; reference accepted unvalidated"
+
+    uses_cuda = settings.vision_device.startswith("cuda")
+    if uses_cuda:
+        unload_strata(settings=settings)
+        free_comfyui(settings=settings)
+
+    if model is None or processor is None:
+        model, processor = _load_vlm(settings.vision_model, settings.vision_device)
+
+    try:
+        prompt = _VALIDATE_REF_PROMPT_TEMPLATE.format(
+            name=character_name, profile=profile or "(no brief provided)"
+        )
+        text = _generate_for_image(model, processor, image_path, prompt)
+        return _parse_validation_response(text)
+    finally:
+        del model, processor
+        if uses_cuda:
+            import torch
+
+            torch.cuda.empty_cache()
+
+
+# ---------------------------------------------------------------------------
 # Auto-QA: keyframe audit (four objective defects, one VLM load for all frames)
 # ---------------------------------------------------------------------------
 
@@ -286,15 +435,31 @@ def _audit_scene_context(scene: Scene, faceless_markers: tuple[str, ...]) -> str
 
     The allowed headcount comes from ``character_refs`` (never from the VLM's
     own guess), the faceless expectation from the scene prompt's markers, and
-    the Bloque 8 ground truth from ``visual_hint`` when present.
+    the Bloque 8 ground truth from ``visual_hint`` when present. With ZERO
+    character refs the Bloque 8 hint decides between a truly empty shot
+    (stray_person applies) and an anonymous-extras shot (the extras are
+    expected; stray_person does NOT apply) — see :func:`v2v_scene_has_people`.
     """
     lines = ["Scene brief (ground truth from the manifest):"]
     ref_count = len(scene.character_refs)
     if ref_count == 0:
-        lines.append(
-            "- ZERO people are allowed in this frame: it is a pure empty "
-            "environment / energy shot."
-        )
+        if v2v_scene_has_people(scene):
+            # Anonymous-extras shot: character_refs == [] because the Director
+            # cast NO named character, not because the frame is empty (the
+            # Bloque 8 hint shows 1+ people). stray_person must NOT fire here:
+            # the extras are the expected content of the shot.
+            lines.append(
+                "- This frame contains ANONYMOUS EXTRAS only (no named "
+                "characters were cast): the source frame shows nameless "
+                "people (guards, civilians, crowds) and they are EXPECTED. "
+                "stray_person does NOT apply; judge the remaining defects "
+                "against these extras."
+            )
+        else:
+            lines.append(
+                "- ZERO people are allowed in this frame: it is a pure empty "
+                "environment / energy shot."
+            )
     elif ref_count == 1:
         lines.append("- EXACTLY ONE person is allowed in this frame.")
     else:
