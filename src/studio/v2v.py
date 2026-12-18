@@ -65,8 +65,12 @@ _FRAME_MAX_MEAN_LUMA = 243.0
 #: gradient variance into [0, 1) so a few very sharp frames cannot dominate.
 _SHARPNESS_SATURATION = 400.0
 #: Mean-luma distance (in 0-255 units) beyond which the exposure penalty is
-#: fully saturated: a window 60+ units outside the visible band is dead.
-_EXPOSURE_BAND_CAP = 60.0
+#: fully saturated: the visible band starts 12 units inside each end of the
+#: 0-255 scale (floor 12, ceiling 243), so a cap of 12.0 saturates exactly at
+#: the scale edges — a frame that is fully black (luma 0) or fully blown
+#: (luma 255) reaches exposure 1.0 and is dead. (A larger cap, e.g. 60, made
+#: ``exposure >= 1.0`` unreachable dead code: 12/60 = 0.2 was the maximum.)
+_EXPOSURE_BAND_CAP = 12.0
 #: Weight of the exposure penalty in the composite score. The other terms
 #: sum to at most 2.0 (sharp_norm < 1, distinction <= 1), so a fully gated
 #: window always loses to any window inside the visible band.
@@ -77,6 +81,13 @@ _DEAD_SHARPNESS = 25.0
 #: Minimum midpoint separation (seconds) between two picked windows: the
 #: greedy Top-K fill never clusters picks on the same visual moment.
 _MIN_PICK_SEPARATION_SEC = 1.0
+#: Minimum-guarantee floors for the Top-K pick. ``ProjectManifest`` rejects
+#: episodes with fewer than 4 scenes, and a very dark source can kill most
+#: candidate windows; when the cleaned bounds and the cap allow it, the pick
+#: backfills with the best remaining windows (separation relaxed) until at
+#: least this many windows covering at least this many seconds are picked.
+_MIN_PICK_WINDOWS = 4
+_MIN_PICK_TOTAL_SEC = 15.0
 #: Luma histogram resolution used for the neighbor-distinction term.
 _HISTOGRAM_BINS = 32
 _URL_RE = re.compile(r"^https?://", re.IGNORECASE)
@@ -566,6 +577,37 @@ def _pick_top_windows(
             for chosen in picked
         ):
             picked.append(index)
+
+    # Minimum guarantee: ProjectManifest rejects fewer than 4 scenes, and a
+    # very dark source can leave the alive set tiny (a 2-window pick would
+    # crash the Director downstream). When the cleaned bounds span at least
+    # _MIN_PICK_TOTAL_SEC seconds and the cap allows it, backfill with the
+    # best remaining windows — separation relaxed, dead windows last (they
+    # score -1.0) — until both floors are met or nothing is left.
+    span = bounds[-1][1] - bounds[0][0] if total else 0.0
+    if (
+        total >= _MIN_PICK_WINDOWS
+        and max_segments >= _MIN_PICK_WINDOWS
+        and span >= _MIN_PICK_TOTAL_SEC
+    ):
+        def picked_seconds() -> float:
+            return sum(bounds[index][1] - bounds[index][0] for index in picked)
+
+        if len(picked) < _MIN_PICK_WINDOWS or picked_seconds() < _MIN_PICK_TOTAL_SEC:
+            remaining = sorted(
+                (index for index in range(total) if index not in picked),
+                key=lambda index: (-scores[index].score, index),
+            )
+            for index in remaining:
+                if len(picked) >= max_segments:
+                    break
+                if (
+                    len(picked) >= _MIN_PICK_WINDOWS
+                    and picked_seconds() >= _MIN_PICK_TOTAL_SEC
+                ):
+                    break
+                picked.append(index)
+
     return sorted((bounds[index] for index in picked), key=lambda window: window[0])
 
 

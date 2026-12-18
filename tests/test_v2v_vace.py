@@ -527,6 +527,23 @@ def test_window_scores_penalize_out_of_band_exposure() -> None:
     assert blown_score.score < good_score.score
 
 
+def test_window_scores_dead_at_black_and_blown_extremes() -> None:
+    # _EXPOSURE_BAND_CAP = 12.0 saturates exactly at the 0-255 scale edges:
+    # a fully black frame (luma 0) or fully blown frame (luma 255) reaches
+    # exposure == 1.0 and is dead. Regression: with the old 60.0 cap the max
+    # exposure was 12/60 = 0.2, so the "exposure >= 1.0" dead gate was
+    # unreachable dead code and black/white sources were never gated.
+    black = v2v._WindowMetrics(500.0, 0.0, None, True)
+    blown = v2v._WindowMetrics(500.0, 255.0, None, True)
+    edge_low = v2v._WindowMetrics(500.0, v2v._FRAME_MIN_MEAN_LUMA, None, True)
+    edge_high = v2v._WindowMetrics(500.0, v2v._FRAME_MAX_MEAN_LUMA, None, True)
+    scores = v2v._window_scores([black, blown, edge_low, edge_high])
+    assert scores[0].dead is True  # luma 0 -> exposure (12-0)/12 == 1.0
+    assert scores[1].dead is True  # luma 255 -> exposure (255-243)/12 == 1.0
+    assert scores[2].dead is False  # exactly at the floor: inside the band
+    assert scores[3].dead is False  # exactly at the ceiling: inside the band
+
+
 def test_window_scores_collapse_identical_neighbor_histograms() -> None:
     # A repeated flash / blurry transition: identical luma histograms against
     # the temporal neighbors collapse the distinction term to zero. Windows
@@ -608,7 +625,10 @@ def test_pick_top_windows_strict_cap_bookends_and_chronology() -> None:
 def test_pick_top_windows_never_forces_dead_windows() -> None:
     # Fewer ALIVE windows than the cap: the selection yields the alive ones
     # only — dead/blurry scenes are never forced in to fill the quota.
-    bounds = [(float(i), float(i + 2)) for i in range(0, 20, 2)]  # 10 windows
+    # (2.5 s windows on purpose: the 7 alive windows cover 17.5 s, so the
+    # minimum-guarantee floors — 4 windows / 15 s — are already met and the
+    # backfill must NOT force any dead window in.)
+    bounds = [(i * 2.5, i * 2.5 + 2.5) for i in range(10)]
     scores = [v2v._WindowScore(1.0, False)] * len(bounds)
     scores[3] = v2v._WindowScore(-1.0, True)
     scores[5] = v2v._WindowScore(-1.0, True)
@@ -617,6 +637,44 @@ def test_pick_top_windows_never_forces_dead_windows() -> None:
     assert len(picked) == 7  # 10 windows - 3 dead: the alive ones only
     dead_windows = {bounds[3], bounds[5], bounds[7]}
     assert not (dead_windows & set(picked))
+
+
+def test_pick_top_windows_backfills_minimum_on_dark_sources() -> None:
+    # ProjectManifest rejects fewer than 4 scenes (and target_duration_sec
+    # >= 15 s): a very dark source whose alive set is tiny must still yield
+    # at least _MIN_PICK_WINDOWS windows covering _MIN_PICK_TOTAL_SEC seconds.
+    # Backfill order: alive windows first, then dead ones (they score -1.0),
+    # best-scored first, separation relaxed.
+    bounds = [(i * 5.0, i * 5.0 + 5.0) for i in range(8)]  # 8 x 5 s = 40 s span
+    scores = [v2v._WindowScore(-1.0, True)] * len(bounds)
+    scores[1] = v2v._WindowScore(1.5, False)
+    scores[6] = v2v._WindowScore(1.2, False)
+    picked = v2v._pick_top_windows(bounds, scores, 14)
+    assert len(picked) == 4  # floors met exactly: 4 x 5 s = 20 s >= 15 s
+    assert bounds[1] in picked and bounds[6] in picked  # the alive ones win
+    assert picked == sorted(picked, key=lambda window: window[0])
+
+
+def test_pick_top_windows_backfill_never_exceeds_cap() -> None:
+    # The cap stays STRICT even against the minimum guarantee: with short
+    # 2 s windows the 15 s floor is unreachable, but the backfill must stop
+    # exactly at max_segments.
+    bounds = [(i * 2.0, i * 2.0 + 2.0) for i in range(8)]  # 16 s span
+    scores = [v2v._WindowScore(-1.0, True)] * len(bounds)
+    scores[1] = v2v._WindowScore(1.5, False)
+    picked = v2v._pick_top_windows(bounds, scores, 4)
+    assert len(picked) == 4  # cap stops the backfill at max_segments
+
+
+def test_pick_top_windows_no_backfill_for_short_sources() -> None:
+    # Sources shorter than _MIN_PICK_TOTAL_SEC can never reach the 15 s
+    # floor: the guarantee is skipped and the pick stays as small as the
+    # alive set (bookends + greedy only).
+    bounds = [(i * 2.0, i * 2.0 + 2.0) for i in range(6)]  # 12 s span < 15 s
+    scores = [v2v._WindowScore(-1.0, True)] * len(bounds)
+    scores[0] = v2v._WindowScore(1.0, False)
+    picked = v2v._pick_top_windows(bounds, scores, 14)
+    assert picked == [bounds[0]]  # span < 15 s: no backfill
 
 
 def test_pick_top_windows_respects_minimum_separation() -> None:
