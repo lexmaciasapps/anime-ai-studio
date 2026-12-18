@@ -175,9 +175,10 @@ def _clean_boundaries(
     Short segments merge forward (a trailing remainder merges backward), long
     segments split evenly, and when more than ``max_segments`` survive, an even
     stride keeps a representative spread across the whole source. The stride
-    stretch-to-the-end never yields a segment longer than the effective cap
-    (``min(max_seg_sec, VACE_HARD_MAX_SEGMENT_SEC)``): an oversized tail is
-    split into equal parts instead.
+    always keeps the FINAL cleaned segment — which already ends at the source
+    end — so full coverage is preserved without stretching the tail, and the
+    cap is strict: the result never exceeds ``max_segments`` (the old
+    stretch-and-split tail could push it over, breaking --max-scenes).
     """
     bounds = sorted({0.0, duration, *[t for t in cuts if 0.0 < t < duration]})
     raw = [(a, b) for a, b in itertools.pairwise(bounds) if b - a > 1e-3]
@@ -210,27 +211,17 @@ def _clean_boundaries(
         step = length / parts
         for i in range(parts):
             cleaned.append((a + i * step, a + (i + 1) * step))
-    # Cap at max_segments with an even stride across the source.
+    # Cap at max_segments with an even stride across the source. Forcing the
+    # final cleaned segment (it already ends at the source end) into the pick
+    # keeps full coverage WITHOUT stretching the tail, so the cap stays strict.
     if max_segments > 0 and len(cleaned) > max_segments:
         stride = len(cleaned) / max_segments
-        cleaned = sorted(
-            {cleaned[min(int(i * stride), len(cleaned) - 1)] for i in range(max_segments)}
-        )
-        # Keep full source coverage: the last kept segment reaches the end. When
-        # stretching it would exceed the effective cap, split the tail into
-        # equal parts instead of leaving one oversized segment.
-        tail_start = cleaned[-1][0]
-        span = duration - tail_start
-        if span > split_max + 1e-9:
-            parts = math.ceil(span / split_max)
-            step = span / parts
-            cleaned[-1] = (tail_start, tail_start + step)
-            cleaned += [
-                (tail_start + i * step, tail_start + (i + 1) * step)
-                for i in range(1, parts)
-            ]
-        else:
-            cleaned[-1] = (tail_start, duration)
+        picked = {
+            cleaned[min(int(i * stride), len(cleaned) - 1)]
+            for i in range(max_segments - 1)
+        }
+        picked.add(cleaned[-1])
+        cleaned = sorted(picked)
     return cleaned
 
 

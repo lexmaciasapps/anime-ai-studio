@@ -473,10 +473,10 @@ def test_clean_boundaries_caps_at_max_segments() -> None:
     bounds = v2v._clean_boundaries(cuts, 25.0, 1.6, 3.2, 8)
     assert bounds[0][0] == 0.0
     assert bounds[-1][1] == 25.0
-    # The stride stretch-to-the-end must never yield an oversized segment: the
-    # 5 s tail is split into two 2.5 s parts instead of one giant segment, so
-    # the cap may keep 9 segments but none exceeds max_seg_sec.
-    assert len(bounds) == 9
+    # The cap is STRICT: exactly max_segments survive, none oversized. The
+    # final cleaned segment (which ends at the source end) is forced into the
+    # stride pick, so coverage needs no stretch-and-split tail.
+    assert len(bounds) == 8
     assert all(stop - start <= 3.2 for start, stop in bounds)
 
 
@@ -484,17 +484,32 @@ def test_clean_boundaries_stride_cap_keeps_spread_and_coverage() -> None:
     # 92 s source, cuts every 2.75 s -> 33 cleaned segments. Under the new
     # DEFAULT cap (14) the even stride subsamples to a representative spread
     # across the whole source; every segment stays within the 5.0 s effective
-    # cap and coverage of [0, 92] is preserved (the stride tail is split into
-    # equal parts instead of stretched into one oversized segment).
+    # cap and coverage of [0, 92] is preserved: the final cleaned segment (ends
+    # at the source end) is forced into the stride pick, so the cap stays
+    # strict — no stretch-and-split tail can exceed max_segments.
     cuts = [2.75 * i for i in range(1, 34)]  # 2.75 .. 90.75
     bounds = v2v._clean_boundaries(cuts, 92.0, 2.5, 5.0, 14)
-    assert len(bounds) <= 15  # 14 stride picks + a split tail
+    assert len(bounds) == 14
     assert all(stop - start <= 5.0 for start, stop in bounds)
     assert bounds[0][0] == 0.0
     assert bounds[-1][1] == 92.0
     # Representative spread: the stride keeps picks across the source, not the
     # first 14 consecutive segments.
     assert bounds[1][0] > 2.75
+
+
+def test_clean_boundaries_strict_cap_regression() -> None:
+    # Regression (gon_pitou_full.mp4: 87 s, 13 cuts, --max-scenes 12 produced
+    # 13 segments; the default cap 14 produced 15): the stride tail used to be
+    # stretched to the source end and split, pushing the result OVER
+    # max_segments. The cap is now strict for every cap value.
+    cuts = [2.75 * i for i in range(1, 34)]  # 33 cleaned segments over 92 s
+    for cap in range(2, 15):
+        bounds = v2v._clean_boundaries(cuts, 92.0, 2.5, 5.0, cap)
+        assert len(bounds) == cap, f"cap {cap} produced {len(bounds)} segments"
+        assert bounds[0][0] == 0.0
+        assert bounds[-1][1] == 92.0
+        assert all(stop - start <= 5.0 for start, stop in bounds)
 
 
 def test_segment_source_video_92s_long_source_keeps_segments_within_max(
