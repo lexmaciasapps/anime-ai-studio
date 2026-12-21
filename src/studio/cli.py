@@ -23,11 +23,22 @@ from studio.director import (
     revise_scenes,
     scaffold_project_dir,
 )
+from studio.gemini_director import (
+    GeminiDirectorError,
+    plan_from_video_gemini,
+    plan_to_manifest,
+    timestamp_to_sec,
+)
 from studio.refs import ensure_character_refs
 from studio.schemas import AssetStatus, ProjectManifest, slug_from_idea, slugify_name
 from studio.subtitles import render_subtitles
 from studio.tts import render_audio
-from studio.v2v import SOURCE_SUBDIR, fetch_source_video, segment_source_video
+from studio.v2v import (
+    SOURCE_SUBDIR,
+    extract_planned_segments,
+    fetch_source_video,
+    segment_source_video,
+)
 
 app = typer.Typer(
     help="anime-ai-studio: local agentic pipeline for 9:16 dark-fantasy reels.",
@@ -231,8 +242,15 @@ def from_video(
     ],
     idea: Annotated[
         str,
-        typer.Option("--idea", help="Creative idea for the live-action adaptation."),
-    ],
+        typer.Option(
+            "--idea",
+            help=(
+                "Creative idea for the live-action adaptation. Optional when "
+                "GEMINI_API_KEY is set: the Gemini director infers idea, section "
+                "and scenes from the video itself. Required on the local route."
+            ),
+        ),
+    ] = "",
     slug: Annotated[
         str | None,
         typer.Option("--slug", help="Optional project slug ([a-z0-9_]+)."),
@@ -321,67 +339,177 @@ def from_video(
             ),
         ),
     ] = None,
+    local_director: Annotated[
+        bool,
+        typer.Option(
+            "--local-director",
+            help=(
+                "Force the 100% local pipeline (ffmpeg + whisper + VLM + Qwen4 "
+                "Director) even when GEMINI_API_KEY is set."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Adapt an existing video into a new episode (Bloque 7: Wan VACE v2v).
 
-    Fetches the source into ``00_source/`` (local copy or yt-dlp), segments it
-    into clean 16 fps clips with scene-cut detection and whisper transcript
-    hints, describes every representative frame with the local VLM (Bloque 8
-    "Ojos del Director"; ``--no-vision`` skips that pass), runs the v2v
-    Director (one scene per segment, ``visual_hint`` stamped as ground truth)
-    and scaffolds the project. Renders then go through the normal stages:
-    ``studio cast`` -> ``studio render`` (Qwen Edit keyframes + Wan VACE clips).
+    With ``GEMINI_API_KEY`` set (the default route), the multimodal Gemini
+    director watches the FULL video (image + audio): it infers the most epic
+    55-90s section when no ``--start``/``--end`` is given, picks the iconic
+    scenes and their sharpest frames, listens to the real dialogue and writes
+    the whole plan; only that section is then downloaded with yt-dlp and cut
+    locally. Pass ``--local-director`` (or leave the key empty) for the local
+    pipeline: fetch the source into ``00_source/`` (local copy or yt-dlp),
+    segment it into clean 16 fps clips with scene-cut detection and whisper
+    transcript hints, describe every representative frame with the local VLM
+    (Bloque 8 "Ojos del Director"; ``--no-vision`` skips that pass) and run
+    the v2v Director (one scene per segment, ``visual_hint`` stamped as ground
+    truth). Renders then go through the normal stages: ``studio cast`` ->
+    ``studio render`` (Qwen Edit keyframes + Wan VACE clips).
     """
     settings = get_settings()
-    project_slug = slug or slug_from_idea(idea)
+    use_gemini = bool((settings.gemini_api_key or "").strip()) and not local_director
+    if not use_gemini and not idea.strip():
+        console.print(
+            "[red]--idea is required on the local Director route[/red] — the local "
+            "pipeline needs a creative brief. Set GEMINI_API_KEY in .env for the "
+            "video-native Gemini director (it infers the idea, the section and "
+            "the scenes from the video itself), or pass --idea."
+        )
+        raise typer.Exit(code=1)
+
+    route_label = (
+        f"Gemini multimodal director ({escape(settings.gemini_model)})"
+        if use_gemini
+        else f"Local Director {escape(settings.llm_model)} @ {escape(settings.llm_base_url)}"
+    )
+    console.print(
+        Panel(
+            f"Route: [bold]{route_label}[/bold]\n"
+            f"Source: {escape(source)}\n"
+            f"Idea: {escape(idea) if idea.strip() else '(inferred by Gemini from the video)'}",
+            title="studio from-video",
+            expand=False,
+        )
+    )
+
+    # Early folder-collision check when the slug is already known (avoid a
+    # wasted Gemini call); re-checked below once the plan may propose the slug.
+    if slug or idea.strip():
+        early_dir = settings.projects_dir / (slug or slug_from_idea(idea))
+        if (early_dir / "manifest.json").exists():
+            console.print(
+                f"[red]Project already exists: {early_dir}[/red] — pick another --slug"
+            )
+            raise typer.Exit(code=1)
+
+    plan = None
+    if use_gemini:
+        try:
+            with console.status(
+                "Gemini watching the source video (image + audio analysis)..."
+            ):
+                plan = plan_from_video_gemini(
+                    source,
+                    idea=idea,
+                    language=lang,
+                    subtitle_language=subtitle_lang,
+                    style_mode=style,
+                    aspect_ratio=aspect,
+                    max_scenes=max_scenes,
+                    start=start,
+                    end=end,
+                    script=script,
+                )
+        except GeminiDirectorError as exc:
+            console.print(f"[red]Gemini director failed:[/red] {escape(str(exc))}")
+            raise typer.Exit(code=1) from exc
+
+    # The plan may propose the slug (no --slug and no --idea): folder slug
+    # wins over the LLM suggestion, same as every other route.
+    project_slug = (
+        slug or (slugify_name(plan.project_id) if plan else "") or slug_from_idea(idea)
+    )
     project_dir = settings.projects_dir / project_slug
     if (project_dir / "manifest.json").exists():
         console.print(
             f"[red]Project already exists: {project_dir}[/red] — pick another --slug"
         )
         raise typer.Exit(code=1)
-    console.print(
-        Panel(
-            f"LLM: [bold]{escape(settings.llm_model)}[/bold] @ {escape(settings.llm_base_url)}\n"
-            f"Source: {escape(source)}\nIdea: {escape(idea)}",
-            title="studio from-video",
-            expand=False,
-        )
-    )
     # The source dir exists before the Director runs: fetch/segment write into
     # it, and scaffold_project_dir completes the project afterwards.
     (project_dir / SOURCE_SUBDIR).mkdir(parents=True, exist_ok=True)
+    is_url = source.strip().lower().startswith(("http://", "https://"))
     try:
-        with console.status("fetching source video..."):
-            fetch_source_video(project_dir, source, start=start, end=end)
-        with console.status("segmenting source video (ffmpeg + faster-whisper)..."):
-            segments = segment_source_video(
-                project_dir,
-                aspect_ratio=aspect,
-                describe_visuals=not no_vision,
-                max_segments=max_scenes,
-                vision_context=idea,
-            )
+        if plan is not None:
+            if is_url:
+                # Gemini streamed the FULL video; download ONLY the planned
+                # section (the user's window wins when given).
+                fetch_start = start or plan.section_start
+                fetch_end = end or plan.section_end
+                section_start_sec = timestamp_to_sec(start or plan.section_start)
+            else:
+                # Local file: the copy on disk IS the whole file, so the
+                # plan's timestamps are already clip-relative.
+                fetch_start = fetch_end = None
+                section_start_sec = 0.0
+            with console.status("fetching source video (planned section only)..."):
+                fetch_source_video(project_dir, source, start=fetch_start, end=fetch_end)
+            with console.status("cutting Gemini-planned segments (ffmpeg)..."):
+                segments = extract_planned_segments(
+                    project_dir,
+                    plan.scenes,
+                    section_start_sec=section_start_sec,
+                    aspect_ratio=aspect,
+                )
+        else:
+            with console.status("fetching source video..."):
+                fetch_source_video(project_dir, source, start=start, end=end)
+            with console.status("segmenting source video (ffmpeg + faster-whisper)..."):
+                segments = segment_source_video(
+                    project_dir,
+                    aspect_ratio=aspect,
+                    describe_visuals=not no_vision,
+                    max_segments=max_scenes,
+                    vision_context=idea,
+                )
     except (FileNotFoundError, RuntimeError, OSError) as exc:
         console.print(f"[red]from-video failed:[/red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
     console.print(f"[green]{len(segments)} source segments ready.[/green]")
-    try:
-        manifest = generate_v2v_manifest(
-            idea,
-            segments,
-            language=lang,
-            slug=project_slug,
-            source_video_path=f"{SOURCE_SUBDIR}/source.mp4",
-            thinking=None if not no_think else False,
-            style_mode=style,
-            aspect_ratio=aspect,
-            subtitle_language=subtitle_lang,
-            script=script,
-        )
-    except DirectorError as exc:
-        console.print(f"[red]Director failed:[/red] {escape(str(exc))}")
-        raise typer.Exit(code=1) from exc
+    if plan is not None:
+        try:
+            manifest = plan_to_manifest(
+                plan,
+                segments,
+                project_slug=project_slug,
+                language=lang,
+                aspect_ratio=aspect,
+                style_mode=style,
+                subtitle_language=subtitle_lang,
+                source_video_path=f"{SOURCE_SUBDIR}/source.mp4",
+            )
+        except ValueError as exc:  # pydantic ValidationError is a ValueError
+            console.print(
+                f"[red]Gemini manifest stamping failed:[/red] {escape(str(exc))}"
+            )
+            raise typer.Exit(code=1) from exc
+    else:
+        try:
+            manifest = generate_v2v_manifest(
+                idea,
+                segments,
+                language=lang,
+                slug=project_slug,
+                source_video_path=f"{SOURCE_SUBDIR}/source.mp4",
+                thinking=None if not no_think else False,
+                style_mode=style,
+                aspect_ratio=aspect,
+                subtitle_language=subtitle_lang,
+                script=script,
+            )
+        except DirectorError as exc:
+            console.print(f"[red]Director failed:[/red] {escape(str(exc))}")
+            raise typer.Exit(code=1) from exc
     # The project folder was pre-created for the source assets, so the slug is
     # forced (the LLM only saw it as a suggestion).
     manifest.project_id = project_slug

@@ -48,6 +48,14 @@ class Settings(BaseSettings):
     # False skips the VLM pass entirely (segments carry no visual_hint).
     vision_enabled: bool = True
 
+    # Optional multimodal Gemini director (google-genai): when
+    # GEMINI_API_KEY is set, `studio from-video` auto-routes the source
+    # through Gemini's native video analysis (image + audio) instead of the
+    # local Director; `--local-director` (CLI) / `use_gemini=False` (MCP)
+    # force the local pipeline even with a key present.
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-3.8-flash"
+
     # Bloque 4: TikTok Content Posting API v2 (draft upload to the user inbox).
     # NEVER commit the token file; `.gitignore` covers `.tiktok_token.json`.
     tiktok_client_key: str = ""

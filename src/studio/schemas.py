@@ -196,6 +196,16 @@ class ProjectManifest(BaseModel):
 
     project_id: str = Field(description="Slug: [a-z0-9_]+ only.")
     title: str = Field(min_length=3, max_length=120)
+    anime_series: str = Field(
+        default="",
+        description=(
+            "Canonical anime series name observed in the source video (e.g. "
+            "'Hunter x Hunter 2011'): the Gemini director stamps it so the web "
+            "reference search (refs.py) and the v2v casting context "
+            "(comfy.py) query the exact series instead of a free-form title. "
+            "Empty on local-director projects (old manifests load unchanged)."
+        ),
+    )
     language: Literal["en", "es", "ja"] = Field(
         default="en",
         description=(

@@ -1,0 +1,712 @@
+"""Multimodal Gemini director (optional): video-native source analysis.
+
+When ``GEMINI_API_KEY`` is set, ``studio from-video`` can route the source
+through Google Gemini's native video understanding (image + audio) instead of
+the local ffmpeg/whisper/VLM/Qwen4 pipeline: Gemini watches the FULL video
+(YouTube URL via ``types.Part.from_uri``, local ``.mp4`` via the Files API),
+infers the most epic continuous 55-90s section, picks the iconic scenes and
+the sharpest representative frame of each one, listens to the real dialogue
+and writes the whole creative plan (:class:`GeminiVideoPlan`). Only the chosen
+section is then downloaded with ``yt-dlp`` and cut locally
+(:func:`studio.v2v.extract_planned_segments`), so the 100% local rendering
+stages (Qwen Edit keyframes, Wan VACE clips, TTS, assembly) are untouched.
+
+The plan contracts (:class:`GeminiVideoPlan`, :class:`GeminiPlannedScene`) are
+Pydantic models fed to the SDK as ``response_schema``; the mechanical fields
+(real durations, on-disk paths, ``v2v_mode``) are stamped afterwards by
+:func:`plan_to_manifest` exactly like the local Director's finalizer, so the
+manifest can never drift from the cuts on disk.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import re
+import time
+from pathlib import Path
+from typing import Any
+
+from google import genai
+from google.genai import types
+from pydantic import BaseModel, Field, ValidationError, model_validator
+
+from studio.config import Settings, get_settings
+from studio.prompts import TRAILER_STYLE_RULES
+from studio.schemas import (
+    DEFAULT_NEGATIVE_PROMPT,
+    CameraMovement,
+    ProjectManifest,
+)
+
+#: Source strings that go through the YouTube ``file_uri`` route.
+_URL_RE = re.compile(r"^https?://", re.IGNORECASE)
+#: Studio pacing floor: a reel needs at least 8 scenes (Buzzy fast pacing).
+_MIN_PLAN_SCENES = 8
+#: Hard cap on the section window Gemini may select on its own (seconds).
+_MAX_SECTION_SEC = 90.0
+#: Transient Gemini error codes worth retrying (~3-5% flakiness on video calls).
+_TRANSIENT_CODES = frozenset({400, 503, 504})
+_MAX_ATTEMPTS = 3
+#: Short backoff schedule (seconds) between the retry attempts.
+_RETRY_BACKOFF_SEC = (1.0, 2.0)
+#: Files API: how long to wait for an uploaded local video to become ACTIVE.
+_UPLOAD_TIMEOUT_SEC = 300.0
+_UPLOAD_POLL_SEC = 2.0
+
+
+class GeminiDirectorError(RuntimeError):
+    """Raised when the Gemini director cannot produce a usable plan."""
+
+
+def timestamp_to_sec(value: str | float) -> float:
+    """Parse ``"SS"`` / ``"MM:SS"`` / ``"HH:MM:SS"`` / plain seconds to float.
+
+    Accepts what the CLI ``--start``/``--end`` options and the Gemini plan's
+    ``section_start``/``section_end`` accept. Raises
+    :class:`GeminiDirectorError` for anything else (negative parts,
+    out-of-range seconds/minutes, non-numeric text).
+    """
+    if isinstance(value, (int, float)):
+        if value < 0:
+            msg = f"timestamp must be >= 0: {value}"
+            raise GeminiDirectorError(msg)
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        msg = "timestamp must not be empty"
+        raise GeminiDirectorError(msg)
+    parts = text.split(":")
+    if len(parts) > 3:
+        msg = f"invalid timestamp {value!r}: use 'MM:SS' or 'HH:MM:SS'"
+        raise GeminiDirectorError(msg)
+    try:
+        nums = [float(part) for part in parts]
+    except ValueError as exc:
+        msg = f"invalid timestamp {value!r}: expected 'MM:SS' or 'HH:MM:SS'"
+        raise GeminiDirectorError(msg) from exc
+    if any(num < 0 for num in nums):
+        msg = f"timestamp {value!r} has a negative component"
+        raise GeminiDirectorError(msg)
+    if len(nums) == 1:
+        return nums[0]
+    if len(nums) == 2:
+        minutes, seconds = nums
+        if seconds >= 60:
+            msg = f"timestamp {value!r}: seconds must be < 60"
+            raise GeminiDirectorError(msg)
+        return minutes * 60.0 + seconds
+    hours, minutes, seconds = nums
+    if minutes >= 60 or seconds >= 60:
+        msg = f"timestamp {value!r}: minutes/seconds must be < 60"
+        raise GeminiDirectorError(msg)
+    return hours * 3600.0 + minutes * 60.0 + seconds
+
+
+class GeminiPlannedScene(BaseModel):
+    """One iconic shot planned by Gemini from the real video pixels/audio."""
+
+    start_sec: float = Field(ge=0, description="Shot start in video time (seconds).")
+    end_sec: float = Field(gt=0, description="Shot end in video time (seconds).")
+    best_frame_sec: float = Field(
+        ge=0, description="Sharpest instant inside the shot (seconds, video time)."
+    )
+    character_refs: list[str] = Field(
+        default_factory=list,
+        max_length=3,
+        description=(
+            "Names (NOT slugs) of the main characters visible in this shot; "
+            "extras and empty/environment shots carry an empty list."
+        ),
+    )
+    visual_hint: str = Field(
+        default="",
+        description=(
+            "Factual description of what is literally visible in the shot's "
+            "best frame (people count, appearance, framing, setting)."
+        ),
+    )
+    narration_text: str = Field(
+        default="",
+        max_length=220,
+        description="Voice-over line; empty for pure visual/SFX action scenes.",
+    )
+    subtitle_text: str | None = Field(
+        default=None,
+        max_length=220,
+        description="Natural translation of the narration for ja reels; None otherwise.",
+    )
+    voice_instruct: str | None = Field(
+        default=None,
+        description="Per-scene voice direction; None falls back to the manifest voice.",
+    )
+    image_prompt: str = Field(
+        min_length=20,
+        description="English photorealistic live-action prompt (anti-word-trap safe).",
+    )
+    negative_prompt: str = Field(default=DEFAULT_NEGATIVE_PROMPT)
+    motion_prompt: str = Field(
+        min_length=10,
+        description="English motion direction over the source segment's composition.",
+    )
+    camera_movement: CameraMovement
+    sfx_cue: str = Field(
+        min_length=3,
+        description="Concrete, recordable sound design cue (MMAudio-compatible).",
+    )
+
+    @model_validator(mode="after")
+    def _validate_window(self) -> GeminiPlannedScene:
+        if self.end_sec <= self.start_sec:
+            msg = f"scene end_sec ({self.end_sec}) must be after start_sec ({self.start_sec})"
+            raise ValueError(msg)
+        return self
+
+
+class GeminiVideoPlan(BaseModel):
+    """The full creative plan Gemini returns for one source video."""
+
+    anime_series: str = Field(
+        default="",
+        description="Canonical anime series name observed in the source video.",
+    )
+    section_start: str = Field(
+        description="Window start in video time as 'MM:SS' or 'HH:MM:SS'."
+    )
+    section_end: str = Field(
+        description="Window end in video time as 'MM:SS' or 'HH:MM:SS'."
+    )
+    project_id: str = Field(description="Suggested lowercase_snake_case project slug.")
+    title: str = Field(min_length=3, max_length=120)
+    hook_text_overlay: str = Field(description="On-screen hook (max 8 words).")
+    caption: str = Field(min_length=5, max_length=300)
+    hashtags: list[str] = Field(description="3 to 6 hashtags.")
+    music_mood: str = Field(
+        description="Royalty-free music mood description; never a real song/artist."
+    )
+    music_lyrics: str = Field(default="[Instrumental]")
+    cta_comment_question: str = Field(description="Final comment-driving question.")
+    voice_instruct: str = Field(description="Manifest-level narration voice direction.")
+    characters: list[str] = Field(description="Main character display names.")
+    character_profiles: dict[str, str] = Field(
+        default_factory=dict,
+        description="Fixed live-action visual sheet per character (name -> profile).",
+    )
+    scenes: list[GeminiPlannedScene] = Field(
+        description=f"{_MIN_PLAN_SCENES}..max_scenes planned shots."
+    )
+
+    @model_validator(mode="after")
+    def _validate_window_and_scene_count(self) -> GeminiVideoPlan:
+        start = timestamp_to_sec(self.section_start)
+        end = timestamp_to_sec(self.section_end)
+        if end <= start:
+            msg = "section_end must be after section_start"
+            raise ValueError(msg)
+        span = end - start
+        if span > _MAX_SECTION_SEC:
+            msg = (
+                f"section window spans {span:.1f}s; "
+                f"the hard cap is {_MAX_SECTION_SEC:.0f}s"
+            )
+            raise ValueError(msg)
+        if len(self.scenes) < _MIN_PLAN_SCENES:
+            msg = (
+                f"a Gemini plan needs at least {_MIN_PLAN_SCENES} scenes, "
+                f"got {len(self.scenes)}"
+            )
+            raise ValueError(msg)
+        return self
+
+
+GEMINI_SYSTEM_PROMPT = """\
+You are the director of a 100% local anime-to-live-action reel studio. You
+are given ONE source video — you can SEE its frames AND HEAR its real audio
+track — and you must return a complete production plan as a single JSON
+object.
+
+# WHAT YOU PRODUCE
+- The most epic continuous section of the video (section_start/section_end).
+- 8..max_scenes iconic shots from that section, each with its sharpest
+  representative instant (best_frame_sec).
+- The full creative manifest: title, hook, caption, hashtags, music mood,
+  characters with their canonical live-action visual sheets, and per-scene
+  narration/subtitles/image/motion/camera/sfx prompts.
+
+# SECTION SELECTION
+- If the user gave no window and the video is longer than 90 seconds: choose
+  the SINGLE most epic continuous section (60-88 seconds) — the stretch with
+  the highest dramatic payoff (transformations, clashes, deaths, reveals) —
+  and report it as section_start/section_end in video time ("MM:SS" or
+  "HH:MM:SS").
+- If the video is 90 seconds or shorter, or the user gave a window: cover
+  exactly that window.
+- The window must be continuous: one uninterrupted stretch of the source.
+
+# SHOTS
+- Every shot is a clear, iconic, well-lit moment: NO black flashes, NO blurry
+  transitions, NO dead static holds.
+- Each shot lasts 2.5-5.0 seconds: start_sec/end_sec are video-time seconds.
+- best_frame_sec is the SHARPEST instant inside the shot (the moment with the
+  clearest face/action and the best exposure) — it is the keyframe the whole
+  live-action transformation is built from.
+- Shots follow the source's real chronology inside the section.
+
+# CHARACTERS (REAL CANONICAL NAMES)
+- List EVERY key character of the source video with their REAL canonical anime
+  names in `characters` (e.g. "Kite", "Eren Yeager", "Levi Ackerman",
+  "Colossal Titan", "Adult Gon") — never generic labels like "the man" or
+  "main character".
+- `character_profiles` maps each name to its non-negotiable live-action
+  visual sheet: apparent ethnicity, exact hair color/style, exact eye color,
+  marks/tattoos with colors, iconic wardrobe.
+- A shot's `character_refs` lists the NAMES of the main characters visible in
+  it; background extras and empty/environment shots carry an EMPTY list.
+- Never invent characters that do not appear in the source.
+
+# AUDIO: LISTEN TO THE REAL DIALOGUE
+- You hear the actual audio track: base every narration line on the REAL
+  dialogue/speech you hear, never on guesswork.
+- For ja narration: phonetic hiragana/katakana ONLY, never kanji (the TTS
+  mispronounces ambiguous kanji; e.g. 神羅天征 is written "しんらてんせい！").
+- For ja reels: every spoken scene carries `subtitle_text` — the natural
+  translation of the narration line in the requested subtitle language.
+- For en/es reels: `subtitle_text` stays null (subtitles follow the reel
+  language).
+- SCRIPT LOCK: when the user provides exact script lines, use ONLY those lines
+  verbatim as narration_text, one per scene in the given order — never invent
+  dialogue.
+
+# HARD STUDIO RULES (every image_prompt / motion_prompt)
+
+# ANTI-WORD-TRAP (ZERO LITERAL-NOUN CONFUSION)
+- Character names that are also common English nouns (e.g. "Kite", "Rose",
+  "Blade", "Rain") are FORBIDDEN as bare words in image_prompt: the image
+  model draws the literal object instead of the person. Anchor such a
+  character to human descriptors ("the young man with the spare dark hair").
+- NEVER write negations with nouns in image_prompt ("NO skylight", "NO
+  windows", "NO bricks"): the model renders exactly the noun you negate.
+  Describe the positive state instead ("solid unbroken dark darkness
+  overhead", "sealed concrete wall").
+
+# MOTION LOCK (ZERO INVENTED MOVEMENT)
+- For dead, motionless or lying bodies, motion_prompt MUST use the exact
+  phrasing: "completely motionless dead body, zero body movement, zero head
+  lifting, only slow camera drift and floating dust". Never let the render
+  animate a corpse (sitting up, lifting the head, waking up).
+- For tense, frozen-dread scenes, motion_prompt MUST use the exact phrasing:
+  "frozen tense dread, trembling eyes, subtle breathing only, mouth closed or
+  barely parted".
+- Narrated scenes keep their mouth closed unless the character is visibly
+  shouting the line (the video render never lip-syncs fake speech).
+
+# NO LASER HUMAN EYES (ZERO EYE BEAMS ON NORMAL FACES)
+- When the shot shows a normal human face with bright eyes, image_prompt MUST
+  use the exact phrasing "natural normal-sized human eyes catching dim
+  ambient light". Luminous eyes, glowing pupils or laser beams shooting FROM a
+  normal human face are FORBIDDEN — they belong exclusively to faceless dark
+  silhouettes with flat white no-iris eye orbs.
+
+# EXACT HEADCOUNT (ZERO EXTRA BODIES, ZERO DUPLICATED CHARACTERS)
+- Your own visual_hint per shot counts EXACTLY the people literally visible:
+  "N person(s) visible" / "0 people visible". image_prompt must show exactly
+  that many figures — never a 2nd character, companion, crowd or extra body.
+- NEVER duplicate the same character in one frame: one person means one head,
+  one body, one pair of arms — never a clone, reflection or second instance.
+
+# AURA AND GLOWING EYES
+- NEVER write "flat opaque milky-white oval eye-lights" (it draws cartoon doll
+  eyes). Confirmed glowing eyes are described as "piercing blinding white
+  light flares blazing inside deep shadowed eye sockets".
+- When a shot has NO visible face (faceless silhouette, torso-only, back of
+  head), it is FORBIDDEN to invent eyes or a face in image_prompt: describe
+  the darkness, the silhouette, the aura and what is literally visible.
+
+# SHOT CONTINUITY
+- An extreme close-up that follows a face shot belongs to THAT character: same
+  eye color, skin tone and hairline context; never re-cast the zoom.
+- A back-facing shot whose hair/clothing matches the previous scene keeps the
+  SAME character_refs: same performer seen from behind.
+
+# OBJECT AND ENVIRONMENT PRESERVATION (ZERO INVENTED PROPS)
+- Your visual_hint is the COMPLETE inventory of the frame: it is FORBIDDEN to
+  invent weapons, props, wounds, characters or background objects it does not
+  mention. Dark/unclear regions stay dark/unclear.
+- Every image_prompt preserves the source's environment and framing: same
+  location, same objects, same camera distance. Never relocate the scene.
+
+# SETTING PRESERVATION (NEVER RELOCATE THE SOURCE)
+- The source video's setting is sacred: it is FORBIDDEN to replace it with
+  ruins, broken roofs, storms or battlefield smoke that the source does not
+  contain. The 35mm aesthetic lives in lighting/grain/motion, NEVER in the
+  location.
+
+# MANIFEST FIELDS (STUDIO CONTRACT)
+- image_prompt and motion_prompt are ALWAYS in English.
+- title: 3-120 characters. hook_text_overlay: max 8 words. caption: 5-300
+  characters. hashtags: 3-6 tags.
+- narration_text: max 220 characters per scene; empty for pure visual/SFX
+  scenes.
+- camera_movement: one of static, push_in, pull_out, pan_left, pan_right,
+  tilt_up, orbit, handheld_shake.
+- sfx_cue: a CONCRETE, physical, recordable sound description (never abstract
+  words like "epic" alone).
+- music_mood: royalty-free instruments/tempo/mood description — NEVER a real
+  copyrighted song or artist. music_lyrics: "[Instrumental]" for a pure
+  instrumental bed, or structured Latin choral sections for a vocal layer.
+- voice_instruct: timbre/pitch/cadence direction — never names a real voice
+  actor.
+- project_id: lowercase_snake_case slug.
+- Reply with the JSON object only: no markdown, no code fences, no
+  explanations.
+"""
+
+
+def _build_user_prompt(
+    *,
+    idea: str,
+    language: str,
+    subtitle_language: str | None,
+    style_mode: str,
+    aspect_ratio: str,
+    max_scenes: int,
+    start: str | None,
+    end: str | None,
+    script: str | None,
+    is_url: bool,
+) -> str:
+    """Assemble the per-run instructions around the static system prompt."""
+    lines: list[str] = [
+        (
+            "Analyze the source video (you can SEE its frames AND HEAR its real "
+            "audio track) and return the complete production plan JSON."
+        ),
+    ]
+    if idea.strip():
+        lines.append(f"Creative brief from the user: {idea.strip()}")
+    if start or end:
+        lines.append(
+            "The user restricted the source to this window (video time): "
+            f"section_start={start or '00:00'}, "
+            f"section_end={end or 'the end of the video'}. Cover EXACTLY this "
+            "window: section_start/section_end must match it and every shot "
+            "must sit inside it."
+        )
+    else:
+        lines.append(
+            "No window was given: if the video is longer than 90 seconds, "
+            "select the single most epic continuous 60-88 second section "
+            "yourself; if it is 90 seconds or shorter, cover the entire video."
+        )
+    if is_url:
+        lines.append(
+            "The video was streamed to you in FULL: every timestamp "
+            "(section_start/section_end, start_sec, end_sec, best_frame_sec) "
+            "is ABSOLUTE video time measured from the start of the full video."
+        )
+    else:
+        lines.append(
+            "Every timestamp (section_start/section_end, start_sec, end_sec, "
+            "best_frame_sec) is seconds within THIS file (0 = file start)."
+        )
+    lines.append(f"Narration language: {language}.")
+    if language == "ja":
+        lines.append("ja narration: phonetic hiragana/katakana ONLY, never kanji.")
+        if subtitle_language:
+            lines.append(
+                f"subtitle_text: for every spoken scene write the natural "
+                f"{subtitle_language} translation of the narration line."
+            )
+        else:
+            lines.append("subtitle_text: null on every scene.")
+    else:
+        lines.append(
+            "subtitle_text: null on every scene (subtitles follow the reel "
+            "language)."
+        )
+    lines.append(f"Aspect ratio: {aspect_ratio} (plan the framing for this format).")
+    lines.append(
+        f"Scene count: between 8 and {max_scenes} scenes, each 2.5-5.0 seconds."
+    )
+    if script and script.strip():
+        script_lines = [line.strip() for line in script.splitlines() if line.strip()]
+        numbered = "\n".join(
+            f"  {index}. {line}" for index, line in enumerate(script_lines, start=1)
+        )
+        lines.append(
+            "SCRIPT LOCK — use ONLY these exact lines, verbatim, as "
+            "narration_text, one per scene in this order (the scene count must "
+            f"equal the number of lines):\n{numbered}"
+        )
+    if style_mode == "trailer":
+        lines.append(
+            "STYLE MODE = trailer. Apply these rules on top of everything else:\n"
+            + TRAILER_STYLE_RULES
+        )
+    return "\n\n".join(lines)
+
+
+def _is_transient(exc: BaseException) -> bool:
+    """True for the flaky Gemini error codes worth retrying (400/503/504).
+
+    Gemini video calls intermittently fail with 400 INVALID_ARGUMENT / 503 /
+    504 (~3-5% of otherwise valid calls); retrying the exact same request
+    recovers. Anything else (401/403 auth, 404, 429 quota) is deterministic:
+    fail fast, never retry.
+    """
+    code = getattr(exc, "code", None)
+    if isinstance(code, int) and code in _TRANSIENT_CODES:
+        return True
+    return "INVALID_ARGUMENT" in str(exc).upper()
+
+
+def _parse_plan_response(response: Any) -> GeminiVideoPlan:
+    """Validate the model's JSON reply into a :class:`GeminiVideoPlan`."""
+    raw = getattr(response, "text", None) or ""
+    if not raw.strip():
+        raise GeminiDirectorError(
+            "Gemini returned an empty response (blocked or failed)"
+        )
+    try:
+        return GeminiVideoPlan.model_validate_json(raw)
+    except ValidationError as exc:
+        raise GeminiDirectorError(f"Gemini plan failed validation: {exc}") from exc
+
+
+def _wait_until_active(client: Any, name: str) -> None:
+    """Poll the Files API until the uploaded video reaches ``ACTIVE``."""
+    deadline = time.monotonic() + _UPLOAD_TIMEOUT_SEC
+    while True:
+        info = client.files.get(name=name)
+        state = getattr(info, "state", None)
+        state_name = str(getattr(state, "name", None) or state or "")
+        if state_name == "ACTIVE":
+            return
+        if state_name == "FAILED":
+            raise GeminiDirectorError(f"Gemini file processing failed: {name}")
+        if time.monotonic() >= deadline:
+            raise GeminiDirectorError(
+                f"Gemini file upload did not become ACTIVE within "
+                f"{_UPLOAD_TIMEOUT_SEC:.0f}s"
+            )
+        time.sleep(_UPLOAD_POLL_SEC)
+
+
+def _generate_plan(
+    client: Any, *, model: str, contents: Any, config: Any
+) -> GeminiVideoPlan:
+    """Call ``generate_content`` with transient-error retries (400/503/504)."""
+    last_error: BaseException | None = None
+    for attempt in range(_MAX_ATTEMPTS):
+        try:
+            response = client.models.generate_content(
+                model=model, contents=contents, config=config
+            )
+        except Exception as exc:
+            if _is_transient(exc) and attempt < _MAX_ATTEMPTS - 1:
+                last_error = exc
+                time.sleep(_RETRY_BACKOFF_SEC[attempt])
+                continue
+            raise GeminiDirectorError(f"Gemini video analysis failed: {exc}") from exc
+        return _parse_plan_response(response)
+    raise GeminiDirectorError(  # pragma: no cover - loop always returns/raises
+        f"Gemini video analysis failed after {_MAX_ATTEMPTS} attempts: {last_error}"
+    )
+
+
+def plan_from_video_gemini(
+    source: str,
+    *,
+    idea: str = "",
+    language: str = "ja",
+    subtitle_language: str | None = "es",
+    style_mode: str = "trailer",
+    aspect_ratio: str = "9:16",
+    max_scenes: int = 12,
+    start: str | None = None,
+    end: str | None = None,
+    script: str | None = None,
+    settings: Settings | None = None,
+    client: Any | None = None,
+) -> GeminiVideoPlan:
+    """Plan a full v2v episode from one source video with multimodal Gemini.
+
+    ``source`` is a YouTube/http(s) URL (streamed in full through
+    ``types.Part.from_uri``) or a local ``.mp4`` path (uploaded through the
+    Files API, polled until ``ACTIVE``, deleted afterwards). Gemini watches
+    the video WITH its real audio track and returns the
+    :class:`GeminiVideoPlan`: the most epic continuous section, 8..max_scenes
+    iconic shots with their sharpest frames, canonical character names and
+    the whole creative manifest content. When ``start``/``end`` are given the
+    plan covers exactly that window; otherwise Gemini selects the section
+    itself for videos longer than 90 s. ``script`` is a SCRIPT LOCK: the exact
+    narration lines (one per scene) Gemini must use verbatim.
+
+    Transient 400 INVALID_ARGUMENT / 503 / 504 failures (~3-5% of video
+    calls) are retried up to ``_MAX_ATTEMPTS`` times with a short backoff;
+    every other error fails fast. The local rendering pipeline is untouched:
+    this function only produces the plan.
+    """
+    settings = settings or get_settings()
+    api_key = (settings.gemini_api_key or "").strip()
+    if not api_key:
+        msg = (
+            "GEMINI_API_KEY is not set: the Gemini director needs an API key "
+            "(set it in .env, or use the local Director pipeline)"
+        )
+        raise GeminiDirectorError(msg)
+    if max_scenes < _MIN_PLAN_SCENES:
+        msg = (
+            f"max_scenes must be >= {_MIN_PLAN_SCENES} (studio pacing floor), "
+            f"got {max_scenes}"
+        )
+        raise GeminiDirectorError(msg)
+    source = source.strip()
+    if not source:
+        msg = "source must not be empty"
+        raise GeminiDirectorError(msg)
+    is_url = bool(_URL_RE.match(source))
+
+    user_prompt = _build_user_prompt(
+        idea=idea,
+        language=language,
+        subtitle_language=subtitle_language,
+        style_mode=style_mode,
+        aspect_ratio=aspect_ratio,
+        max_scenes=max_scenes,
+        start=start,
+        end=end,
+        script=script,
+        is_url=is_url,
+    )
+    config = types.GenerateContentConfig(
+        system_instruction=GEMINI_SYSTEM_PROMPT,
+        response_mime_type="application/json",
+        response_schema=GeminiVideoPlan,
+        temperature=1.0,  # Google-recommended sampling for Gemini 3+
+    )
+    if client is None:
+        client = genai.Client(api_key=api_key)
+
+    if is_url:
+        contents: list[Any] = [
+            types.Part.from_uri(file_uri=source, mime_type="video/mp4"),
+            types.Part.from_text(text=user_prompt),
+        ]
+        plan = _generate_plan(
+            client, model=settings.gemini_model, contents=contents, config=config
+        )
+    else:
+        path = Path(source).expanduser()
+        if not path.is_file():
+            raise FileNotFoundError(f"source video not found: {path}")
+        try:
+            uploaded = client.files.upload(file=str(path))
+        except Exception as exc:
+            raise GeminiDirectorError(f"Gemini Files API upload failed: {exc}") from exc
+        name = uploaded.name
+        try:
+            _wait_until_active(client, name)
+            # The uploaded File object carries the video; the prompt rides along
+            # as a plain text item (the SDK normalizes it into a Part).
+            contents = [uploaded, user_prompt]
+            # Generation MUST run while the remote file still exists: the
+            # delete below only happens afterwards.
+            plan = _generate_plan(
+                client, model=settings.gemini_model, contents=contents, config=config
+            )
+        finally:
+            # Cleanup never masks the result (or the generation error).
+            with contextlib.suppress(Exception):
+                client.files.delete(name=name)
+    if len(plan.scenes) > max_scenes:
+        raise GeminiDirectorError(
+            f"Gemini planned {len(plan.scenes)} scenes but max_scenes="
+            f"{max_scenes}: re-run with a higher --max-scenes"
+        )
+    return plan
+
+
+def plan_to_manifest(
+    plan: GeminiVideoPlan,
+    segments: list[dict[str, Any]],
+    *,
+    project_slug: str,
+    language: str,
+    aspect_ratio: str,
+    style_mode: str,
+    subtitle_language: str | None,
+    source_video_path: str,
+) -> ProjectManifest:
+    """Stamp the real on-disk segment data onto the Gemini plan and validate.
+
+    Mirrors :func:`studio.director._finalize_v2v_manifest`: the plan writes
+    the creative fields; ``duration_sec``, ``source_clip_path``,
+    ``source_frame_path`` and ``visual_hint`` are stamped from the REAL
+    segment data produced by
+    :func:`studio.v2v.extract_planned_segments`, so the manifest can never
+    drift from the cuts on disk. ``anime_series`` is persisted so the web
+    reference search (refs.py) and the v2v casting context (comfy.py) query
+    the exact series name.
+    """
+    if len(plan.scenes) != len(segments):
+        raise ValueError(
+            f"the source video produced {len(segments)} segments; the Gemini "
+            f"plan has {len(plan.scenes)} scenes (one scene per segment)"
+        )
+    stamped: list[dict[str, Any]] = []
+    for index, (scene, segment) in enumerate(zip(plan.scenes, segments), start=1):
+        stamped.append(
+            {
+                "scene_id": index,
+                "duration_sec": float(segment["duration_sec"]),
+                "narration_text": scene.narration_text,
+                "subtitle_text": scene.subtitle_text,
+                "image_prompt": scene.image_prompt,
+                "negative_prompt": scene.negative_prompt,
+                "motion_prompt": scene.motion_prompt,
+                "camera_movement": scene.camera_movement,
+                "sfx_cue": scene.sfx_cue,
+                "character_refs": scene.character_refs,
+                "voice_instruct": scene.voice_instruct,
+                "source_clip_path": segment["source_clip_path"],
+                "source_frame_path": segment["source_frame_path"],
+                # Gemini watched the real pixels: its visual_hint is observed
+                # ground truth, stamped from the segment (carried by
+                # extract_planned_segments) exactly like the local VLM hint.
+                "visual_hint": (segment.get("visual_hint") or "").strip() or None,
+            }
+        )
+    # Same total-duration absorption as the local Director finalizer: the
+    # schema enforces a 15-95 s total; per-segment rounding drift is absorbed
+    # by the last scene (nudged 1 ms past the boundary so float noise can
+    # never leave the total exactly on the failing side).
+    for _ in range(3):
+        total = sum(scene["duration_sec"] for scene in stamped)
+        if 15.0 <= total <= 95.0:
+            break
+        delta = (15.0 - total) if total < 15.0 else (95.0 - total)
+        nudge = 0.001 if delta > 0 else -0.001
+        stamped[-1]["duration_sec"] = round(stamped[-1]["duration_sec"] + delta + nudge, 3)
+    data = {
+        "project_id": project_slug,
+        "title": plan.title,
+        "anime_series": plan.anime_series.strip(),
+        "language": language,
+        "subtitle_language": subtitle_language,
+        "aspect_ratio": aspect_ratio,
+        "style_mode": style_mode,
+        "hook_text_overlay": plan.hook_text_overlay,
+        "caption": plan.caption,
+        "hashtags": plan.hashtags,
+        "music_mood": plan.music_mood,
+        "music_lyrics": plan.music_lyrics or "[Instrumental]",
+        "cta_comment_question": plan.cta_comment_question,
+        "voice_instruct": plan.voice_instruct,
+        "characters": plan.characters,
+        "character_profiles": plan.character_profiles,
+        "v2v_mode": True,
+        "target_duration_sec": round(sum(scene["duration_sec"] for scene in stamped), 1),
+        "source_video_path": source_video_path,
+        "scenes": stamped,
+    }
+    return ProjectManifest.model_validate(data)

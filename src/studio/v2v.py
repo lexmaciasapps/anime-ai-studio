@@ -40,6 +40,7 @@ import soundfile as sf
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from studio.config import Settings
+    from studio.gemini_director import GeminiPlannedScene
 
 #: Project subdirectory that holds the source video, segments and frames.
 SOURCE_SUBDIR = "00_source"
@@ -940,4 +941,206 @@ def segment_source_video(
         for segment, hint in zip(segments, hints):
             if hint:
                 segment["visual_hint"] = hint
+    return segments
+
+
+#: Valid duration range (seconds) for Gemini-planned segments: the floor
+#: matches the Scene schema, the cap matches Wan VACE's 81-frame clamp.
+_PLANNED_MIN_SEG_SEC = 1.2
+_PLANNED_MAX_SEG_SEC = 5.0
+#: Hard cap on the planned reel's total duration (ProjectManifest constraint).
+_PLANNED_MAX_TOTAL_SEC = 95.0
+#: Representative-frame candidates around ``best_frame_sec`` (seconds).
+_PLANNED_FRAME_OFFSETS_SEC = (-0.25, 0.0, 0.25)
+
+
+def _clamp_planned_window(
+    start: float, end: float, clip_duration: float
+) -> tuple[float, float]:
+    """Clamp one planned window into ``[0, clip_duration]`` with a valid length.
+
+    Guarantees ``0 <= start < end <= clip_duration`` and
+    ``end - start <= _PLANNED_MAX_SEG_SEC``; when the window is shorter than
+    :data:`_PLANNED_MIN_SEG_SEC` it grows toward whichever side has more
+    room. Degenerate windows (a timestamp past the end of the downloaded
+    section, e.g. yt-dlp section rounding) pin to the clip tail so every
+    planned scene still yields a cut.
+    """
+    start = min(max(start, 0.0), clip_duration)
+    end = min(max(end, start), clip_duration)
+    if end <= start:
+        start = max(0.0, clip_duration - _PLANNED_MIN_SEG_SEC)
+        end = clip_duration
+    length = end - start
+    if length < _PLANNED_MIN_SEG_SEC:
+        if clip_duration - end >= _PLANNED_MIN_SEG_SEC - length:
+            end += _PLANNED_MIN_SEG_SEC - length
+        else:
+            start = max(0.0, end - _PLANNED_MIN_SEG_SEC)
+    if end - start > _PLANNED_MAX_SEG_SEC:
+        end = start + _PLANNED_MAX_SEG_SEC
+    return start, end
+
+
+def _export_frame_at_offsets(video: Path, dest: Path, offsets: list[float]) -> None:
+    """Best representative frame at explicit seek offsets (seconds) into ``video``.
+
+    Same sharpness/visibility scoring as :func:`_export_frame`, but the
+    candidates sit at caller-chosen timestamps instead of fixed ratios: the
+    Gemini director knows each shot's sharpest instant (``best_frame_sec``),
+    so the caller samples ``±0.25 s`` around it and the winner is kept.
+    """
+    with tempfile.TemporaryDirectory(prefix="studio_frame_") as temp_dir:
+        scored: list[tuple[Path, tuple[float, float] | None]] = []
+        for index, offset in enumerate(offsets):
+            candidate = Path(temp_dir) / f"candidate_{index}.png"
+            command = [
+                "ffmpeg",
+                "-y",
+                "-ss",
+                f"{max(0.0, offset):.3f}",
+                "-i",
+                str(video),
+                "-frames:v",
+                "1",
+                str(candidate),
+            ]
+            _run_tool(command, "ffmpeg frame export")
+            if candidate.is_file():
+                scored.append((candidate, _score_frame(candidate)))
+        if not scored:
+            raise RuntimeError(f"ffmpeg frame export produced no file for {video}")
+        winner = _pick_best_frame(scored)
+        shutil.copy2(winner, dest)
+    if not dest.is_file():
+        raise RuntimeError(f"ffmpeg frame export produced no file at {dest}")
+
+
+def _planned_offset_sec(
+    planned_scenes: list[GeminiPlannedScene],
+    *,
+    section_start_sec: float,
+    clip_duration: float,
+) -> float:
+    """Value to subtract from Gemini timestamps to make them clip-relative.
+
+    For YouTube sources Gemini streams the FULL video, so its
+    ``section_start``/``start_sec``/``best_frame_sec`` values are ABSOLUTE
+    video time while the ``yt-dlp --download-sections`` file on disk starts
+    at 0. The plan is absolute when its timestamps clearly start at/after
+    ``section_start_sec`` (small tolerance) and extend past it; otherwise
+    (local-file source, or a plan already clip-relative) the offset is 0.
+    ``clip_duration`` is accepted for symmetry/future use.
+    """
+    if section_start_sec <= 0 or not planned_scenes:
+        return 0.0
+    starts = [float(scene.start_sec) for scene in planned_scenes]
+    ends = [float(scene.end_sec) for scene in planned_scenes]
+    if min(starts) >= section_start_sec - 1.0 and max(ends) > section_start_sec + 1.0:
+        return section_start_sec
+    return 0.0
+
+
+def extract_planned_segments(
+    project_dir: Path,
+    planned_scenes: list[GeminiPlannedScene],
+    *,
+    section_start_sec: float = 0.0,
+    aspect_ratio: str = "9:16",
+) -> list[dict[str, Any]]:
+    """Cut ``00_source/source.mp4`` into the segments the Gemini director planned.
+
+    The Gemini plan (:class:`studio.gemini_director.GeminiVideoPlan`) knows
+    the video in full, but the file on disk may be only the section
+    ``yt-dlp`` downloaded (starting at 0): timestamps are detected as
+    absolute (``>= section_start_sec``) or clip-relative, converted, clamped
+    into ``[0, real_duration]`` and validated into
+    ``[_PLANNED_MIN_SEG_SEC, _PLANNED_MAX_SEG_SEC]`` windows that never
+    overflow ``_PLANNED_MAX_TOTAL_SEC`` in total (the longest windows are
+    trimmed first). For each winner this exports the silent 16 fps
+    ``seg_XX.mp4`` center-cropped to ``aspect_ratio`` and the representative
+    ``frame_XX.png``: three candidates sampled ``±0.25 s`` around the
+    plan's ``best_frame_sec`` (the sharpest instant Gemini watched), scored
+    by sharpness and visibility, winner kept.
+
+    No whisper pass runs here: Gemini already heard the real audio track and
+    wrote the narration, so ``transcript_hint`` stays empty. The segment
+    dicts have the exact :func:`segment_source_video` shape (plus the
+    plan's observed ``visual_hint``), ready to stamp onto manifest scenes
+    via :func:`studio.gemini_director.plan_to_manifest`.
+    """
+    project_dir = Path(project_dir)
+    source = project_dir / SOURCE_SUBDIR / "source.mp4"
+    if not source.is_file():
+        raise FileNotFoundError(
+            f"no source video at {source} — run fetch_source_video first"
+        )
+    clip_duration = _probe_duration(source)
+    if clip_duration <= 0:
+        raise RuntimeError(f"source video at {source} has no usable duration")
+    offset = _planned_offset_sec(
+        planned_scenes,
+        section_start_sec=section_start_sec,
+        clip_duration=clip_duration,
+    )
+    out_dir = project_dir / SOURCE_SUBDIR
+
+    windows: list[tuple[float, float]] = [
+        _clamp_planned_window(
+            float(scene.start_sec) - offset,
+            float(scene.end_sec) - offset,
+            clip_duration,
+        )
+        for scene in planned_scenes
+    ]
+    # The schema enforces a 15-95 s total: when the planned windows overflow
+    # the cap, trim the longest ones first (they carry the most slack) down
+    # to the floor, deterministically.
+    total = sum(end - start for start, end in windows)
+    excess = total - _PLANNED_MAX_TOTAL_SEC
+    if excess > 0:
+        for index in sorted(
+            range(len(windows)),
+            key=lambda i: windows[i][1] - windows[i][0],
+            reverse=True,
+        ):
+            if excess <= 1e-6:
+                break
+            start, end = windows[index]
+            removable = min(excess, (end - start) - _PLANNED_MIN_SEG_SEC)
+            if removable > 0:
+                windows[index] = (start, end - removable)
+                excess -= removable
+
+    segments: list[dict[str, Any]] = []
+    for index, ((start, end), scene) in enumerate(
+        zip(windows, planned_scenes), start=1
+    ):
+        length = end - start
+        seg_path = out_dir / f"seg_{index:02d}.mp4"
+        frame_path = out_dir / f"frame_{index:02d}.png"
+        _export_segment(source, seg_path, start, length, aspect_ratio=aspect_ratio)
+        # best_frame_sec is video time; the segment export starts at 0, so
+        # the frame candidates sit at the best instant relative to the
+        # segment, ±0.25 s, clamped inside the segment and deduplicated.
+        best_rel = min(max(float(scene.best_frame_sec) - offset, start), end) - start
+        offsets: list[float] = []
+        for delta in _PLANNED_FRAME_OFFSETS_SEC:
+            value = min(max(best_rel + delta, 0.0), length)
+            if not offsets or abs(value - offsets[-1]) > 1e-3:
+                offsets.append(value)
+        _export_frame_at_offsets(seg_path, frame_path, offsets)
+        segment: dict[str, Any] = {
+            "index": index,
+            "duration_sec": round(length, 3),
+            "source_clip_path": f"{SOURCE_SUBDIR}/seg_{index:02d}.mp4",
+            "source_frame_path": f"{SOURCE_SUBDIR}/frame_{index:02d}.png",
+            # Gemini already heard the real audio track: no whisper pass
+            # runs here, so the transcript hint stays empty.
+            "transcript_hint": "",
+        }
+        hint = (scene.visual_hint or "").strip()
+        if hint:
+            segment["visual_hint"] = hint
+        segments.append(segment)
     return segments

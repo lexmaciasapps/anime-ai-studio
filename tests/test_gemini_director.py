@@ -1,0 +1,1073 @@
+"""Unit tests for the optional multimodal Gemini director (mocked only).
+
+No network, no GPU, no real google-genai calls: every test drives
+``plan_from_video_gemini`` / ``plan_to_manifest`` / ``extract_planned_segments``
+/ the CLI ``from-video`` Gemini route / the MCP ``create_from_video`` Gemini
+route through fake clients and monkeypatched pipeline functions.
+
+Covers: plan contract validation (window cap, scene floor, timestamp parsing),
+the YouTube ``Part.from_uri`` route, the local Files API route
+(upload -> poll ACTIVE -> generate -> delete, in that order), transient
+400/503/504 retries vs fail-fast on auth errors, mechanical stamping,
+clip-relative/absolute timestamp conversion, duration clamping and the
+95 s total cap, and the clean fallback to the local pipeline when
+``GEMINI_API_KEY`` is absent or ``--local-director`` is passed.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from pydantic import ValidationError
+
+from studio import cli, gemini_director, mcp_server, v2v
+from studio.config import Settings
+from studio.gemini_director import (
+    GEMINI_SYSTEM_PROMPT,
+    GeminiDirectorError,
+    GeminiPlannedScene,
+    GeminiVideoPlan,
+    plan_from_video_gemini,
+    plan_to_manifest,
+    timestamp_to_sec,
+)
+from studio.schemas import ProjectManifest
+
+# ---------------------------------------------------------------------------
+# Shared fixtures
+# ---------------------------------------------------------------------------
+
+
+def make_settings(**overrides: Any) -> Settings:
+    """Settings that never read the repo .env file."""
+    values: dict[str, Any] = {"_env_file": None}
+    values.update(overrides)
+    return Settings(**values)
+
+
+def _scene_payload(index: int) -> dict[str, Any]:
+    return {
+        "start_sec": 60.0 + (index - 1) * 3.0,
+        "end_sec": 60.0 + index * 3.0,
+        "best_frame_sec": 60.0 + (index - 1) * 3.0 + 1.5,
+        "character_refs": ["Gon Freecss"] if index == 1 else [],
+        "visual_hint": "1 person visible: young man with spiky blond hair"
+        if index == 1
+        else "",
+        "narration_text": f"line {index}" if index <= 2 else "",
+        "subtitle_text": f"línea {index}" if index <= 2 else None,
+        "voice_instruct": "deep raspy narrator" if index == 1 else None,
+        "image_prompt": (
+            "Photorealistic 35mm live-action frame of the young man with spiky "
+            "blond hair standing in the ruins, gritty chiaroscuro lighting"
+        ),
+        "motion_prompt": "slow push-in over the source composition, floating dust",
+        "camera_movement": "push_in",
+        "sfx_cue": "wind, distant crumbling debris",
+    }
+
+
+def _plan_dict(scene_count: int = 8, **overrides: Any) -> dict[str, Any]:
+    plan: dict[str, Any] = {
+        "anime_series": "Hunter x Hunter 2011",
+        "section_start": "01:00",
+        "section_end": "02:20",
+        "project_id": "gon_vs_pitou",
+        "title": "Adult Gon vs Pitou — The En Voice",
+        "hook_text_overlay": "The king returns",
+        "caption": "The most iconic Hunter x Hunter clash, reborn live-action.",
+        "hashtags": ["hxh", "gon", "anime"],
+        "music_mood": "dark orchestral, taiko drums, 90 bpm",
+        "music_lyrics": "[Instrumental]",
+        "cta_comment_question": "Would you press the En button?",
+        "voice_instruct": "deep raspy narrator voice",
+        "characters": ["Gon Freecss", "Pitou"],
+        "character_profiles": {
+            "Gon Freecss": "young man, spiky blond hair, brown eyes",
+            "Pitou": "pale figure, long white hair, red eyes",
+        },
+        "scenes": [_scene_payload(index) for index in range(1, scene_count + 1)],
+    }
+    plan.update(overrides)
+    return plan
+
+
+def _plan(scene_count: int = 8, **overrides: Any) -> GeminiVideoPlan:
+    return GeminiVideoPlan.model_validate(_plan_dict(scene_count, **overrides))
+
+
+def _planned_segments(plan: GeminiVideoPlan, duration: float = 3.0) -> list[dict[str, Any]]:
+    segments: list[dict[str, Any]] = []
+    for index, scene in enumerate(plan.scenes, start=1):
+        segment: dict[str, Any] = {
+            "index": index,
+            "duration_sec": duration,
+            "source_clip_path": f"00_source/seg_{index:02d}.mp4",
+            "source_frame_path": f"00_source/frame_{index:02d}.png",
+            "transcript_hint": "",
+        }
+        if scene.visual_hint:
+            segment["visual_hint"] = scene.visual_hint
+        segments.append(segment)
+    return segments
+
+
+def _manifest_stub(**overrides: Any) -> ProjectManifest:
+    data: dict[str, Any] = {
+        "project_id": "llm_suggested_slug",
+        "title": "Pain Returns",
+        "language": "ja",
+        "target_duration_sec": 15.0,
+        "hook_text_overlay": "Pain returns",
+        "caption": "The pain returns to Konoha.",
+        "hashtags": ["naruto", "pain", "shinra_tensei"],
+        "music_mood": "dark orchestral",
+        "cta_comment_question": "Who would win?",
+        "voice_instruct": "raspy voice",
+        "characters": ["Pain"],
+        "v2v_mode": True,
+        "source_video_path": "00_source/source.mp4",
+        "scenes": [
+            {
+                "scene_id": index,
+                "duration_sec": 3.75,
+                "narration_text": "",
+                "image_prompt": (
+                    "Photorealistic 35mm frame of the scarred man hovering over "
+                    "the village, gritty chiaroscuro lighting"
+                ),
+                "motion_prompt": "slow push-in over the source composition",
+                "camera_movement": "push_in",
+                "sfx_cue": "wind, distant debris",
+            }
+            for index in range(1, 5)
+        ],
+    }
+    data.update(overrides)
+    return ProjectManifest.model_validate(data)
+
+
+# ---------------------------------------------------------------------------
+# Fake google-genai client (no network, ever)
+# ---------------------------------------------------------------------------
+
+
+class _FakeAPIError(Exception):
+    """Mimics google-genai errors.APIError shape (``.code`` int)."""
+
+    def __init__(self, code: int, message: str = "boom") -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class _FakeFiles:
+    def __init__(self, states: list[str], events: list[str]) -> None:
+        self._states = list(states)
+        self._events = events
+        self.uploaded: list[str] = []
+        self.deleted: list[str] = []
+        self.fail_delete = False
+
+    def upload(self, *, file: str) -> SimpleNamespace:
+        self._events.append("upload")
+        self.uploaded.append(file)
+        return SimpleNamespace(name="files/test-upload")
+
+    def get(self, *, name: str) -> SimpleNamespace:
+        self._events.append("poll")
+        state = self._states.pop(0) if len(self._states) > 1 else self._states[0]
+        return SimpleNamespace(state=SimpleNamespace(name=state))
+
+    def delete(self, *, name: str) -> SimpleNamespace:
+        self._events.append("delete")
+        self.deleted.append(name)
+        if self.fail_delete:
+            raise RuntimeError("delete exploded")
+        return SimpleNamespace()
+
+
+class _FakeModels:
+    def __init__(self, responses: list[Any], events: list[str]) -> None:
+        self._responses = list(responses)
+        self._events = events
+        self.calls: list[dict[str, Any]] = []
+
+    def generate_content(self, *, model: str, contents: Any, config: Any) -> Any:
+        self._events.append("generate")
+        self.calls.append({"model": model, "contents": contents, "config": config})
+        response = self._responses.pop(0)
+        if isinstance(response, BaseException):
+            raise response
+        return response
+
+
+class _FakeClient:
+    def __init__(self, responses: list[Any], *, states: list[str] | None = None) -> None:
+        self.events: list[str] = []
+        self.files = _FakeFiles(states or ["ACTIVE"], self.events)
+        self.models = _FakeModels(responses, self.events)
+
+
+def _response_for(plan: GeminiVideoPlan) -> SimpleNamespace:
+    return SimpleNamespace(text=plan.model_dump_json())
+
+
+# ---------------------------------------------------------------------------
+# timestamp_to_sec
+# ---------------------------------------------------------------------------
+
+
+def test_timestamp_to_sec_parses_all_formats() -> None:
+    assert timestamp_to_sec("90") == 90.0
+    assert timestamp_to_sec("01:30") == 90.0
+    assert timestamp_to_sec("00:01:30") == 90.0
+    assert timestamp_to_sec(75) == 75.0
+    assert timestamp_to_sec(12.5) == 12.5
+
+
+@pytest.mark.parametrize("bad", ["", "a:b", "-5", "01:99", "1:99:00", "1:2:3:4"])
+def test_timestamp_to_sec_rejects_bad_input(bad: str) -> None:
+    with pytest.raises(GeminiDirectorError):
+        timestamp_to_sec(bad)
+
+
+# ---------------------------------------------------------------------------
+# Plan contract validation
+# ---------------------------------------------------------------------------
+
+
+def test_plan_rejects_window_over_90s() -> None:
+    with pytest.raises(ValidationError, match="hard cap is 90s"):
+        _plan(section_start="00:00", section_end="01:31")
+
+
+def test_plan_rejects_fewer_than_8_scenes() -> None:
+    with pytest.raises(ValidationError, match="at least 8 scenes"):
+        _plan(scene_count=7)
+
+
+def test_plan_rejects_inverted_window() -> None:
+    with pytest.raises(ValidationError, match="section_end must be after"):
+        _plan(section_start="02:20", section_end="01:00")
+
+
+def test_scene_rejects_inverted_window() -> None:
+    with pytest.raises(ValidationError):
+        GeminiPlannedScene.model_validate(
+            {**_scene_payload(1), "start_sec": 10.0, "end_sec": 5.0}
+        )
+
+
+def test_system_prompt_pins_hard_rules_and_section_selection() -> None:
+    for needle in (
+        "60-88 seconds",
+        "ANTI-WORD-TRAP",
+        "completely motionless dead body, zero body movement",
+        "NO LASER HUMAN EYES",
+        "EXACT HEADCOUNT",
+        "hiragana/katakana ONLY, never kanji",
+        "SCRIPT LOCK",
+        "Never invent characters that do not appear in the source",
+    ):
+        assert needle in GEMINI_SYSTEM_PROMPT, needle
+
+
+# ---------------------------------------------------------------------------
+# plan_from_video_gemini: guards
+# ---------------------------------------------------------------------------
+
+
+def test_plan_requires_api_key() -> None:
+    with pytest.raises(GeminiDirectorError, match="GEMINI_API_KEY is not set"):
+        plan_from_video_gemini(
+            "https://youtu.be/x", settings=make_settings(gemini_api_key="")
+        )
+
+
+def test_plan_rejects_max_scenes_below_floor() -> None:
+    with pytest.raises(GeminiDirectorError, match="max_scenes must be >= 8"):
+        plan_from_video_gemini(
+            "https://youtu.be/x",
+            max_scenes=7,
+            settings=make_settings(gemini_api_key="k"),
+            client=_FakeClient([]),
+        )
+
+
+def test_plan_rejects_more_scenes_than_max() -> None:
+    plan = _plan(scene_count=10)
+    client = _FakeClient([_response_for(plan)])
+    with pytest.raises(GeminiDirectorError, match="planned 10 scenes but max_scenes=9"):
+        plan_from_video_gemini(
+            "https://youtu.be/x",
+            max_scenes=9,
+            settings=make_settings(gemini_api_key="k"),
+            client=client,
+        )
+
+
+# ---------------------------------------------------------------------------
+# plan_from_video_gemini: YouTube route
+# ---------------------------------------------------------------------------
+
+
+def test_plan_youtube_uses_file_uri_and_json_config() -> None:
+    plan = _plan()
+    client = _FakeClient([_response_for(plan)])
+    result = plan_from_video_gemini(
+        "https://www.youtube.com/watch?v=abc",
+        settings=make_settings(gemini_api_key="k", gemini_model="gemini-test"),
+        client=client,
+    )
+    assert result == plan
+    assert len(client.models.calls) == 1
+    call = client.models.calls[0]
+    assert call["model"] == "gemini-test"
+    # The video rides as a Part.from_uri file_data part; the prompt as text.
+    contents = call["contents"]
+    assert contents[0].file_data.file_uri == "https://www.youtube.com/watch?v=abc"
+    assert contents[0].file_data.mime_type == "video/mp4"
+    assert "Analyze the source video" in contents[1].text
+    config = call["config"]
+    assert config.response_mime_type == "application/json"
+    assert config.temperature == 1.0
+    assert config.response_schema is not None
+    # No Files API calls on the URL route.
+    assert client.events == ["generate"]
+
+
+def test_plan_youtube_user_prompt_pins_window_and_script_lock() -> None:
+    plan = _plan()
+    client = _FakeClient([_response_for(plan)])
+    plan_from_video_gemini(
+        "https://youtu.be/x",
+        start="01:00",
+        end="02:20",
+        script="line one\nline two",
+        settings=make_settings(gemini_api_key="k"),
+        client=client,
+    )
+    prompt = client.models.calls[0]["contents"][1].text
+    assert "Cover EXACTLY this window" in prompt
+    assert "SCRIPT LOCK" in prompt
+    assert "1. line one" in prompt
+    assert "ABSOLUTE video time" in prompt
+
+
+def test_plan_retries_transient_400_and_503(monkeypatch: pytest.MonkeyPatch) -> None:
+    plan = _plan()
+    client = _FakeClient(
+        [
+            _FakeAPIError(400, "INVALID_ARGUMENT"),
+            _FakeAPIError(503, "overloaded"),
+            _response_for(plan),
+        ]
+    )
+    slept: list[float] = []
+    monkeypatch.setattr(gemini_director.time, "sleep", lambda sec: slept.append(sec))
+    result = plan_from_video_gemini(
+        "https://youtu.be/x",
+        settings=make_settings(gemini_api_key="k"),
+        client=client,
+    )
+    assert result == plan
+    assert len(client.models.calls) == 3
+    assert slept == [1.0, 2.0]
+
+
+def test_plan_fails_fast_on_auth_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _FakeClient([_FakeAPIError(401, "API key not valid")])
+    slept: list[float] = []
+    monkeypatch.setattr(gemini_director.time, "sleep", lambda sec: slept.append(sec))
+    with pytest.raises(GeminiDirectorError, match="Gemini video analysis failed"):
+        plan_from_video_gemini(
+            "https://youtu.be/x",
+            settings=make_settings(gemini_api_key="k"),
+            client=client,
+        )
+    assert len(client.models.calls) == 1
+    assert slept == []
+
+
+def test_plan_rejects_empty_response() -> None:
+    client = _FakeClient([SimpleNamespace(text="   ")])
+    with pytest.raises(GeminiDirectorError, match="empty response"):
+        plan_from_video_gemini(
+            "https://youtu.be/x",
+            settings=make_settings(gemini_api_key="k"),
+            client=client,
+        )
+
+
+def test_plan_rejects_invalid_json_schema() -> None:
+    client = _FakeClient([SimpleNamespace(text='{"not": "a plan"}')])
+    with pytest.raises(GeminiDirectorError, match="failed validation"):
+        plan_from_video_gemini(
+            "https://youtu.be/x",
+            settings=make_settings(gemini_api_key="k"),
+            client=client,
+        )
+
+
+# ---------------------------------------------------------------------------
+# plan_from_video_gemini: local Files API route
+# ---------------------------------------------------------------------------
+
+
+def test_plan_local_uploads_polls_generates_then_deletes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"fake-mp4")
+    plan = _plan()
+    client = _FakeClient([_response_for(plan)], states=["PENDING", "ACTIVE"])
+    slept: list[float] = []
+    monkeypatch.setattr(gemini_director.time, "sleep", lambda sec: slept.append(sec))
+    result = plan_from_video_gemini(
+        str(video),
+        settings=make_settings(gemini_api_key="k"),
+        client=client,
+    )
+    assert result == plan
+    assert client.files.uploaded == [str(video)]
+    assert client.files.deleted == ["files/test-upload"]
+    # Order is load-bearing: the remote file must exist during generation.
+    assert client.events == ["upload", "poll", "poll", "generate", "delete"]
+    assert slept == [gemini_director._UPLOAD_POLL_SEC]
+    # The uploaded File object rides in contents, not a URI part.
+    contents = client.models.calls[0]["contents"]
+    assert contents[0].name == "files/test-upload"
+
+
+def test_plan_local_delete_failure_never_masks_result(
+    tmp_path: Path,
+) -> None:
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"fake-mp4")
+    plan = _plan()
+    client = _FakeClient([_response_for(plan)])
+    client.files.fail_delete = True
+    result = plan_from_video_gemini(
+        str(video),
+        settings=make_settings(gemini_api_key="k"),
+        client=client,
+    )
+    assert result == plan
+
+
+def test_plan_local_failed_state_raises_and_cleans_up(
+    tmp_path: Path,
+) -> None:
+    video = tmp_path / "source.mp4"
+    video.write_bytes(b"fake-mp4")
+    client = _FakeClient([], states=["FAILED"])
+    with pytest.raises(GeminiDirectorError, match="processing failed"):
+        plan_from_video_gemini(
+            str(video),
+            settings=make_settings(gemini_api_key="k"),
+            client=client,
+        )
+    assert client.files.deleted == ["files/test-upload"]
+
+
+def test_plan_local_missing_file_raises() -> None:
+    with pytest.raises(FileNotFoundError):
+        plan_from_video_gemini(
+            "/nonexistent/source.mp4",
+            settings=make_settings(gemini_api_key="k"),
+            client=_FakeClient([]),
+        )
+
+
+# ---------------------------------------------------------------------------
+# plan_to_manifest
+# ---------------------------------------------------------------------------
+
+
+def test_plan_to_manifest_stamps_mechanical_fields() -> None:
+    plan = _plan()
+    segments = _planned_segments(plan)
+    manifest = plan_to_manifest(
+        plan,
+        segments,
+        project_slug="gon_vs_pitou_final",
+        language="ja",
+        aspect_ratio="9:16",
+        style_mode="trailer",
+        subtitle_language="es",
+        source_video_path="00_source/source.mp4",
+    )
+    assert manifest.project_id == "gon_vs_pitou_final"
+    assert manifest.anime_series == "Hunter x Hunter 2011"
+    assert manifest.title == plan.title
+    assert manifest.v2v_mode is True
+    assert manifest.language == "ja"
+    assert manifest.subtitle_language == "es"
+    assert manifest.style_mode == "trailer"
+    assert manifest.source_video_path == "00_source/source.mp4"
+    assert len(manifest.scenes) == 8
+    assert manifest.target_duration_sec == 24.0
+    for index, (scene, segment) in enumerate(zip(manifest.scenes, segments), start=1):
+        assert scene.scene_id == index
+        assert scene.duration_sec == segment["duration_sec"]
+        assert scene.source_clip_path == segment["source_clip_path"]
+        assert scene.source_frame_path == segment["source_frame_path"]
+    # visual_hint is stamped from the segment (observed ground truth).
+    assert manifest.scenes[0].visual_hint is not None
+    assert "blond hair" in manifest.scenes[0].visual_hint
+    assert manifest.scenes[2].visual_hint is None
+    # Creative fields pass through, character names slugified by the schema.
+    assert manifest.scenes[0].character_refs == ["gon_freecss"]
+    assert manifest.scenes[1].character_refs == []
+    assert manifest.scenes[0].subtitle_text == "línea 1"
+    assert manifest.scenes[0].voice_instruct == "deep raspy narrator"
+    assert manifest.scenes[2].voice_instruct is None
+    assert manifest.characters == ["Gon Freecss", "Pitou"]
+    # The schema normalizes hashtags (adds '#' when missing) on stamping.
+    assert manifest.hashtags == ["#hxh", "#gon", "#anime"]
+
+
+def test_plan_to_manifest_rejects_scene_count_mismatch() -> None:
+    plan = _plan()
+    with pytest.raises(ValueError, match="one scene per segment"):
+        plan_to_manifest(
+            plan,
+            _planned_segments(plan)[:7],
+            project_slug="x",
+            language="ja",
+            aspect_ratio="9:16",
+            style_mode="story",
+            subtitle_language=None,
+            source_video_path="00_source/source.mp4",
+        )
+
+
+def test_plan_to_manifest_absorbs_total_below_floor() -> None:
+    plan = _plan()
+    segments = _planned_segments(plan, duration=1.5)  # 12 s total < 15 s floor
+    manifest = plan_to_manifest(
+        plan,
+        segments,
+        project_slug="x",
+        language="ja",
+        aspect_ratio="9:16",
+        style_mode="story",
+        subtitle_language=None,
+        source_video_path="00_source/source.mp4",
+    )
+    assert 15.0 <= sum(s.duration_sec for s in manifest.scenes) <= 95.0
+    # The last scene absorbed the drift (nudged 1 ms past the boundary).
+    assert manifest.scenes[-1].duration_sec > 1.5
+
+
+# ---------------------------------------------------------------------------
+# extract_planned_segments (ffmpeg fully mocked)
+# ---------------------------------------------------------------------------
+
+
+def _wire_extract(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    duration: float,
+) -> dict[str, Any]:
+    """Point extract_planned_segments at a fake project; capture ffmpeg calls."""
+    project_dir = tmp_path / "project"
+    (project_dir / "00_source").mkdir(parents=True)
+    (project_dir / "00_source" / "source.mp4").write_bytes(b"fake")
+    calls: dict[str, Any] = {"segments": [], "frames": []}
+    monkeypatch.setattr(v2v, "_probe_duration", lambda source: duration)
+
+    def fake_export(source: Path, dest: Path, start: float, length: float, **kwargs: Any) -> None:
+        calls["segments"].append((start, length, kwargs.get("aspect_ratio")))
+        dest.write_bytes(b"seg")
+
+    def fake_frame(video: Path, dest: Path, offsets: list[float]) -> None:
+        calls["frames"].append(offsets)
+        dest.write_bytes(b"png")
+
+    monkeypatch.setattr(v2v, "_export_segment", fake_export)
+    monkeypatch.setattr(v2v, "_export_frame_at_offsets", fake_frame)
+    return {"project_dir": project_dir, "calls": calls}
+
+
+def _extract_scenes(windows: list[tuple[float, float]]) -> list[GeminiPlannedScene]:
+    scenes: list[GeminiPlannedScene] = []
+    for index, (start, end) in enumerate(windows):
+        scenes.append(
+            GeminiPlannedScene.model_validate(
+                {
+                    **_scene_payload(index + 1),
+                    "start_sec": start,
+                    "end_sec": end,
+                    "best_frame_sec": (start + end) / 2,
+                    "visual_hint": "",
+                }
+            )
+        )
+    return scenes
+
+
+def test_extract_relative_timestamps_pass_through(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    wired = _wire_extract(monkeypatch, tmp_path, duration=30.0)
+    scenes = _extract_scenes([(0.0, 3.0), (3.0, 6.0), (6.0, 9.0)])
+    segments = v2v.extract_planned_segments(
+        wired["project_dir"], scenes, section_start_sec=0.0
+    )
+    # (start, length) per exported segment: three 3 s windows.
+    assert wired["calls"]["segments"] == [
+        (0.0, 3.0, "9:16"),
+        (3.0, 3.0, "9:16"),
+        (6.0, 3.0, "9:16"),
+    ]
+    assert [s["duration_sec"] for s in segments] == [3.0, 3.0, 3.0]
+    assert segments[0]["source_clip_path"] == "00_source/seg_01.mp4"
+    assert segments[0]["source_frame_path"] == "00_source/frame_01.png"
+    assert segments[0]["transcript_hint"] == ""
+    assert "visual_hint" not in segments[0]
+
+
+def test_extract_absolute_timestamps_shift_by_section_start(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # yt-dlp downloaded ONLY the 60-90 s section: the file is 30 s long but
+    # Gemini (streaming the full video) planned in absolute video time.
+    wired = _wire_extract(monkeypatch, tmp_path, duration=30.0)
+    scenes = _extract_scenes([(60.0, 65.0), (65.0, 70.0), (70.0, 75.0)])
+    v2v.extract_planned_segments(
+        wired["project_dir"], scenes, section_start_sec=60.0
+    )
+    # Absolute 60-75 s window shifted to clip-relative 0-15 s: three 5 s cuts.
+    assert wired["calls"]["segments"] == [
+        (0.0, 5.0, "9:16"),
+        (5.0, 5.0, "9:16"),
+        (10.0, 5.0, "9:16"),
+    ]
+
+
+def test_extract_already_relative_plan_ignores_section_start(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    wired = _wire_extract(monkeypatch, tmp_path, duration=30.0)
+    scenes = _extract_scenes([(0.0, 5.0), (5.0, 10.0), (10.0, 15.0)])
+    v2v.extract_planned_segments(
+        wired["project_dir"], scenes, section_start_sec=60.0
+    )
+    assert wired["calls"]["segments"][0][0] == 0.0
+
+
+def test_extract_clamps_durations_into_valid_range(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    wired = _wire_extract(monkeypatch, tmp_path, duration=60.0)
+    scenes = _extract_scenes(
+        [
+            (10.0, 10.5),  # 0.5 s -> grows to the 1.2 s floor
+            (20.0, 28.0),  # 8 s -> shrinks to the 5.0 s cap
+            (59.5, 60.5),  # past the end -> pinned to the clip tail
+        ]
+    )
+    v2v.extract_planned_segments(wired["project_dir"], scenes)
+    windows = [(start, length) for start, length, _ in wired["calls"]["segments"]]
+    assert windows[0][1] == pytest.approx(1.2)
+    assert windows[1] == (20.0, 5.0)
+    assert windows[2][1] == pytest.approx(1.2)
+    assert windows[2][0] + windows[2][1] <= 60.0 + 1e-9
+
+
+def test_extract_caps_total_at_95s(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    wired = _wire_extract(monkeypatch, tmp_path, duration=150.0)
+    windows = [(i * 6.0, i * 6.0 + 5.0) for i in range(25)]  # 125 s total
+    scenes = _extract_scenes(windows)
+    v2v.extract_planned_segments(wired["project_dir"], scenes)
+    lengths = [length for _, length, _ in wired["calls"]["segments"]]
+    assert sum(lengths) <= 95.0 + 1e-6
+    assert all(length >= 1.2 - 1e-9 for length in lengths)
+    assert len(lengths) == 25
+
+
+def test_extract_frame_offsets_center_on_best_frame(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    wired = _wire_extract(monkeypatch, tmp_path, duration=30.0)
+    scenes = _extract_scenes([(10.0, 14.0)])
+    scenes[0] = scenes[0].model_copy(update={"best_frame_sec": 12.0})
+    v2v.extract_planned_segments(wired["project_dir"], scenes)
+    # best_rel = 2.0 inside the segment -> ±0.25 s candidates.
+    assert wired["calls"]["frames"] == [[1.75, 2.0, 2.25]]
+
+
+def test_extract_frame_offsets_clamp_and_dedupe_at_edges(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    wired = _wire_extract(monkeypatch, tmp_path, duration=30.0)
+    scenes = _extract_scenes([(10.0, 11.2)])
+    scenes[0] = scenes[0].model_copy(update={"best_frame_sec": 10.0})
+    v2v.extract_planned_segments(wired["project_dir"], scenes)
+    # best_rel = 0.0: the -0.25 candidate clamps to 0.0 and dedupes away.
+    assert wired["calls"]["frames"] == [[0.0, 0.25]]
+
+
+def test_extract_carries_visual_hint_and_requires_source(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    wired = _wire_extract(monkeypatch, tmp_path, duration=30.0)
+    scenes = _extract_scenes([(0.0, 3.0), (3.0, 6.0)])
+    scenes[0] = scenes[0].model_copy(update={"visual_hint": "2 people visible"})
+    segments = v2v.extract_planned_segments(wired["project_dir"], scenes)
+    assert segments[0]["visual_hint"] == "2 people visible"
+    assert "visual_hint" not in segments[1]
+
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    with pytest.raises(FileNotFoundError, match="run fetch_source_video first"):
+        v2v.extract_planned_segments(empty_dir, scenes)
+
+
+# ---------------------------------------------------------------------------
+# CLI from-video: Gemini route + fallback
+# ---------------------------------------------------------------------------
+
+
+def _wire_cli_gemini(
+    monkeypatch: pytest.MonkeyPatch,
+    projects: Path,
+    plan: GeminiVideoPlan,
+    *,
+    segments: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Wire cli.from-video so the Gemini route never touches the network."""
+    captured: dict[str, Any] = {"plan_calls": [], "fetch": [], "extract": []}
+    segments = segments if segments is not None else _planned_segments(plan)
+    monkeypatch.setattr(
+        cli,
+        "get_settings",
+        lambda: make_settings(
+            projects_dir=projects, gemini_api_key="k", gemini_model="gemini-test"
+        ),
+    )
+
+    def fake_plan(source: str, **kwargs: Any) -> GeminiVideoPlan:
+        captured["plan_calls"].append((source, kwargs))
+        return plan
+
+    def fake_fetch(project_dir: Path, source: str, *, start=None, end=None) -> Path:
+        captured["fetch"].append((project_dir, source, start, end))
+        return project_dir / "00_source" / "source.mp4"
+
+    def fake_extract(project_dir: Path, scenes: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        captured["extract"].append((project_dir, len(scenes), kwargs))
+        return segments
+
+    monkeypatch.setattr(cli, "plan_from_video_gemini", fake_plan)
+    monkeypatch.setattr(cli, "fetch_source_video", fake_fetch)
+    monkeypatch.setattr(cli, "extract_planned_segments", fake_extract)
+    return captured
+
+
+def test_cli_from_video_gemini_youtube_downloads_only_planned_section(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    plan = _plan()
+    captured = _wire_cli_gemini(monkeypatch, projects, plan)
+    result = CliRunner().invoke(
+        cli.app,
+        [
+            "from-video",
+            "https://youtu.be/abc",
+            "--slug",
+            "gon_ep",
+            "--lang",
+            "ja",
+            "--subtitle-lang",
+            "es",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    # The plan ran on the FULL video URL; only the planned section is fetched.
+    source_arg, plan_kwargs = captured["plan_calls"][0]
+    assert source_arg == "https://youtu.be/abc"
+    assert plan_kwargs["language"] == "ja"
+    assert plan_kwargs["subtitle_language"] == "es"
+    assert captured["fetch"] == [
+        (projects / "gon_ep", "https://youtu.be/abc", "01:00", "02:20")
+    ]
+    assert captured["extract"][0][2]["section_start_sec"] == 60.0
+    assert captured["extract"][0][2]["aspect_ratio"] == "9:16"
+    manifest = json.loads(
+        (projects / "gon_ep" / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest["project_id"] == "gon_ep"
+    assert manifest["v2v_mode"] is True
+    assert manifest["anime_series"] == "Hunter x Hunter 2011"
+    assert len(manifest["scenes"]) == 8
+    assert manifest["scenes"][0]["duration_sec"] == 3.0
+
+
+def test_cli_from_video_gemini_without_idea_uses_plan_slug(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    plan = _plan()
+    _wire_cli_gemini(monkeypatch, projects, plan)
+    result = CliRunner().invoke(cli.app, ["from-video", "https://youtu.be/abc"])
+    assert result.exit_code == 0, result.output
+    assert (projects / "gon_vs_pitou" / "manifest.json").is_file()
+
+
+def test_cli_from_video_gemini_local_file_copies_whole_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    plan = _plan()
+    captured = _wire_cli_gemini(monkeypatch, projects, plan)
+    result = CliRunner().invoke(
+        cli.app, ["from-video", str(tmp_path / "gon_pitou_full.mp4"), "--slug", "local_ep"]
+    )
+    assert result.exit_code == 0, result.output
+    # Local file: no section bounds, timestamps already clip-relative.
+    assert captured["fetch"] == [
+        (projects / "local_ep", str(tmp_path / "gon_pitou_full.mp4"), None, None)
+    ]
+    assert captured["extract"][0][2]["section_start_sec"] == 0.0
+
+
+def test_cli_from_video_local_director_flag_forces_local_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    monkeypatch.setattr(
+        cli,
+        "get_settings",
+        lambda: make_settings(projects_dir=projects, gemini_api_key="k"),
+    )
+    monkeypatch.setattr(
+        cli,
+        "plan_from_video_gemini",
+        lambda *args, **kwargs: pytest.fail("Gemini must not run with --local-director"),
+    )
+    monkeypatch.setattr(
+        cli,
+        "fetch_source_video",
+        lambda project_dir, source, *, start=None, end=None: project_dir
+        / "00_source"
+        / "source.mp4",
+    )
+    monkeypatch.setattr(
+        cli, "segment_source_video", lambda project_dir, **kwargs: _planned_segments(_plan())[:4]
+    )
+    monkeypatch.setattr(
+        cli, "generate_v2v_manifest", lambda *args, **kwargs: _manifest_stub()
+    )
+    result = CliRunner().invoke(
+        cli.app,
+        ["from-video", "/videos/source.mp4", "--idea", "Pain returns", "--local-director"],
+    )
+    assert result.exit_code == 0, result.output
+    manifest = json.loads(
+        (projects / "pain_returns" / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest["v2v_mode"] is True
+
+
+def test_cli_from_video_without_key_requires_idea(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    monkeypatch.setattr(cli, "get_settings", lambda: make_settings(projects_dir=projects))
+    result = CliRunner().invoke(cli.app, ["from-video", "/videos/source.mp4"])
+    assert result.exit_code == 1
+    assert "--idea is required" in result.output
+
+
+def test_cli_from_video_gemini_error_exits_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    monkeypatch.setattr(
+        cli,
+        "get_settings",
+        lambda: make_settings(projects_dir=projects, gemini_api_key="k"),
+    )
+
+    def broken_plan(*args: Any, **kwargs: Any) -> GeminiVideoPlan:
+        msg = "Gemini video analysis failed: 429 quota"
+        raise GeminiDirectorError(msg)
+
+    monkeypatch.setattr(cli, "plan_from_video_gemini", broken_plan)
+    result = CliRunner().invoke(
+        cli.app, ["from-video", "https://youtu.be/abc", "--idea", "Gon vs Pitou"]
+    )
+    assert result.exit_code == 1
+    assert "Gemini director failed" in result.output
+
+
+def test_cli_from_video_gemini_rejects_existing_project_before_planning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+
+    projects = tmp_path / "projects"
+    existing = projects / "gon_ep"
+    existing.mkdir(parents=True)
+    (existing / "manifest.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(
+        cli,
+        "get_settings",
+        lambda: make_settings(projects_dir=projects, gemini_api_key="k"),
+    )
+    monkeypatch.setattr(
+        cli,
+        "plan_from_video_gemini",
+        lambda *args, **kwargs: pytest.fail("planning must not run on an existing project"),
+    )
+    result = CliRunner().invoke(
+        cli.app, ["from-video", "https://youtu.be/abc", "--slug", "gon_ep", "--idea", "x"]
+    )
+    assert result.exit_code == 1
+    assert "already exists" in result.output
+
+
+# ---------------------------------------------------------------------------
+# MCP create_from_video: Gemini route + fallback
+# ---------------------------------------------------------------------------
+
+
+def _wire_mcp_gemini(
+    monkeypatch: pytest.MonkeyPatch, projects: Path, plan: GeminiVideoPlan
+) -> dict[str, Any]:
+    captured: dict[str, Any] = {"plan_calls": [], "fetch": [], "extract": []}
+    monkeypatch.setattr(
+        mcp_server,
+        "get_settings",
+        lambda: make_settings(projects_dir=projects, gemini_api_key="k"),
+    )
+
+    def fake_plan(source: str, **kwargs: Any) -> GeminiVideoPlan:
+        captured["plan_calls"].append((source, kwargs))
+        return plan
+
+    def fake_fetch(project_dir: Path, source: str, *, start=None, end=None) -> Path:
+        captured["fetch"].append((project_dir, source, start, end))
+        return project_dir / "00_source" / "source.mp4"
+
+    def fake_extract(project_dir: Path, scenes: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        captured["extract"].append((project_dir, len(scenes), kwargs))
+        return _planned_segments(plan)
+
+    monkeypatch.setattr(mcp_server, "plan_from_video_gemini", fake_plan)
+    monkeypatch.setattr(mcp_server, "fetch_source_video", fake_fetch)
+    monkeypatch.setattr(mcp_server, "extract_planned_segments", fake_extract)
+    return captured
+
+
+def test_mcp_create_from_video_auto_gemini_when_key_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    plan = _plan()
+    captured = _wire_mcp_gemini(monkeypatch, projects, plan)
+    result = mcp_server.create_from_video("https://youtu.be/abc")
+    assert result["director"] == "gemini"
+    assert result["project_id"] == "gon_vs_pitou"
+    assert result["v2v_mode"] is True
+    assert result["segment_count"] == 8
+    assert result["scene_count"] == 8
+    # No idea given: Gemini inferred everything; the plan proposed the slug.
+    assert captured["plan_calls"][0][1]["idea"] == ""
+    assert captured["fetch"][0][2:] == ("01:00", "02:20")
+    assert captured["extract"][0][2]["section_start_sec"] == 60.0
+    manifest = json.loads(
+        (projects / "gon_vs_pitou" / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest["anime_series"] == "Hunter x Hunter 2011"
+
+
+def test_mcp_create_from_video_use_gemini_false_forces_local(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    monkeypatch.setattr(
+        mcp_server,
+        "get_settings",
+        lambda: make_settings(projects_dir=projects, gemini_api_key="k"),
+    )
+    monkeypatch.setattr(
+        mcp_server,
+        "plan_from_video_gemini",
+        lambda *args, **kwargs: pytest.fail("Gemini must not run with use_gemini=False"),
+    )
+    monkeypatch.setattr(
+        mcp_server,
+        "fetch_source_video",
+        lambda project_dir, source, *, start=None, end=None: project_dir
+        / "00_source"
+        / "source.mp4",
+    )
+    monkeypatch.setattr(
+        mcp_server,
+        "segment_source_video",
+        lambda project_dir, **kwargs: _planned_segments(_plan())[:4],
+    )
+    monkeypatch.setattr(
+        mcp_server, "generate_v2v_manifest", lambda *args, **kwargs: _manifest_stub()
+    )
+    result = mcp_server.create_from_video(
+        "/videos/source.mp4", "Pain returns", use_gemini=False
+    )
+    assert result["director"] == "local"
+    assert result["project_id"] == "pain_returns"
+
+
+def test_mcp_create_from_video_without_key_requires_idea(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    monkeypatch.setattr(mcp_server, "get_settings", lambda: make_settings(projects_dir=projects))
+    with pytest.raises(ValueError, match="idea is required"):
+        mcp_server.create_from_video("/videos/source.mp4")
+
+
+def test_mcp_create_from_video_use_gemini_true_without_key_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    monkeypatch.setattr(mcp_server, "get_settings", lambda: make_settings(projects_dir=projects))
+    monkeypatch.setattr(
+        mcp_server,
+        "plan_from_video_gemini",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            GeminiDirectorError("GEMINI_API_KEY is not set")
+        ),
+    )
+    with pytest.raises(GeminiDirectorError):
+        mcp_server.create_from_video("/videos/source.mp4", "idea", use_gemini=True)

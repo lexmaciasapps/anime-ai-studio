@@ -1204,15 +1204,20 @@ def _v2v_fallback_ref(project_dir: Path, slug: str) -> Path | None:
 def _v2v_series_context(project_dir: Path) -> str:
     """Short series-title keywords for the web reference search (v2v projects).
 
-    Derived from the manifest ``title`` (e.g. "Hunter x Hunter"), falling back
-    to the ``project_id`` slug with separators restored ("gon_vs_pitou" ->
-    "gon vs pitou"). The web-search step uses it so ambiguous character names
-    ("Kite") never search alone when the series is known.
+    Prefers the manifest ``anime_series`` (the canonical series name the Gemini
+    director observes in the source video), then the ``title`` (e.g. "Hunter x
+    Hunter"), falling back to the ``project_id`` slug with separators restored
+    ("gon_vs_pitou" -> "gon vs pitou"). The web-search step uses it so
+    ambiguous character names ("Kite") never search alone when the series is
+    known.
     """
     try:
         manifest = load_manifest(project_dir)
     except (OSError, ValueError):
         return ""
+    series = (manifest.anime_series or "").strip()
+    if series:
+        return series
     title = (manifest.title or "").strip()
     if title:
         return title

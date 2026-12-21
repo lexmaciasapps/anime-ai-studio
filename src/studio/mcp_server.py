@@ -26,9 +26,19 @@ from studio.director import (
     revise_scenes,
     scaffold_project_dir,
 )
+from studio.gemini_director import (
+    plan_from_video_gemini,
+    plan_to_manifest,
+    timestamp_to_sec,
+)
 from studio.refs import ensure_character_refs
-from studio.schemas import ProjectManifest, slug_from_idea
-from studio.v2v import SOURCE_SUBDIR, fetch_source_video, segment_source_video
+from studio.schemas import ProjectManifest, slug_from_idea, slugify_name
+from studio.v2v import (
+    SOURCE_SUBDIR,
+    extract_planned_segments,
+    fetch_source_video,
+    segment_source_video,
+)
 
 try:  # mcp < 2.0
     from mcp.server.fastmcp import FastMCP as _FastMCPServer
@@ -126,7 +136,7 @@ def create_episode(
 @server.tool()
 def create_from_video(
     source: str,
-    idea: str,
+    idea: str = "",
     slug: str | None = None,
     start: str | None = None,
     end: str | None = None,
@@ -137,29 +147,38 @@ def create_from_video(
     no_vision: bool = False,
     max_scenes: int = 14,
     script: str | None = None,
+    use_gemini: bool | None = None,
 ) -> dict:
     """Adapt an existing video into a new episode (Bloque 7: Wan VACE v2v).
 
     ``source``: local video path or http(s) URL (downloaded with yt-dlp).
-    ``idea``: creative brief for the live-action adaptation. ``slug``:
-    optional project folder slug (derived from the idea when omitted).
-    ``start``/``end``: optional source section bounds for URLs (e.g.
-    "00:01:30"). ``lang``: narration language (default "ja").
+    ``idea``: creative brief for the live-action adaptation — optional when
+    the Gemini director runs (it infers idea, section and scenes from the
+    video itself); required on the local route. ``slug``: optional project
+    folder slug (derived from the idea, or proposed by the Gemini plan, when
+    omitted). ``start``/``end``: optional source section bounds for URLs
+    (e.g. "00:01:30"). ``lang``: narration language (default "ja").
     ``subtitle_lang``: "en" or "es" subtitle language for "ja" reels.
     ``aspect``: "9:16" or "16:9". ``style``: "story" or "trailer".
-    ``no_vision``: skip the Bloque 8 VLM frame analysis (segments get no
-    ``visual_hint`` and the Director casts from the idea alone).
+    ``no_vision``: skip the Bloque 8 VLM frame analysis (local route only).
     ``max_scenes``: maximum number of scenes/segments to cut (default 14).
     ``script``: optional exact narration lines (one per line, in scene
-    order); the Director uses ONLY these lines instead of inventing dialogue
-    from the whisper transcript hints.
+    order); the Director uses ONLY these lines instead of inventing dialogue.
+    ``use_gemini``: True forces the multimodal Gemini director, False forces
+    the local pipeline; None (default) auto-routes Gemini when
+    GEMINI_API_KEY is set.
 
-    Fetches the source into ``00_source/``, segments it into clean 16 fps
-    clips with whisper transcript hints, describes every representative frame
-    with the local VLM (Bloque 8 "Ojos del Director"), runs the v2v Director
-    (one scene per segment, ``v2v_mode=true``, ``visual_hint`` stamped as
-    ground truth) and scaffolds the project. Keyframes and clips then render
-    through ``render_episode`` (Qwen Edit + Wan VACE).
+    Gemini route: Gemini watches the FULL video (image + audio), infers the
+    most epic 55-90s section when no window is given, picks the iconic scenes
+    and their sharpest frames and writes the whole plan; only that section is
+    downloaded with yt-dlp and cut locally (:func:`extract_planned_segments`).
+    Local route: fetches the source into ``00_source/``, segments it into
+    clean 16 fps clips with whisper transcript hints, describes every
+    representative frame with the local VLM (Bloque 8 "Ojos del Director"),
+    runs the v2v Director (one scene per segment, ``v2v_mode=true``,
+    ``visual_hint`` stamped as ground truth) and scaffolds the project.
+    Keyframes and clips then render through ``render_episode`` (Qwen Edit +
+    Wan VACE).
     """
     if lang not in ("en", "es", "ja"):
         msg = "lang must be one of: en, es, ja"
@@ -174,31 +193,91 @@ def create_from_video(
         msg = "style must be one of: story, trailer"
         raise ValueError(msg)
     settings = get_settings()
-    project_slug = slug or slug_from_idea(idea)
+    if use_gemini is None:
+        use_gemini = bool((settings.gemini_api_key or "").strip())
+    if not use_gemini and not idea.strip():
+        msg = (
+            "idea is required on the local Director route — the local pipeline "
+            "needs a creative brief. Set GEMINI_API_KEY for the video-native "
+            "Gemini director (it infers the idea from the video itself), or "
+            "pass idea."
+        )
+        raise ValueError(msg)
+
+    plan = None
+    if use_gemini:
+        plan = plan_from_video_gemini(
+            source,
+            idea=idea,
+            language=lang,
+            subtitle_language=subtitle_lang,
+            style_mode=style,
+            aspect_ratio=aspect,
+            max_scenes=max_scenes,
+            start=start,
+            end=end,
+            script=script,
+        )
+    # The plan may propose the slug (no slug and no idea): the folder slug
+    # wins over the LLM suggestion, same as every other route.
+    project_slug = (
+        slug or (slugify_name(plan.project_id) if plan else "") or slug_from_idea(idea)
+    )
     project_dir = settings.projects_dir / project_slug
     if (project_dir / "manifest.json").exists():
         msg = f"project already exists: {project_dir} — pick another slug"
         raise ValueError(msg)
     (project_dir / SOURCE_SUBDIR).mkdir(parents=True, exist_ok=True)
-    fetch_source_video(project_dir, source, start=start, end=end)
-    segments = segment_source_video(
-        project_dir,
-        aspect_ratio=aspect,
-        describe_visuals=not no_vision,
-        max_segments=max_scenes,
-        vision_context=idea,
-    )
-    manifest = generate_v2v_manifest(
-        idea,
-        segments,
-        language=lang,
-        slug=project_slug,
-        source_video_path=f"{SOURCE_SUBDIR}/source.mp4",
-        style_mode=style,
-        aspect_ratio=aspect,
-        subtitle_language=subtitle_lang,
-        script=script,
-    )
+    is_url = source.strip().lower().startswith(("http://", "https://"))
+    if plan is not None:
+        if is_url:
+            # Gemini streamed the FULL video: download ONLY the planned
+            # section (the caller's window wins when given).
+            fetch_start = start or plan.section_start
+            fetch_end = end or plan.section_end
+            section_start_sec = timestamp_to_sec(start or plan.section_start)
+        else:
+            # Local file: the copy on disk IS the whole file, so the plan's
+            # timestamps are already clip-relative.
+            fetch_start = fetch_end = None
+            section_start_sec = 0.0
+        fetch_source_video(project_dir, source, start=fetch_start, end=fetch_end)
+        segments = extract_planned_segments(
+            project_dir,
+            plan.scenes,
+            section_start_sec=section_start_sec,
+            aspect_ratio=aspect,
+        )
+        manifest = plan_to_manifest(
+            plan,
+            segments,
+            project_slug=project_slug,
+            language=lang,
+            aspect_ratio=aspect,
+            style_mode=style,
+            subtitle_language=subtitle_lang,
+            source_video_path=f"{SOURCE_SUBDIR}/source.mp4",
+        )
+    else:
+        fetch_source_video(project_dir, source, start=start, end=end)
+        segments = segment_source_video(
+            project_dir,
+            aspect_ratio=aspect,
+            describe_visuals=not no_vision,
+            max_segments=max_scenes,
+            vision_context=idea,
+        )
+        manifest = generate_v2v_manifest(
+            idea,
+            segments,
+            language=lang,
+            slug=project_slug,
+            source_video_path=f"{SOURCE_SUBDIR}/source.mp4",
+            style_mode=style,
+            aspect_ratio=aspect,
+            subtitle_language=subtitle_lang,
+            script=script,
+        )
     # The folder was pre-created for the source assets: force the slug.
     manifest.project_id = project_slug
     manifest = ProjectManifest.model_validate(manifest.model_dump(mode="json"))
@@ -210,6 +289,7 @@ def create_from_video(
         "scene_count": len(manifest.scenes),
         "segment_count": len(segments),
         "v2v_mode": manifest.v2v_mode,
+        "director": "gemini" if plan is not None else "local",
     }
 
 
