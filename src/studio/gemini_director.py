@@ -12,7 +12,9 @@ section is then downloaded with ``yt-dlp`` and cut locally
 stages (Qwen Edit keyframes, Wan VACE clips, TTS, assembly) are untouched.
 
 The plan contracts (:class:`GeminiVideoPlan`, :class:`GeminiPlannedScene`) are
-Pydantic models fed to the SDK as ``response_schema``; the mechanical fields
+Pydantic models whose JSON schema (sanitized for the Developer API by
+:func:`_plan_json_schema`) is fed to the SDK as ``response_schema``; the
+mechanical fields
 (real durations, on-disk paths, ``v2v_mode``) are stamped afterwards by
 :func:`plan_to_manifest` exactly like the local Director's finalizer, so the
 manifest can never drift from the cuts on disk.
@@ -514,6 +516,84 @@ def _generate_plan(
     )
 
 
+#: JSON-schema keys google-genai's ``types.Schema`` accepts on the Gemini
+#: Developer API. Pydantic v2 also emits ``additionalProperties`` (on every
+#: object and as a sub-schema for ``dict[str, str]``) and ``exclusiveMinimum``
+#: / ``exclusiveMaximum`` (for ``Field(gt=...)`` bounds), but ``t_schema``
+#: rejects those client-side outside Vertex/Enterprise mode, so only the
+#: whitelisted keys survive. ``$defs``/``$ref`` stay because the SDK inlines
+#: them; every stripped bound is still enforced client-side by
+#: ``GeminiVideoPlan.model_validate`` on the returned plan.
+_SCHEMA_KEYS_KEPT = frozenset(
+    {
+        "$defs",
+        "$ref",
+        "type",
+        "format",
+        "title",
+        "description",
+        "default",
+        "enum",
+        "example",
+        "items",
+        "properties",
+        "required",
+        "nullable",
+        "anyOf",
+        "any_of",
+        "propertyOrdering",
+        "property_ordering",
+        "minimum",
+        "maximum",
+        "minLength",
+        "maxLength",
+        "minItems",
+        "maxItems",
+        "minProperties",
+        "maxProperties",
+        "pattern",
+    }
+)
+
+
+def _sanitize_schema(node: Any) -> Any:
+    """Prune a JSON-schema node in place to Developer-API-safe keys.
+
+    ``properties``/``$defs`` map names to sub-schemas and ``items``/``anyOf``
+    hold sub-schemas directly; those get the same treatment while their own
+    keys (property/definition names) stay untouched.
+    """
+    if not isinstance(node, dict):
+        return node
+    for key in list(node):
+        if key not in _SCHEMA_KEYS_KEPT:
+            del node[key]
+    for key in ("properties", "$defs"):
+        mapping = node.get(key)
+        if isinstance(mapping, dict):
+            for sub in mapping.values():
+                _sanitize_schema(sub)
+    for key in ("items", "anyOf", "any_of"):
+        sub = node.get(key)
+        if isinstance(sub, dict):
+            _sanitize_schema(sub)
+        elif isinstance(sub, list):
+            for entry in sub:
+                _sanitize_schema(entry)
+    return node
+
+
+def _plan_json_schema() -> dict[str, Any]:
+    """GeminiVideoPlan JSON schema, Developer-API-safe.
+
+    ``GeminiVideoPlan.model_json_schema()`` carries Pydantic extras the Gemini
+    Developer API rejects (``additionalProperties``, ``exclusiveMinimum``, ...);
+    whitelisting the supported keys keeps structured output working while the
+    Pydantic models stay the source of truth for validation.
+    """
+    return _sanitize_schema(GeminiVideoPlan.model_json_schema())
+
+
 def plan_from_video_gemini(
     source: str,
     *,
@@ -582,7 +662,7 @@ def plan_from_video_gemini(
     config = types.GenerateContentConfig(
         system_instruction=GEMINI_SYSTEM_PROMPT,
         response_mime_type="application/json",
-        response_schema=GeminiVideoPlan,
+        response_schema=_plan_json_schema(),
         temperature=1.0,  # Google-recommended sampling for Gemini 3+
     )
     if client is None:

@@ -31,6 +31,7 @@ from studio.gemini_director import (
     GeminiDirectorError,
     GeminiPlannedScene,
     GeminiVideoPlan,
+    _plan_json_schema,
     plan_from_video_gemini,
     plan_to_manifest,
     timestamp_to_sec,
@@ -530,6 +531,29 @@ def test_plan_to_manifest_stamps_mechanical_fields() -> None:
     assert manifest.characters == ["Gon Freecss", "Pitou"]
     # The schema normalizes hashtags (adds '#' when missing) on stamping.
     assert manifest.hashtags == ["#hxh", "#gon", "#anime"]
+
+
+def test_plan_json_schema_is_developer_api_safe() -> None:
+    """The first real run died with "additionalProperties is only supported in
+    Gemini Enterprise Agent Platform mode": google-genai's ``t_schema`` rejects
+    Pydantic v2 extras (``additionalProperties``, ``exclusiveMinimum``, ...)
+    client-side outside Vertex mode. Pin the wire schema against that failure
+    and against losing client-side enforcement."""
+    from google.genai import _transformers
+
+    class _DeveloperApiClient:
+        vertexai = False
+
+    schema = _plan_json_schema()
+    raw = json.dumps(schema)
+    for unsupported in ("additionalProperties", "exclusiveMinimum", "exclusiveMaximum"):
+        assert unsupported not in raw
+    # The SDK must accept the sanitized schema in Developer API mode.
+    assert _transformers.t_schema(_DeveloperApiClient(), schema) is not None
+    # The Pydantic models stay the source of truth: bounds stripped from the
+    # wire schema are still enforced client-side on the returned plan.
+    with pytest.raises(ValidationError):
+        GeminiVideoPlan.model_validate({**_plan_dict(8), "title": "x"})
 
 
 def test_plan_to_manifest_slugifies_character_profile_keys() -> None:
