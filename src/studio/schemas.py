@@ -300,6 +300,25 @@ class ProjectManifest(BaseModel):
             "from (e.g. '00_source/source.mp4'); None on text-to-video projects."
         ),
     )
+    source_section_start: str | None = Field(
+        default=None,
+        description=(
+            "Start of the source section this episode adapts, as the Gemini "
+            "director reported it in video time ('MM:SS' or 'HH:MM:SS'); the "
+            "plan is ephemeral, so the manifest keeps the window observable. "
+            "None on text-to-video projects and on manifests written before "
+            "this field existed."
+        ),
+    )
+    source_section_end: str | None = Field(
+        default=None,
+        description=(
+            "End of the source section this episode adapts, as the Gemini "
+            "director reported it in video time ('MM:SS' or 'HH:MM:SS'); None "
+            "on text-to-video projects and on manifests written before this "
+            "field existed."
+        ),
+    )
     v2v_mode: bool = Field(
         default=False,
         description=(

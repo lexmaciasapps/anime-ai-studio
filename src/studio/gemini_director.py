@@ -345,6 +345,12 @@ object.
 
 # MANIFEST FIELDS (STUDIO CONTRACT)
 - image_prompt and motion_prompt are ALWAYS in English.
+- AUDIENCE METADATA LANGUAGE: title, hook_text_overlay, caption, hashtags,
+  cta_comment_question and subtitle_text are read by the AUDIENCE, never by
+  the render pipeline: whenever a subtitle language is requested, write ALL
+  of them in that language (ja narration + "es" -> NATURAL SPANISH audience
+  metadata; "en" -> English). Defaulting audience metadata to English while
+  a subtitle language was requested is a contract violation.
 - title: 3-120 characters. hook_text_overlay: max 8 words. caption: 5-300
   characters. hashtags: 3-6 tags.
 - narration_text: max 220 characters per scene; empty for pure visual/SFX
@@ -418,6 +424,15 @@ def _build_user_prompt(
             lines.append(
                 f"subtitle_text: for every spoken scene write the natural "
                 f"{subtitle_language} translation of the narration line."
+            )
+            audience_language = {"es": "Spanish", "en": "English"}.get(
+                subtitle_language, subtitle_language
+            )
+            lines.append(
+                f"Audience metadata language: title, hook_text_overlay, "
+                f"caption, hashtags, cta_comment_question and subtitle_text "
+                f"are read by the audience — write ALL of them in natural "
+                f"{audience_language}, never in English by default."
             )
         else:
             lines.append("subtitle_text: null on every scene.")
@@ -792,6 +807,10 @@ def plan_to_manifest(
         "v2v_mode": True,
         "target_duration_sec": round(sum(scene["duration_sec"] for scene in stamped), 1),
         "source_video_path": source_video_path,
+        # The plan is ephemeral: persist the exact source window Gemini
+        # selected so the section stays observable in the manifest.
+        "source_section_start": plan.section_start,
+        "source_section_end": plan.section_end,
         "scenes": stamped,
     }
     return ProjectManifest.model_validate(data)

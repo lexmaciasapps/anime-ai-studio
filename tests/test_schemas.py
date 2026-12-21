@@ -91,6 +91,24 @@ def test_hashtags_normalized_with_hash() -> None:
     assert manifest.hashtags == ["#darkfantasy", "#liveaction", "#aigc"]
 
 
+def test_source_section_window_defaults_to_none() -> None:
+    """Manifests written before the field existed load unchanged."""
+    manifest = ProjectManifest.model_validate(make_manifest())
+    assert manifest.source_section_start is None
+    assert manifest.source_section_end is None
+
+
+def test_source_section_window_roundtrips_through_json() -> None:
+    manifest = ProjectManifest.model_validate(
+        make_manifest(source_section_start="01:00", source_section_end="02:20")
+    )
+    assert manifest.source_section_start == "01:00"
+    assert manifest.source_section_end == "02:20"
+    reloaded = ProjectManifest.model_validate_json(manifest.model_dump_json())
+    assert reloaded.source_section_start == "01:00"
+    assert reloaded.source_section_end == "02:20"
+
+
 def test_extract_json_strips_think_block() -> None:
     raw = "<think>Let me plan this reel scene by scene...</think>\n" + json.dumps(make_manifest())
     assert json.loads(_extract_json(raw))["project_id"] == "knight_reel"

@@ -31,6 +31,7 @@ from studio.gemini_director import (
     GeminiDirectorError,
     GeminiPlannedScene,
     GeminiVideoPlan,
+    _build_user_prompt,
     _plan_json_schema,
     plan_from_video_gemini,
     plan_to_manifest,
@@ -48,6 +49,22 @@ def make_settings(**overrides: Any) -> Settings:
     values: dict[str, Any] = {"_env_file": None}
     values.update(overrides)
     return Settings(**values)
+
+
+# ---------------------------------------------------------------------------
+# Configuration defaults
+# ---------------------------------------------------------------------------
+
+
+def test_default_gemini_model_is_the_stable_video_model() -> None:
+    """gemini-3.7-flash answered the video path stably in the gon_vs_pitou
+    live run; gemini-3.8-flash sustained 503s under demand."""
+    assert make_settings().gemini_model == "gemini-3.7-flash"
+
+
+def test_env_example_ships_the_stable_default_model() -> None:
+    env_example = Path(__file__).resolve().parents[1] / ".env.example"
+    assert 'GEMINI_MODEL="gemini-3.7-flash"' in env_example.read_text(encoding="utf-8")
 
 
 def _scene_payload(index: int) -> dict[str, Any]:
@@ -278,6 +295,12 @@ def test_system_prompt_pins_hard_rules_and_section_selection() -> None:
         assert needle in GEMINI_SYSTEM_PROMPT, needle
 
 
+def test_system_prompt_pins_audience_metadata_language_rule() -> None:
+    """The live ja/es run wrote English audience metadata; the static rule
+    must forbid defaulting it to English when a subtitle language is set."""
+    assert "AUDIENCE METADATA LANGUAGE" in GEMINI_SYSTEM_PROMPT
+
+
 # ---------------------------------------------------------------------------
 # plan_from_video_gemini: guards
 # ---------------------------------------------------------------------------
@@ -358,6 +381,29 @@ def test_plan_youtube_user_prompt_pins_window_and_script_lock() -> None:
     assert "SCRIPT LOCK" in prompt
     assert "1. line one" in prompt
     assert "ABSOLUTE video time" in prompt
+
+
+def test_user_prompt_pins_audience_metadata_language_for_subtitled_ja() -> None:
+    """The per-run prompt must name the audience metadata language explicitly
+    (ja + es -> Spanish, ja + en -> English), not leave it to the model."""
+    base: dict[str, Any] = {
+        "idea": "",
+        "language": "ja",
+        "style_mode": "trailer",
+        "aspect_ratio": "9:16",
+        "max_scenes": 12,
+        "start": None,
+        "end": None,
+        "script": None,
+        "is_url": True,
+    }
+    es_prompt = _build_user_prompt(subtitle_language="es", **base)
+    assert "Audience metadata language" in es_prompt
+    assert "natural Spanish" in es_prompt
+    assert "title, hook_text_overlay, caption, hashtags, cta_comment_question" in es_prompt
+
+    en_prompt = _build_user_prompt(subtitle_language="en", **base)
+    assert "natural English" in en_prompt
 
 
 def test_plan_retries_transient_400_and_503(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -531,6 +577,24 @@ def test_plan_to_manifest_stamps_mechanical_fields() -> None:
     assert manifest.characters == ["Gon Freecss", "Pitou"]
     # The schema normalizes hashtags (adds '#' when missing) on stamping.
     assert manifest.hashtags == ["#hxh", "#gon", "#anime"]
+
+
+def test_plan_to_manifest_persists_source_section_window() -> None:
+    """The Gemini plan is ephemeral: the exact source window it selected must
+    stay observable in the manifest (source_section_start/end)."""
+    plan = _plan()
+    manifest = plan_to_manifest(
+        plan,
+        _planned_segments(plan),
+        project_slug="gon_vs_pitou_final",
+        language="ja",
+        aspect_ratio="9:16",
+        style_mode="trailer",
+        subtitle_language="es",
+        source_video_path="00_source/source.mp4",
+    )
+    assert manifest.source_section_start == "01:00"
+    assert manifest.source_section_end == "02:20"
 
 
 def test_plan_json_schema_is_developer_api_safe() -> None:
