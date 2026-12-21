@@ -532,6 +532,25 @@ def test_plan_to_manifest_stamps_mechanical_fields() -> None:
     assert manifest.hashtags == ["#hxh", "#gon", "#anime"]
 
 
+def test_plan_to_manifest_slugifies_character_profile_keys() -> None:
+    """comfy.cast_characters looks profiles up BY SLUG: 'Adult Gon' must land
+    as 'adult_gon' even when Gemini returns display names with spaces/case."""
+    plan = _plan(character_profiles={"Adult Gon": "mature man, long blond hair"})
+    manifest = plan_to_manifest(
+        plan,
+        _planned_segments(plan),
+        project_slug="x",
+        language="ja",
+        aspect_ratio="9:16",
+        style_mode="story",
+        subtitle_language=None,
+        source_video_path="00_source/source.mp4",
+    )
+    assert "adult_gon" in manifest.character_profiles
+    assert "Adult Gon" not in manifest.character_profiles
+    assert manifest.character_profiles["adult_gon"] == "mature man, long blond hair"
+
+
 def test_plan_to_manifest_rejects_scene_count_mismatch() -> None:
     plan = _plan()
     with pytest.raises(ValueError, match="one scene per segment"):

@@ -36,6 +36,7 @@ from studio.schemas import (
     DEFAULT_NEGATIVE_PROMPT,
     CameraMovement,
     ProjectManifest,
+    slugify_name,
 )
 
 #: Source strings that go through the YouTube ``file_uri`` route.
@@ -703,7 +704,11 @@ def plan_to_manifest(
         "cta_comment_question": plan.cta_comment_question,
         "voice_instruct": plan.voice_instruct,
         "characters": plan.characters,
-        "character_profiles": plan.character_profiles,
+        # comfy.cast_characters looks profiles up BY SLUG: normalize the keys
+        # so "Adult Gon" still matches the "adult_gon" scene reference.
+        "character_profiles": {
+            slugify_name(k): v for k, v in plan.character_profiles.items()
+        },
         "v2v_mode": True,
         "target_duration_sec": round(sum(scene["duration_sec"] for scene in stamped), 1),
         "source_video_path": source_video_path,
