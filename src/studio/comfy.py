@@ -164,6 +164,19 @@ MULTI_ANGLE_CASTING_PREFIX = (
     "shading such as the deep tear-trough creases under the eyes. "
 )
 
+# v2v overlay-erase clause: v2v casting references are frames of the SOURCE
+# VIDEO, which carry the episode's burned-in subtitles/captions (gon_vs_pitou_
+# v4: "Tenía razón..." landed on Neferpitou's chest portrait because
+# CASTING_PROMPT says "without adding, altering, or erasing anything" and
+# never asked for the subtitles to be removed). Appended by
+# :func:`_casting_prompt` ONLY for v2v projects, where the reference is a
+# video frame; CASTING_PROMPT itself stays verbatim-neutral for every other
+# reference source (web references, settei sheets, manual photos).
+_OVERLAY_ERASE_CLAUSE = (
+    " Remove and cleanly erase any burned-in subtitle text, captions, or "
+    "watermarks at the bottom."
+)
+
 
 @dataclass(frozen=True)
 class CastResult:
@@ -1053,15 +1066,22 @@ def _is_settei_sheet(path: Path) -> bool:
     return path.stem.endswith("_settei")
 
 
-def _casting_prompt(refs: list[Path], profile: str = "") -> str:
+def _casting_prompt(
+    refs: list[Path], profile: str = "", *, erase_overlays: bool = False
+) -> str:
     """Compose the casting prompt for the discovered references.
 
     Settei sheet first -> turnaround cross-reference prefix; 2-3 photos ->
     multi-angle triangulation prefix; a single photo -> the plain universal
     casting prompt. A non-empty profile is appended as the ``Character
-    fidelity anchor`` in every case.
+    fidelity anchor`` in every case. ``erase_overlays`` (v2v projects, where
+    the reference is a source-video frame carrying burned-in subtitles)
+    appends :data:`_OVERLAY_ERASE_CLAUSE` right after the base prompt, before
+    any prefix or fidelity anchor.
     """
     prompt = CASTING_PROMPT
+    if erase_overlays:
+        prompt = f"{prompt}{_OVERLAY_ERASE_CLAUSE}"
     if refs and _is_settei_sheet(refs[0]):
         prompt = f"{SETTEI_CASTING_PREFIX}{prompt}"
     elif len(refs) >= 2:
@@ -1199,6 +1219,20 @@ def _v2v_series_context(project_dir: Path) -> str:
     return manifest.project_id.replace("_", " ").strip()
 
 
+def _project_v2v_mode(project_dir: Path) -> bool:
+    """True when the project manifest declares ``v2v_mode`` (unreadable -> False).
+
+    Drives the casting overlay-erase clause: a v2v reference is a frame of the
+    source video (burned-in subtitles), while every other reference source
+    (web images, settei sheets, manual photos) keeps the plain neutral
+    casting prompt.
+    """
+    try:
+        return load_manifest(project_dir).v2v_mode
+    except (OSError, ValueError):
+        return False
+
+
 def cast_characters(
     project_dir: Path,
     characters: list[str],
@@ -1239,6 +1273,10 @@ def cast_characters(
     owns_client = client is None
     client = client or default_client()
     client_id = uuid.uuid4().hex
+    # v2v references are source-video frames: burned-in subtitles must be
+    # erased from the portrait (see _OVERLAY_ERASE_CLAUSE). Computed once:
+    # the manifest cannot change mid-cast.
+    erase_overlays = _project_v2v_mode(project_dir)
     results: list[CastResult] = []
     try:
         for name in characters:
@@ -1307,7 +1345,11 @@ def cast_characters(
                     )
                 )
                 continue
-            prompt = _casting_prompt(refs, (character_profiles or {}).get(slug, ""))
+            prompt = _casting_prompt(
+                refs,
+                (character_profiles or {}).get(slug, ""),
+                erase_overlays=erase_overlays,
+            )
             # Settei case: the sheet is picture 1 and at most one extra face
             # close-up joins as picture 2. Multi-angle case: every numbered
             # photo (2-3) is uploaded; patch_qwen_edit_workflow clones the

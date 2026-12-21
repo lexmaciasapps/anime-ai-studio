@@ -350,6 +350,31 @@ def test_segment_source_video_stores_visual_hints(
 ) -> None:
     project = _make_project(tmp_path)
     _segmentation_mocks(monkeypatch, cuts=[2.5, 5.0, 7.5])
+
+    # Deterministic frame winners: every segment's kept frame sits at 40% of
+    # the segment, so the source timestamps are start + 0.4 * length.
+    def fake_export_frame(video: Path, dest: Path, length: float) -> float:
+        dest.write_bytes(b"frame")
+        return 0.4
+
+    monkeypatch.setattr(v2v, "_export_frame", fake_export_frame)
+
+    timestamps: list[float] = []
+    temp_dirs: list[Path] = []
+
+    def fake_full_frames(
+        source: Path,
+        ts: list[float],
+        dest_dir: Path,
+        *,
+        fallback_paths: list[Path] | None = None,
+    ) -> list[Path]:
+        timestamps.extend(ts)
+        temp_dirs.append(dest_dir)
+        return [dest_dir / f"full_{index:02d}.png" for index in range(len(ts))]
+
+    monkeypatch.setattr(v2v, "_export_full_frames_for_vlm", fake_full_frames)
+
     seen: list[list[Path]] = []
     contexts: list[str] = []
 
@@ -366,12 +391,24 @@ def test_segment_source_video_stores_visual_hints(
     segments = v2v.segment_source_video(project, settings=make_settings())
 
     assert len(seen) == 1
+    # The VLM sees the UNCROPPED full-aspect frames, never the 9:16 crops on
+    # disk (gon_vs_pitou_v4: the crops hid Kite's head and Adult Gon's body).
     assert [p.name for p in seen[0]] == [
-        "frame_01.png",
-        "frame_02.png",
-        "frame_03.png",
-        "frame_04.png",
+        "full_00.png",
+        "full_01.png",
+        "full_02.png",
+        "full_03.png",
     ]
+    # Each full frame is the winning moment's SOURCE timestamp: the four
+    # segments are (0,2.5),(2.5,5),(5,7.5),(7.5,10) at the 0.4 ratio.
+    assert timestamps == [1.0, 3.5, 6.0, 8.5]
+    # The cropped frames Qwen Edit consumes stay on disk, untouched.
+    assert [
+        (project / "00_source" / f"frame_{i:02d}.png").read_bytes()
+        for i in range(1, 5)
+    ] == [b"frame"] * 4
+    # The temporary full-frame directory is deleted once describe_frames ends.
+    assert temp_dirs and not temp_dirs[0].exists()
     assert segments[0]["visual_hint"] == "young boy in the rain"
     assert "visual_hint" not in segments[1]
     assert segments[2]["visual_hint"] == "faceless shadow specter"
@@ -390,6 +427,13 @@ def test_segment_source_video_passes_vision_context_to_describe_frames(
     the Director's continuity brief conditions every frame description."""
     project = _make_project(tmp_path)
     _segmentation_mocks(monkeypatch, cuts=[2.5, 5.0, 7.5])
+    monkeypatch.setattr(
+        v2v,
+        "_export_full_frames_for_vlm",
+        lambda source, ts, dest_dir, *, fallback_paths=None: [
+            Path(dest_dir) / f"full_{index:02d}.png" for index in range(len(ts))
+        ],
+    )
     contexts: list[str] = []
 
     def fake_describe(
@@ -1460,6 +1504,62 @@ def test_v2v_scene_has_people_reads_the_block8_hint() -> None:
     # Empty hint (vision disabled / --no-vision): treated as empty shot.
     assert vision.v2v_scene_has_people(_extras_scene()) is False
     assert vision.v2v_scene_has_people(_extras_scene(visual_hint="")) is False
+
+
+def test_vlm_people_count_reads_singular_person() -> None:
+    """The count regex accepts the SINGULAR "person" too.
+
+    gon_vs_pitou_v4: the back-view and torso-only hints came back as
+    "1 person visible", which the old ``people?``-only pattern missed (it
+    matches "people"/"peopl", never "person"). The count silently fell
+    through to the zero-marker fallback, where a singular "0 person visible"
+    wrongly defaulted to "has people" (no marker matches it either)."""
+    assert (
+        vision._VLM_PEOPLE_COUNT_RE.search("1 person visible: back of a head")
+        is not None
+    )
+    # Singular counts decide directly, both polarities.
+    assert (
+        vision.v2v_scene_has_people(
+            _extras_scene(visual_hint="1 person visible: torso-only, face not visible")
+        )
+        is True
+    )
+    assert (
+        vision.v2v_scene_has_people(_extras_scene(visual_hint="0 person visible"))
+        is False
+    )
+    # Plural keeps working (no regression on the canonical forms).
+    assert (
+        vision.v2v_scene_has_people(
+            _extras_scene(visual_hint="2 people visible: two fighters facing off")
+        )
+        is True
+    )
+    assert (
+        vision.v2v_scene_has_people(_extras_scene(visual_hint="0 people visible"))
+        is False
+    )
+
+
+def test_vision_prompt_counts_any_humanoid_body_part() -> None:
+    """gon_vs_pitou_v4: the VLM saw Kite's bare back and Adult Gon's shadowed
+    torso, found no normal face, and answered "0 people visible" — sending
+    both characters to the concrete-texture branch. The prompt must count ANY
+    visible human or humanoid body part as one person, noting the face
+    visibility separately, and reserve "0 people visible" for literally empty
+    frames."""
+    prompt = vision.VISION_PROMPT
+    assert "IMPORTANT COUNTING RULE" in prompt
+    assert (
+        "ALWAYS counts as '1 person visible' (note 'face not visible', "
+        "'back view', 'torso-only', or 'faceless silhouette')" in prompt
+    )
+    assert (
+        "ONLY write '0 people visible' when there is literally NO body, "
+        "NO limb, NO humanoid silhouette, and NO eyes anywhere in the frame"
+        in prompt
+    )
 
 
 def test_audit_scene_context_extras_vs_empty_shot() -> None:

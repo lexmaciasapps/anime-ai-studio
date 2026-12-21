@@ -1075,6 +1075,114 @@ def test_export_frame_raises_when_ffmpeg_writes_no_file(
     assert not dest.exists()
 
 
+def test_export_frame_returns_winning_candidate_ratio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # _export_frame reports WHICH of the four candidates won (20/40/60/80% of
+    # the segment) so segment_source_video can map the kept frame back to its
+    # SOURCE timestamp and the Bloque 8 VLM pass can re-extract that exact
+    # moment UNCROPPED (gon_vs_pitou_v4: the cropped on-disk frames hid
+    # Kite's head and Adult Gon's body from the vision pass).
+    def fake_run_tool(command: list[str], what: str) -> str:
+        Path(command[-1]).write_bytes(b"frame")
+        return ""
+
+    def fake_score(path: Path) -> tuple[float, float]:
+        # candidate_1 is the sharpest visible frame -> the 40% candidate wins.
+        if path.name == "candidate_1.png":
+            return (50.0, 128.0)
+        return (10.0, 128.0)
+
+    monkeypatch.setattr(v2v, "_run_tool", fake_run_tool)
+    monkeypatch.setattr(v2v, "_score_frame", fake_score)
+
+    dest = tmp_path / "frame_01.png"
+    ratio = v2v._export_frame(tmp_path / "seg_01.mp4", dest, 2.5)
+
+    assert ratio == v2v._FRAME_CANDIDATE_RATIOS[1]
+    assert ratio in v2v._FRAME_CANDIDATE_RATIOS
+    assert dest.read_bytes() == b"frame"
+
+
+def test_export_full_frames_for_vlm_extracts_uncropped_frames(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The VLM pass sees the FULL source aspect: no -vf crop filter may appear
+    # (the 9:16 center crop is exactly what hid Kite's head and Adult Gon's
+    # silhouette), and each frame lands at its winning timestamp in the
+    # caller's temporary directory.
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"x")
+    dest_dir = tmp_path / "vlm"
+    dest_dir.mkdir()
+    commands: list[list[str]] = []
+
+    def fake_run(command: list[str], **kwargs: Any) -> Any:
+        commands.append(list(command))
+        Path(command[-1]).write_bytes(b"full")
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr(v2v, "subprocess", SimpleNamespace(run=fake_run))
+
+    paths = v2v._export_full_frames_for_vlm(source, [1.0, 3.5], dest_dir)
+
+    assert [p.name for p in paths] == ["full_00.png", "full_01.png"]
+    assert all(p.read_bytes() == b"full" for p in paths)
+    assert all(p.parent == dest_dir for p in paths)
+    for command in commands:
+        assert command[0] == "ffmpeg"
+        assert "-vf" not in command  # UNCROPPED: never the project-aspect crop
+        assert command[command.index("-ss") + 1] in {"1.000", "3.500"}
+
+
+def test_export_full_frames_for_vlm_falls_back_to_cropped_frame(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # One unreadable timestamp must never abort segmentation: the cropped
+    # on-disk frame is the per-frame fallback.
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"x")
+    dest_dir = tmp_path / "vlm"
+    dest_dir.mkdir()
+    fallback = tmp_path / "frame_01.png"
+    fallback.write_bytes(b"cropped")
+
+    monkeypatch.setattr(
+        v2v,
+        "subprocess",
+        SimpleNamespace(
+            run=lambda command, **kwargs: SimpleNamespace(returncode=1, stderr="boom")
+        ),
+    )
+
+    paths = v2v._export_full_frames_for_vlm(
+        source, [1.0, 3.5], dest_dir, fallback_paths=[fallback, fallback]
+    )
+    assert paths == [fallback, fallback]
+
+
+def test_export_full_frames_for_vlm_fails_loudly_without_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # No fallback available and ffmpeg failed: a silent no-op here would ship
+    # a vision pass over missing frames, so the call fails loudly.
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"x")
+    dest_dir = tmp_path / "vlm"
+    dest_dir.mkdir()
+
+    monkeypatch.setattr(
+        v2v,
+        "subprocess",
+        SimpleNamespace(
+            run=lambda command, **kwargs: SimpleNamespace(returncode=1, stderr="boom")
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="full-frame VLM export failed"):
+        v2v._export_full_frames_for_vlm(source, [1.0], dest_dir)
+
+
 # ---------------------------------------------------------------------------
 # Bloque 7: Wan VACE workflow patching (against the REAL workflow JSON)
 # ---------------------------------------------------------------------------
@@ -1456,12 +1564,18 @@ def test_cast_characters_v2v_fallback_copies_first_available_scene_frame(
     # The normal casting route produced the live-action portrait.
     assert (refs_dir / "gon_freecss_real.png").is_file()
     # One upload: a single plain reference uses the universal CASTING_PROMPT
-    # (no settei/multi-angle prefixes, no LoadImage cloning).
+    # (no settei/multi-angle prefixes, no LoadImage cloning) plus the v2v
+    # overlay-erase clause — the reference is a source-video frame carrying
+    # burned-in subtitles (gon_vs_pitou_v4: "Tenía razón..." landed on
+    # Neferpitou's chest portrait).
     assert state["uploads"] == 1
     assert state["prompts"] == 1
     workflow = state["workflows"][0]
     positive, negative = comfy.qwen_text_encode_nodes(workflow)
-    assert workflow[positive]["inputs"]["prompt"] == comfy.CASTING_PROMPT
+    assert (
+        workflow[positive]["inputs"]["prompt"]
+        == comfy.CASTING_PROMPT + comfy._OVERLAY_ERASE_CLAUSE
+    )
     assert workflow[negative]["inputs"]["prompt"] == ""
 
 
@@ -1478,8 +1592,11 @@ def test_cast_characters_v2v_fallback_appends_profile_anchor(tmp_path: Path) -> 
     assert [result.status for result in results] == ["cast"]
     workflow = state["workflows"][0]
     positive, _ = comfy.qwen_text_encode_nodes(workflow)
+    # v2v casting appends the overlay-erase clause right after the base
+    # prompt, before the fidelity anchor.
     assert workflow[positive]["inputs"]["prompt"] == (
-        f"{comfy.CASTING_PROMPT} Character fidelity anchor: Spiky black hair, amber eyes."
+        f"{comfy.CASTING_PROMPT}{comfy._OVERLAY_ERASE_CLAUSE} "
+        "Character fidelity anchor: Spiky black hair, amber eyes."
     )
 
 

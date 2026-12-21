@@ -16,9 +16,11 @@ transcription. The original audio is used for transcript hints ONLY: segments
 are exported with ``-an`` and the source audio never reaches the final video.
 
 Bloque 8 adds the "Ojos del Director" pass: after segmentation,
-:func:`studio.vision.describe_frames` describes every representative frame
-with a local VLM and the description is stored as the segment's
-``visual_hint`` (ground truth for the v2v Director).
+:func:`studio.vision.describe_frames` describes UNCROPPED full-aspect frames
+of the winning moments (re-extracted from the source at each frame's
+timestamp — the on-disk ``frame_XX.png`` are project-aspect crops that hide
+heads and side bodies) with a local VLM, and the description is stored as the
+segment's ``visual_hint`` (ground truth for the v2v Director).
 """
 
 from __future__ import annotations
@@ -373,7 +375,7 @@ def _pick_best_frame(scored: list[tuple[Path, tuple[float, float] | None]]) -> P
     return scored[0][0]  # nothing decodable: keep ffmpeg's first candidate
 
 
-def _export_frame(video: Path, dest: Path, length: float) -> None:
+def _export_frame(video: Path, dest: Path, length: float) -> float:
     """Best representative frame of a segment: 4 candidates, scored, winner kept.
 
     Extracts candidate frames at 20/40/60/80% of the segment's OWN timeline
@@ -383,9 +385,15 @@ def _export_frame(video: Path, dest: Path, length: float) -> None:
     ``dest`` and deletes every temporary candidate. When ffmpeg exits 0
     without writing ANY candidate, the call fails loudly instead of silently
     shipping a project with missing source frames.
+
+    Returns the winning candidate's timeline ratio (one of
+    :data:`_FRAME_CANDIDATE_RATIOS`) so callers can map the kept frame back
+    to its SOURCE timestamp (``start + ratio * length``): the Bloque 8 vision
+    pass re-extracts that exact moment UNCROPPED from the source (the
+    on-disk frame is a project-aspect crop that hides heads and side bodies).
     """
     with tempfile.TemporaryDirectory(prefix="studio_frame_") as temp_dir:
-        scored: list[tuple[Path, tuple[float, float] | None]] = []
+        scored: list[tuple[Path, float, tuple[float, float] | None]] = []
         for index, ratio in enumerate(_FRAME_CANDIDATE_RATIOS):
             candidate = Path(temp_dir) / f"candidate_{index}.png"
             command = [
@@ -401,14 +409,69 @@ def _export_frame(video: Path, dest: Path, length: float) -> None:
             ]
             _run_tool(command, "ffmpeg frame export")
             if candidate.is_file():
-                scored.append((candidate, _score_frame(candidate)))
+                scored.append((candidate, ratio, _score_frame(candidate)))
         if not scored:
             raise RuntimeError(f"ffmpeg frame export produced no file for {video}")
-        shutil.copy2(_pick_best_frame(scored), dest)
+        winner = _pick_best_frame([(path, score) for path, _ratio, score in scored])
+        winner_ratio = next(ratio for path, ratio, _score in scored if path == winner)
+        shutil.copy2(winner, dest)
     if not dest.is_file():
         # Defensive: the temp cleanup never touches dest, but the old
         # silent-no-op failure mode must stay impossible.
         raise RuntimeError(f"ffmpeg frame export produced no file at {dest}")
+    return winner_ratio
+
+
+def _export_full_frames_for_vlm(
+    source: Path,
+    timestamps: list[float],
+    dest_dir: Path,
+    *,
+    fallback_paths: list[Path] | None = None,
+) -> list[Path]:
+    """UNCROPPED full-aspect frames of ``source`` at ``timestamps`` (VLM pass).
+
+    The on-disk ``00_source/frame_XX.png`` frames are center-cropped to the
+    project aspect ratio: a 16:9 source cropped to 9:16 cuts away everything
+    outside the central band — heads, long hair and side companions vanish
+    (gon_vs_pitou_v4: Kite's head and Adult Gon's silhouette were cropped
+    away, so the VLM saw only a torso and reported "0 people visible"). The
+    vision pass therefore re-extracts the SAME source moments WITHOUT any
+    ``-vf`` crop into ``dest_dir`` — a temporary directory the caller deletes
+    right after ``describe_frames`` returns. Extraction is best-effort per
+    frame: a failed ffmpeg run falls back to ``fallback_paths[index]`` (the
+    cropped on-disk frame) so one unreadable timestamp never aborts
+    segmentation; with no fallback available the failure is loud.
+    """
+    paths: list[Path] = []
+    for index, timestamp in enumerate(timestamps):
+        dest = dest_dir / f"full_{index:02d}.png"
+        command = [
+            "ffmpeg",
+            "-y",
+            "-ss",
+            f"{timestamp:.3f}",
+            "-i",
+            str(source),
+            "-frames:v",
+            "1",
+            str(dest),
+        ]
+        result = subprocess.run(command, capture_output=True, text=True, check=False)
+        if result.returncode == 0 and dest.is_file():
+            paths.append(dest)
+            continue
+        fallback = None
+        if fallback_paths is not None and index < len(fallback_paths):
+            fallback = fallback_paths[index]
+        if fallback is not None and fallback.is_file():
+            paths.append(fallback)
+        else:
+            raise RuntimeError(
+                f"ffmpeg full-frame VLM export failed at t={timestamp:.3f}s "
+                f"for {source}"
+            )
+    return paths
 
 
 # ---------------------------------------------------------------------------
@@ -777,7 +840,11 @@ def segment_source_video(
 
     Bloque 8 ("Ojos del Director"): with ``describe_visuals=True`` (the
     default) one VLM pass (:func:`studio.vision.describe_frames`) describes
-    every exported frame and stores the factual description as the segment's
+    UNCROPPED full-aspect frames of every winning moment — re-extracted from
+    the source at the winning frame's timestamp into a temporary directory
+    that is deleted right after the pass (the on-disk ``frame_XX.png`` are
+    project-aspect crops that cut heads and side bodies out of the VLM's
+    view) — and stores the factual description as the segment's
     ``visual_hint`` — ground truth for the v2v Director. ``vision_context``
     (the episode idea) is handed to the vision pass but deliberately NOT
     injected per frame (idea text contaminated the descriptions); each
@@ -814,6 +881,7 @@ def segment_source_video(
     model = _load_whisper(settings)
     out_dir = project_dir / SOURCE_SUBDIR
     segments: list[dict[str, Any]] = []
+    frame_timestamps: list[float] = []
     for index, (start, stop) in enumerate(bounds, start=1):
         length = stop - start
         seg_path = out_dir / f"seg_{index:02d}.mp4"
@@ -825,7 +893,12 @@ def segment_source_video(
         # candidate frames must sit at 20/40/60/80% of the SEGMENT, never at
         # source time (start + ratio), which lands past the segment's end for
         # every segment after the first (ffmpeg then exits 0 writing no file).
-        _export_frame(seg_path, frame_path, length)
+        winner_ratio = _export_frame(seg_path, frame_path, length)
+        # Source timestamp of the winning frame: the Bloque 8 VLM pass
+        # re-extracts this exact moment UNCROPPED (see
+        # _export_full_frames_for_vlm). Mocked frame exporters may return
+        # None/ints, so the segment midpoint is the safe fallback.
+        frame_timestamps.append(start + (winner_ratio or 0.5) * length)
         hint = _transcribe_segment(source, start, length, model=model)
         segments.append(
             {
@@ -837,21 +910,33 @@ def segment_source_video(
             }
         )
     if describe_visuals:
-        # Bloque 8 "Ojos del Director": one VLM pass over every exported
-        # frame; the factual description becomes the segment's visual_hint
-        # (ground truth for the v2v Director). Blank hints are omitted so
-        # segments stay Bloque 7-shaped when vision is disabled or silent.
+        # Bloque 8 "Ojos del Director": one VLM pass over UNCROPPED
+        # full-aspect frames of every winning moment — the on-disk frame_XX.png
+        # are project-aspect crops (9:16 cuts heads, long hair and side
+        # companions out of the VLM's view), so the vision pass gets the full
+        # source frame at the same timestamp from a temporary directory that
+        # is deleted as soon as describe_frames returns. The factual
+        # description becomes the segment's visual_hint (ground truth for the
+        # v2v Director). Blank hints are omitted so segments stay Bloque 7-
+        # shaped when vision is disabled or silent.
         from studio.vision import describe_frames
 
-        frame_paths = [
+        cropped_paths = [
             out_dir / f"frame_{segment['index']:02d}.png" for segment in segments
         ]
-        hints = describe_frames(
-            frame_paths,
-            settings=settings,
-            no_unload=no_unload,
-            context=vision_context,
-        )
+        with tempfile.TemporaryDirectory(prefix="studio_vlm_full_") as temp_dir:
+            vlm_paths = _export_full_frames_for_vlm(
+                source,
+                frame_timestamps,
+                Path(temp_dir),
+                fallback_paths=cropped_paths,
+            )
+            hints = describe_frames(
+                vlm_paths,
+                settings=settings,
+                no_unload=no_unload,
+                context=vision_context,
+            )
         for segment, hint in zip(segments, hints):
             if hint:
                 segment["visual_hint"] = hint

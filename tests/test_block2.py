@@ -1260,6 +1260,43 @@ def test_casting_prompt_is_fully_neutral() -> None:
         assert trap not in lowered, f"casting prompt must not contain {trap!r}"
 
 
+def test_casting_prompt_erase_overlays_appends_clause_after_base() -> None:
+    """v2v casting references are frames of the SOURCE VIDEO: they carry the
+    episode's burned-in subtitles (gon_vs_pitou_v4: "Tenía razón..." landed
+    on Neferpitou's chest portrait because the neutral prompt forbids
+    erasing anything and never asked for the subtitles to go). The erase
+    clause is scoped to v2v through ``_casting_prompt(erase_overlays=True)``
+    — CASTING_PROMPT itself stays verbatim-neutral for web references,
+    settei sheets and manual photos."""
+    ref = Path("gon_freecss.png")
+    # Default (non-v2v references): the plain neutral prompt, unchanged.
+    assert comfy._casting_prompt([ref]) == comfy.CASTING_PROMPT
+    # v2v: the clause is appended right after the base prompt.
+    assert comfy._casting_prompt([ref], erase_overlays=True) == (
+        comfy.CASTING_PROMPT + comfy._OVERLAY_ERASE_CLAUSE
+    )
+    # The clause sits between the base prompt and the fidelity anchor.
+    anchored = comfy._casting_prompt(
+        [ref], "Spiky black hair, amber eyes", erase_overlays=True
+    )
+    assert anchored == (
+        f"{comfy.CASTING_PROMPT}{comfy._OVERLAY_ERASE_CLAUSE} "
+        "Character fidelity anchor: Spiky black hair, amber eyes."
+    )
+    # Reference-count prefixes (settei/multi-angle) still wrap the erased
+    # base prompt; the clause rides along after it.
+    multi = comfy._casting_prompt(
+        [Path("gon_1.jpg"), Path("gon_2.jpg")], erase_overlays=True
+    )
+    assert multi.startswith(comfy.MULTI_ANGLE_CASTING_PREFIX)
+    assert comfy._OVERLAY_ERASE_CLAUSE in multi
+    # Exact wording (Qwen Edit instruction contract).
+    assert comfy._OVERLAY_ERASE_CLAUSE == (
+        " Remove and cleanly erase any burned-in subtitle text, captions, "
+        "or watermarks at the bottom."
+    )
+
+
 def test_cast_injects_fidelity_anchor_and_preserves_25_steps(tmp_path) -> None:
     project = tmp_path / "proj"
     refs.ensure_refs_dir(project)

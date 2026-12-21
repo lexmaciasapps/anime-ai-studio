@@ -47,10 +47,21 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 #: anime-cinematography rules (exact person count, eye-zoom framing, no
 #: "glowing" for colored eyes, back-view hair/clothing detail) were added
 #: after real 4B/8B runs mislabeled eye zooms as craters and painted laser
-#: eyes on normal colored irises.
+#: eyes on normal colored irises. The IMPORTANT COUNTING RULE was added
+#: after gon_vs_pitou_v4: the VLM saw Kite's back and Adult Gon's shadowed
+#: torso, found no normal face, and answered "0 people visible" — sending
+#: both characters to the concrete-texture branch. ANY humanoid body part
+#: must count as one person, with the face visibility noted separately.
 VISION_PROMPT = (
     "Describe ONLY what is literally visible in this anime frame for a "
     "live-action film director. Ignore any subtitle text at the bottom. "
+    "IMPORTANT COUNTING RULE: ANY visible human or humanoid body part — a "
+    "bare back, scarred torso, arm, hand, legs, back of a head, dark "
+    "humanoid shadow silhouette, or glowing white eye orbs in darkness — "
+    "ALWAYS counts as '1 person visible' (note 'face not visible', 'back "
+    "view', 'torso-only', or 'faceless silhouette'). ONLY write '0 people "
+    "visible' when there is literally NO body, NO limb, NO humanoid "
+    "silhouette, and NO eyes anywhere in the frame. "
     "State factually in 2-3 short sentences: (1) the EXACT visible person "
     "count first ('0 people visible', '1 person visible', '2 people "
     "visible'), then who or what is visible — apparent age "
@@ -178,9 +189,13 @@ def _frame_context(context: str, previous_hint: str) -> str:
 # Bloque 8 ground truth: does this source frame show people?
 # ---------------------------------------------------------------------------
 
-#: ``visual_hint`` counts the visible people first ("3 people visible: ..."),
-#: so the explicit count is the primary people signal for a v2v scene.
-_VLM_PEOPLE_COUNT_RE = re.compile(r"(\d+)\s+people?\s+visible", re.IGNORECASE)
+#: ``visual_hint`` counts the visible people first ("3 people visible: ...",
+#: "1 person visible: ..."), so the explicit count is the primary people
+#: signal for a v2v scene. The regex accepts the SINGULAR "person" too: the
+#: old ``people?``-only pattern missed "1 person visible" (gon_vs_pitou_v4's
+#: back-view and torso-only hints), leaving the count to the zero-marker
+#: fallback.
+_VLM_PEOPLE_COUNT_RE = re.compile(r"(\d+)\s+(?:person|people)\s+visible", re.IGNORECASE)
 #: Fallback when the hint carries no explicit count: literal zero-person
 #: declarations still mark a truly empty environment shot. ``"no face or
 #: person"`` is deliberately stricter than ``"no face"``: a faceless
