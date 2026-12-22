@@ -1324,141 +1324,158 @@ def test_resolve_vace_clip_size_aspect_and_hq() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_v2v_keyframe_prompt_forces_realistic_human_anatomy() -> None:
+def test_v2v_keyframe_prompt_normal_branch_is_pure_translation() -> None:
+    """Root-cause fix (gon_vs_pitou_v5): the old prompt injected ~300 words
+    of T2I text (the Gemini image_prompt + character_profiles with clothing
+    and androgynous traits) and Qwen Edit IGNORED picture 1, inventing an
+    alternate cast and location (castillos, cabezotas en ventanas de piedra,
+    Pitou as a man). The normal-character branch is now a pure shot-for-shot
+    translation of picture 1: composition, framing, zoom, pose, apparent age,
+    gender, hairstyle, clothing and background are preserved literally."""
     prompt = comfy._v2v_keyframe_prompt(landscape=False, portraits=0)
-    # Copying the drawn anime eye proportions produced Pixar doll faces: the
-    # formula must describe the desired realistic result 100% positively —
-    # the old "Strictly render realistic HUMAN anatomy ... (PROHIBITED:
-    # oversized cartoon/Pixar anime eyes ...)" negation-fed the very tokens
-    # it tried to ban.
     assert (
-        "Translate the 2D anime frame in picture 1 into an ultra-photorealistic "
-        "35mm live-action film still in vertical 9:16 framing" in prompt
+        "Transform the 2D anime frame in picture 1 into a photorealistic "
+        "35mm live-action movie still in vertical 9:16 framing. Strictly "
+        "preserve picture 1's exact composition, camera angle, zoom level, "
+        "pose, facial expression, apparent age and gender, hairstyle, "
+        "clothing, lighting, shadows, and background without zooming out, "
+        "reframing, or adding any objects." in prompt
     )
     assert (
-        "Single unified 35mm cinema film frame with natural realistic human "
-        "facial proportions, normal-sized human eyes, realistic skin texture, "
-        "and natural bone structure" in prompt
+        "Cleanly erase any subtitle text at the bottom. Replace 100% of the "
+        "2D anime cel-shaded drawing style with realistic human skin pores, "
+        "real individual hair strands, natural-sized human eyes, real fabric "
+        "textures, and 35mm cinema film grain." in prompt
     )
-    # The negation-fed anatomy formula is gone.
-    assert "Strictly render realistic HUMAN anatomy" not in prompt
-    assert "PROHIBITED: oversized cartoon/Pixar anime eyes" not in prompt
     # portraits=0: NO picture-2 clause — referencing a portrait that was
     # never uploaded made Qwen Edit hallucinate a second person.
     assert "picture 2" not in prompt.lower()
-    assert (
-        "No cast portrait was uploaded: build the performer strictly "
-        "from picture 1" in prompt
-    )
-    assert "Picture 2 shows the live-action performer" not in prompt
-    # The old doll-eye preservation vocabulary is gone.
-    assert "exact eye color and shape" not in prompt
-    assert "exact youthful" not in prompt
-    assert "(NO adult beard or stubble on youthful characters)" not in prompt
-    # Subtitle erasure comes BEFORE the style-replacement sentence (order matters:
-    # erase the burned-in text, then restyle the drawing).
-    assert prompt.index("Remove and cleanly erase any burned-in subtitle") < prompt.index(
-        "Only replace the 2D cel-shaded"
-    )
-    # No portraits, no scene context: neither anchor is appended.
+    # The old T2I scaffolding is gone for good.
     assert "Scene and character context" not in prompt
+    assert "Character appearance anchor" not in prompt
+    assert "FACING LOCK" not in prompt
+    assert "Translate the 2D anime frame" not in prompt
+    assert "Single unified 35mm cinema film frame" not in prompt
 
 
 def test_v2v_keyframe_prompt_picture_clause_matches_uploaded_portraits() -> None:
-    # portraits=1: face/identity ONLY from picture 2 — clothing, pose,
-    # expression and lighting stay pinned to picture 1 (the scene_06
-    # split-screen failure: matching "attire" too let Qwen Edit restyle the
-    # whole frame around the portrait).
+    # portraits=1: ONLY the facial identity comes from picture 2 — framing,
+    # pose, expression, clothing and lighting stay pinned to picture 1 (the
+    # scene_06 split-screen failure: matching "attire" too let Qwen Edit
+    # restyle the whole frame around the portrait).
     one = comfy._v2v_keyframe_prompt(landscape=False, portraits=1)
     assert (
-        "Match ONLY the facial identity, apparent age, gender, and hair "
-        "color/texture of the performer in picture 2; strictly preserve the "
-        "exact clothing, pose, facial expression, and lighting from picture 1"
-        in one
+        "Use ONLY the facial identity of the real actor in picture 2 while "
+        "keeping picture 1's exact framing, pose, expression, clothing, and "
+        "lighting." in one
     )
+    assert "picture 3" not in one
     # portraits=2: both performers are referenced (picture 2 AND picture 3).
     two = comfy._v2v_keyframe_prompt(landscape=False, portraits=2)
     assert (
-        "Match ONLY the facial identity, apparent age, gender, and hair "
-        "color/texture of the performers in picture 2 and picture 3; "
-        "strictly preserve the exact clothing, pose, facial expression, and "
-        "lighting from picture 1" in two
+        "Use ONLY the facial identities of the real actors in picture 2 and "
+        "picture 3 while keeping picture 1's exact framing, pose, expression, "
+        "clothing, and lighting." in two
     )
-    # The old attire-matching clause is gone.
-    assert "hairstyle, and attire" not in one
-    assert "hairstyle, and attire" not in two
+    # The old attire/age/gender-matching clause is gone.
+    assert "Match ONLY the facial identity" not in one
+    assert "Match ONLY the facial identity" not in two
 
 
-def test_v2v_safe_negative_blocks_split_screen_and_doll_eyes() -> None:
-    """scene_06 came out a split-screen diptych with Pixar eyes: the v2v
-    negative prompt names those failure modes explicitly (it is the ONLY
-    negative the v2v route uses — the classic routes stay empty)."""
+def test_v2v_safe_negative_blocks_2d_artifacts_and_text() -> None:
+    """The v2v route names its known failure modes explicitly (it is the ONLY
+    negative the v2v route uses — the classic routes stay empty): the 2D->real
+    translation itself (2d/anime/lineart/cel shading/flat color), the
+    split-screen diptych, the doll-face/oversized-eyes artifact and burned-in
+    text. scene_06 came out a split-screen diptych with Pixar eyes; the
+    gon_vs_pitou_v5 keyframes kept 2D faces pasted onto the translation."""
     assert comfy.V2V_SAFE_NEGATIVE == (
-        "split screen, diptych, collage, two panels, anime eyes, "
-        "oversized eyes, doll face, 3d cgi, cartoon, cel shading, "
-        "subtitles, watermark, text"
+        "2d, anime, anime face, lineart, cel shading, flat color, cartoon, "
+        "illustration, drawing, 3d cgi, split screen, diptych, collage, two "
+        "panels, oversized eyes, doll face, subtitles, watermark, text"
     )
 
 
-def test_v2v_keyframe_prompt_preserves_framing_and_environment() -> None:
+def test_v2v_keyframe_prompt_every_branch_pins_framing_and_forbids_new_objects() -> None:
     # Qwen Edit kept zooming out and inventing background objects that were
-    # not in the source frame: every branch must pin framing/zoom and the
-    # environment.
+    # not in the source frame: every branch pins composition/zoom and the
+    # no-new-objects rule in its own wording.
     for portraits in (0, 1, 2):
         prompt = comfy._v2v_keyframe_prompt(landscape=False, portraits=portraits)
-        assert (
-            "Preserve picture 1's exact framing, camera distance and zoom level"
-            in prompt
-        )
-        assert "never add, remove or replace background objects" in prompt
+        assert "zoom level" in prompt
+        assert "without zooming out, reframing, or adding any objects" in prompt
+    env = comfy._v2v_keyframe_prompt(
+        landscape=False, portraits=0, has_characters=False
+    )
+    assert "zoom level" in env
+    assert "without adding or changing any objects" in env
     faceless = comfy._v2v_keyframe_prompt(
         landscape=False, portraits=0, scene_prompt="faceless specter, no head"
     )
-    assert (
-        "Preserve picture 1's exact framing, camera distance and zoom level"
-        in faceless
-    )
-    assert "never add, remove or replace background objects" in faceless
+    assert "zoom level" in faceless
+    assert "without adding any objects, changing the location" in faceless
 
 
-def test_v2v_keyframe_prompt_landscape_and_performer_anchor() -> None:
+def test_v2v_keyframe_prompt_landscape_framing() -> None:
     prompt = comfy._v2v_keyframe_prompt(landscape=True, portraits=1)
     assert "widescreen 16:9 anamorphic framing" in prompt
-    # portraits > 0: the verbatim formula already pins picture 2 — the old
-    # addendum must not duplicate it.
+    # portraits > 0: the formula pins picture 2 — the old addendum must not
+    # duplicate it.
     assert (
-        "Match ONLY the facial identity, apparent age, gender, and hair "
-        "color/texture of the performer in picture 2" in prompt
+        "Use ONLY the facial identity of the real actor in picture 2 while "
+        "keeping picture 1's exact framing, pose, expression, clothing, and "
+        "lighting." in prompt
     )
     assert "Picture 2 shows the live-action performer" not in prompt
 
 
-def test_v2v_keyframe_prompt_faceless_with_portraits_keeps_performer_addendum() -> None:
-    # The faceless branch has no picture-2 clause of its own, so a cast
-    # portrait joining a faceless shot keeps the explicit performer addendum.
+def test_v2v_keyframe_prompt_faceless_branch_ignores_portraits() -> None:
+    # The faceless branch is the exact silhouette string even when a portrait
+    # was uploaded: demanding performer matching on a faceless shot is what
+    # invented the extra face (the scene_08 sabotage). Faceless scenes never
+    # take portraits on the render path (Fix 5a) — this pins the prompt too.
     prompt = comfy._v2v_keyframe_prompt(
         landscape=False, portraits=1, scene_prompt="faceless shadow specter, no head"
     )
-    assert "Strictly preserve the exact silhouettes" in prompt
-    assert "Picture 2 shows the live-action performer" in prompt
+    assert "Preserve picture 1's exact silhouette" in prompt
+    assert "picture 2" not in prompt.lower()
+    assert "Picture 2 shows the live-action performer" not in prompt
 
 
-def test_v2v_keyframe_prompt_injects_scene_context_at_the_end() -> None:
+def test_v2v_keyframe_prompt_scene_prompt_is_never_injected() -> None:
+    """Root cause (gon_vs_pitou_v5): scene.image_prompt joined the prompt as
+    a "Scene and character context" T2I block and Qwen Edit used it to invent
+    an alternate cast/scene. The scene prompt now ONLY drives faceless-marker
+    detection; it is never injected as text."""
     prompt = comfy._v2v_keyframe_prompt(
-        landscape=False, portraits=0, scene_prompt="  Gon vs Pitou, dark forest  "
+        landscape=False,
+        portraits=0,
+        scene_prompt="  Gon vs Pitou, dark forest, Pain Madara hovering over "
+        "ruined Konoha at night  ",
     )
-    assert prompt.endswith("Scene and character context: Gon vs Pitou, dark forest")
-    # Blank scene prompts are not injected.
-    blank = comfy._v2v_keyframe_prompt(
-        landscape=False, portraits=0, scene_prompt="   "
+    assert "Gon vs Pitou" not in prompt
+    assert "dark forest" not in prompt
+    assert "Pain Madara" not in prompt
+    assert "Scene and character context" not in prompt
+    # The scene prompt is still read for markers: a faceless marker in it
+    # routes to the silhouette branch without injecting the text.
+    faceless = comfy._v2v_keyframe_prompt(
+        landscape=False,
+        portraits=0,
+        scene_prompt=(
+            "a faceless pitch-black shadow specter with no human facial "
+            "features, white light whipping outward from the body"
+        ),
     )
-    assert "Scene and character context" not in blank
+    assert "Preserve picture 1's exact silhouette" in faceless
+    assert "pitch-black shadow specter" not in faceless
+    assert "white light whipping outward" not in faceless
 
 
 def test_v2v_keyframe_prompt_faceless_shot_skips_facial_formula() -> None:
-    # A faceless specter image_prompt must NOT trigger the youth-facial
-    # preservation formula: that made Qwen Edit invent a human head with
-    # cartoon eyes on top of a dark torso.
+    # A faceless specter image_prompt must NOT trigger any facial vocabulary:
+    # that made Qwen Edit invent a human head with cartoon eyes on top of a
+    # dark torso. The faceless branch is the exact dark-fantasy string.
     scene_prompt = (
         "a faceless pitch-black shadow specter with no human facial features, "
         "white light whipping outward from the body"
@@ -1467,25 +1484,21 @@ def test_v2v_keyframe_prompt_faceless_shot_skips_facial_formula() -> None:
         landscape=False, portraits=0, scene_prompt=scene_prompt
     )
     assert (
-        "Convert the 2D anime frame in picture 1 into an ultra-photorealistic "
-        "35mm dark fantasy live-action film still in vertical 9:16 framing"
-        in prompt
-    )
-    assert (
-        "Strictly preserve the exact silhouettes, darkness, shadows, glowing "
-        "aura highlights, framing and composition from picture 1 without "
-        "inventing extra human heads or cartoon eyes" in prompt
-    )
-    assert (
-        "Render realistic volumetric smoke, dark energy, lighting and film grain."
-        in prompt
+        "Transform the 2D anime frame in picture 1 into a photorealistic "
+        "35mm live-action dark-fantasy film still in vertical 9:16 framing. "
+        "Preserve picture 1's exact silhouette, hair shape, pose, camera "
+        "distance, zoom level, darkness, shadows, glowing aura highlights, "
+        "and background without adding any objects, changing the location, "
+        "or inventing extra faces. Cleanly erase any subtitle text at the "
+        "bottom. Replace only the 2D cel-shaded style with realistic 35mm "
+        "film grain, smoke, and light." in prompt
     )
     # Zero facial-preservation vocabulary in the faceless branch.
-    assert "facial proportions" not in prompt
+    assert "facial expression" not in prompt
     assert "eye color" not in prompt
     assert "NO adult beard or stubble" not in prompt
-    # The scene context still joins at the end.
-    assert prompt.endswith(f"Scene and character context: {scene_prompt}")
+    # The scene text itself is never injected.
+    assert "pitch-black shadow specter" not in prompt
 
 
 @pytest.mark.parametrize(
@@ -1504,22 +1517,23 @@ def test_v2v_keyframe_prompt_detects_every_faceless_marker(marker: str) -> None:
     prompt = comfy._v2v_keyframe_prompt(
         landscape=False, portraits=0, scene_prompt=scene_prompt
     )
-    assert "Strictly preserve the exact silhouettes" in prompt
-    assert "facial proportions" not in prompt
+    assert "Preserve picture 1's exact silhouette" in prompt
+    assert "facial expression" not in prompt
     assert "eye color" not in prompt
+    # The marker text itself is never injected.
+    assert "dark aura only" not in prompt
 
 
 def test_v2v_keyframe_prompt_pure_environment_shot_has_no_human_vocabulary() -> None:
     # Regression (gon_vs_pitou_v2 S02-S05/S07/S08): scenes with
     # character_refs == [] (pure environment / aura / energy shots) fell into
-    # the human branch, whose "realistic HUMAN anatomy ... build the
-    # performer" wording made Qwen Edit hallucinate people (a child in a
-    # tube, a chibi doll, a neon back) inside abstract frames. The follow-up
-    # noun-negations ("NO people, NO characters, NO human bodies, NO
-    # silhouettes of strangers") backfired the same way — the negated nouns
-    # became tokens the model drew anyway — so the branch is 100% POSITIVE:
-    # it describes the empty scene that must be there and gives the model
-    # nothing to populate.
+    # the human branch, whose performer wording made Qwen Edit hallucinate
+    # people (a child in a tube, a chibi doll, a neon back) inside abstract
+    # frames. The noun-negations that followed ("NO people, NO characters, NO
+    # human bodies, NO silhouettes of strangers") backfired the same way —
+    # the negated nouns became tokens the model drew anyway — so the branch
+    # stays 100% POSITIVE: it describes the empty scene that must be there
+    # and gives the model nothing to populate.
     prompt = comfy._v2v_keyframe_prompt(
         landscape=False, portraits=0, has_characters=False
     )
@@ -1534,29 +1548,23 @@ def test_v2v_keyframe_prompt_pure_environment_shot_has_no_human_vocabulary() -> 
     assert "NO human bodies" not in prompt
     assert "NO silhouettes" not in prompt
     assert "NO faces" not in prompt
-    # The dedicated positive pure-shot rule is present, verbatim.
-    assert "vertical 9:16 framing" in prompt
+    # The dedicated positive pure-shot wording is present, verbatim.
     assert (
-        "Pure uninhabited empty environment, dark architecture, atmosphere, "
-        "and energy-effect shot only." in prompt
-    )
-    assert (
-        "Preserve picture 1's exact framing, camera distance, zoom level, "
-        "shadows, and glowing energy highlights" in prompt
-    )
-    assert (
-        "Remove and cleanly erase any burned-in subtitle text at the bottom"
-        in prompt
-    )
-    assert (
-        "Render realistic volumetric smoke, dark energy, concrete texture, "
-        "lighting, and 35mm film grain." in prompt
+        "Transform the 2D anime frame in picture 1 into a photorealistic "
+        "35mm live-action film still in vertical 9:16 framing. Pure "
+        "uninhabited empty environment and atmosphere only. Preserve "
+        "picture 1's exact composition, camera distance, zoom level, "
+        "lighting, shadows, and energy effects without adding or changing "
+        "any objects. Cleanly erase any subtitle text at the bottom. "
+        "Replace only the 2D cel-shaded art style with realistic textures, "
+        "volumetric smoke, and 35mm film grain." in prompt
     )
     # No character-orientation vocabulary in a people-free shot.
     assert "FACING LOCK" not in prompt
+    assert "facial expression" not in lowered
 
 
-def test_v2v_keyframe_prompt_pure_environment_keeps_scene_context() -> None:
+def test_v2v_keyframe_prompt_pure_environment_landscape_framing() -> None:
     prompt = comfy._v2v_keyframe_prompt(
         landscape=True,
         portraits=0,
@@ -1564,9 +1572,8 @@ def test_v2v_keyframe_prompt_pure_environment_keeps_scene_context() -> None:
         has_characters=False,
     )
     assert "widescreen 16:9 anamorphic framing" in prompt
-    assert prompt.endswith(
-        "Scene and character context: vast dark cavernous concrete hall"
-    )
+    # The scene text is never injected, even on the environment branch.
+    assert "vast dark cavernous concrete hall" not in prompt
 
 
 def test_v2v_keyframe_prompt_pure_environment_wins_over_faceless_marker() -> None:
@@ -1580,7 +1587,7 @@ def test_v2v_keyframe_prompt_pure_environment_wins_over_faceless_marker() -> Non
         has_characters=False,
     )
     assert "Pure uninhabited empty environment" in prompt
-    assert "Strictly preserve the exact silhouettes" not in prompt
+    assert "Preserve picture 1's exact silhouette" not in prompt
 
 
 def test_v2v_keyframe_prompt_is_faceless_metadata_triggers_faceless_branch() -> None:
@@ -1594,60 +1601,70 @@ def test_v2v_keyframe_prompt_is_faceless_metadata_triggers_faceless_branch() -> 
         has_characters=True,
         is_faceless=True,
     )
-    assert "Strictly preserve the exact silhouettes" in prompt
-    assert "natural realistic human facial proportions" not in prompt
+    assert "Preserve picture 1's exact silhouette" in prompt
+    assert "facial expression" not in prompt
+    # The scene text is never injected.
+    assert "Pain Madara" not in prompt
 
 
-def test_v2v_keyframe_prompt_profile_anchor_appended_without_portraits() -> None:
-    # Fix 5b: with NO portrait uploaded the text profile is the only identity
-    # anchor — it joins BEFORE the scene context.
-    prompt = comfy._v2v_keyframe_prompt(
+def test_v2v_keyframe_prompt_profile_anchor_is_never_injected() -> None:
+    """Fix 5b's text identity anchor is GONE: character_profiles text carried
+    clothing/androgynous traits that Qwen Edit turned into an invented cast
+    (Pitou as a man in shorts, an androgynous body). The actor's face in
+    picture 2/3 is the only identity source; the parameter stays for
+    retrocompat and is ignored on every branch."""
+    for portraits in (0, 1, 2):
+        prompt = comfy._v2v_keyframe_prompt(
+            landscape=False,
+            portraits=portraits,
+            has_characters=True,
+            profile_anchor="Six red rings of rinnegan, gray spiky hair",
+        )
+        assert "rinnegan" not in prompt
+        assert "Character appearance anchor" not in prompt
+    # Also ignored on the people-free branch.
+    env = comfy._v2v_keyframe_prompt(
         landscape=False,
         portraits=0,
-        scene_prompt="Pain Madara hovering over ruined Konoha at night",
-        has_characters=True,
-        profile_anchor="Six red rings of rinnegan, gray spiky hair",
-    )
-    assert (
-        "Character appearance anchor: Six red rings of rinnegan, gray spiky hair."
-        in prompt
-    )
-    assert prompt.index("Character appearance anchor:") < prompt.index(
-        "Scene and character context:"
-    )
-
-
-def test_v2v_keyframe_prompt_profile_anchor_ignored_when_portraits_uploaded() -> None:
-    # A cast portrait already pins the identity: no text anchor needed.
-    prompt = comfy._v2v_keyframe_prompt(
-        landscape=False,
-        portraits=1,
-        scene_prompt="Pain Madara hovering over ruined Konoha at night",
-        has_characters=True,
-        profile_anchor="Six red rings of rinnegan, gray spiky hair",
-    )
-    assert "Character appearance anchor:" not in prompt
-
-
-def test_v2v_keyframe_prompt_profile_anchor_ignored_without_characters() -> None:
-    # The people-free environment branch never carries an anchor.
-    prompt = comfy._v2v_keyframe_prompt(
-        landscape=False,
-        portraits=0,
-        scene_prompt="vast dark cavernous concrete hall",
         has_characters=False,
         profile_anchor="Six red rings of rinnegan",
     )
-    assert "Character appearance anchor:" not in prompt
+    assert "rinnegan" not in env
+
+
+def test_v2v_keyframe_prompt_qa_note_appends_reinforcement() -> None:
+    # QA retry reinforcement reaches Qwen Edit through qa_note (image_prompt
+    # is no longer injected as T2I text), appended after the branch wording.
+    prompt = comfy._v2v_keyframe_prompt(
+        landscape=False,
+        portraits=0,
+        qa_note=(
+            ", single solo subject only, completely empty floor and "
+            "background around them"
+        ),
+    )
+    assert prompt.endswith(
+        "single solo subject only, completely empty floor and background "
+        "around them"
+    )
+    assert "Transform the 2D anime frame" in prompt
+    # The reinforcement's leading comma never dangles after the final period.
+    assert ", single" not in prompt
+    # A blank qa_note is a no-op.
+    plain = comfy._v2v_keyframe_prompt(landscape=False, portraits=0)
+    assert prompt != plain
+    assert comfy._v2v_keyframe_prompt(landscape=False, portraits=0, qa_note="   ") == plain
 
 
 def test_v2v_keyframe_prompt_backward_compatible_defaults() -> None:
-    # Old call shapes (no is_faceless / profile_anchor) are untouched.
+    # Old call shapes (no is_faceless / profile_anchor / qa_note) still work:
+    # scene_prompt only feeds marker detection, nothing else.
     prompt = comfy._v2v_keyframe_prompt(
         landscape=False, portraits=0, scene_prompt="medium shot of the face"
     )
-    assert "Character appearance anchor:" not in prompt
-    assert "Translate the 2D anime frame" in prompt
+    assert "Character appearance anchor" not in prompt
+    assert "Transform the 2D anime frame" in prompt
+    assert "movie still" in prompt  # normal branch, not faceless
 
 
 # ---------------------------------------------------------------------------
@@ -1727,10 +1744,19 @@ def test_cast_characters_v2v_fallback_copies_first_available_scene_frame(
         workflow[positive]["inputs"]["prompt"]
         == comfy.CASTING_PROMPT + comfy._OVERLAY_ERASE_CLAUSE
     )
-    assert workflow[negative]["inputs"]["prompt"] == ""
+    # v2v casting uses the same safe negative as the v2v keyframe route: the
+    # reference is a 2D source-video frame and the portrait must come out
+    # photorealistic, never 2D/anime/lineart.
+    assert workflow[negative]["inputs"]["prompt"] == comfy.V2V_SAFE_NEGATIVE
 
 
-def test_cast_characters_v2v_fallback_appends_profile_anchor(tmp_path: Path) -> None:
+def test_cast_characters_v2v_fallback_never_injects_profile(tmp_path: Path) -> None:
+    """Root-cause fix (gon_vs_pitou_v5): the Director's character_profiles
+    text carried clothing/androgynous traits that steered Qwen Edit toward an
+    INVENTED identity (Pitou cast as a man in shorts). v2v casting is now
+    faithful: the portrait must reproduce the person in the source frame
+    literally, so NO profile fidelity anchor is injected — only the overlay
+    erase clause joins the base casting prompt."""
     project = _v2v_cast_project(tmp_path)
     client, state = make_comfy_mock(view_content=png_bytes())
     results = comfy.cast_characters(
@@ -1742,13 +1768,15 @@ def test_cast_characters_v2v_fallback_appends_profile_anchor(tmp_path: Path) -> 
     )
     assert [result.status for result in results] == ["cast"]
     workflow = state["workflows"][0]
-    positive, _ = comfy.qwen_text_encode_nodes(workflow)
+    positive, negative = comfy.qwen_text_encode_nodes(workflow)
     # v2v casting appends the overlay-erase clause right after the base
-    # prompt, before the fidelity anchor.
+    # prompt — and NOTHING else: no fidelity anchor, no profile text.
     assert workflow[positive]["inputs"]["prompt"] == (
-        f"{comfy.CASTING_PROMPT}{comfy._OVERLAY_ERASE_CLAUSE} "
-        "Character fidelity anchor: Spiky black hair, amber eyes."
+        comfy.CASTING_PROMPT + comfy._OVERLAY_ERASE_CLAUSE
     )
+    assert "Spiky black hair" not in workflow[positive]["inputs"]["prompt"]
+    assert "Character fidelity anchor" not in workflow[positive]["inputs"]["prompt"]
+    assert workflow[negative]["inputs"]["prompt"] == comfy.V2V_SAFE_NEGATIVE
 
 
 def test_cast_characters_outside_v2v_mode_still_fails_without_refs(
@@ -2213,8 +2241,11 @@ def test_render_images_v2v_no_refs_uploads_only_source_frame(
     workflow = state["workflows"][0]
     positive, _ = comfy.qwen_text_encode_nodes(workflow)
     text = workflow[positive]["inputs"]["prompt"]
-    assert "No cast portrait was uploaded" in text
-    assert "Match ONLY the facial identity" not in text
+    # Pure-translation normal branch, and NO picture-2 clause (the portrait
+    # was never uploaded — referencing it hallucinates a second person).
+    assert "Transform the 2D anime frame" in text
+    assert "Strictly preserve picture 1's exact composition" in text
+    assert "picture 2" not in text.lower()
 
 
 def test_render_images_v2v_uses_source_frame_and_portrait(tmp_path: Path) -> None:
@@ -2256,22 +2287,28 @@ def test_render_images_v2v_uses_source_frame_and_portrait(tmp_path: Path) -> Non
     positive, negative = comfy.qwen_text_encode_nodes(workflow)
     text = workflow[positive]["inputs"]["prompt"]
     assert (
-        "Translate the 2D anime frame in picture 1 into an ultra-photorealistic "
-        "35mm live-action film still in vertical 9:16 framing" in text
+        "Transform the 2D anime frame in picture 1 into a photorealistic "
+        "35mm live-action movie still in vertical 9:16 framing. Strictly "
+        "preserve picture 1's exact composition, camera angle, zoom level, "
+        "pose, facial expression, apparent age and gender, hairstyle, "
+        "clothing, lighting, shadows, and background without zooming out, "
+        "reframing, or adding any objects." in text
     )
-    assert "Replace every animated character" not in text
     assert (
-        "Match ONLY the facial identity, apparent age, gender, and hair "
-        "color/texture of the performer in picture 2" in text
+        "Use ONLY the facial identity of the real actor in picture 2 while "
+        "keeping picture 1's exact framing, pose, expression, clothing, and "
+        "lighting." in text
     )
-    # The scene's own image_prompt joins at the end as scene/character context.
-    assert "Scene and character context: Pain Madara hovering over ruined Konoha at night" in text
+    # Root-cause fix: the scene's own image_prompt is NEVER injected as T2I
+    # text anymore (it only drives faceless-marker detection).
+    assert "Pain Madara hovering over ruined Konoha at night" not in text
+    assert "Scene and character context" not in text
     # Picture 2 is the cast portrait (the second upload), so picture 1 — the
     # primary LoadImage feeding FluxKontextImageScale — is the source frame.
     picture2 = workflow[positive]["inputs"]["image2"]
     assert workflow[picture2[0]]["inputs"]["image"] == "upload_2.png"
-    # The v2v route pins split-screen/doll-eye failures through its safe
-    # negative (the classic routes keep the empty negative).
+    # The v2v route pins 2D-artifact/split-screen/doll-eye failures through
+    # its safe negative (the classic routes keep the empty negative).
     assert workflow[negative]["inputs"]["prompt"] == comfy.V2V_SAFE_NEGATIVE
     assert (project / "01_images" / "scene_01.png").is_file()
     persisted = json.loads((project / "manifest.json").read_text(encoding="utf-8"))
@@ -2421,7 +2458,7 @@ def test_render_images_v2v_faceless_scene_skips_portrait_upload(tmp_path: Path) 
     text = workflow[positive]["inputs"]["prompt"]
     # The metadata-driven faceless branch is preserved and the picture-2
     # performer clause (the portrait injection) never joins the shot.
-    assert "Strictly preserve the exact silhouettes" in text
+    assert "Preserve picture 1's exact silhouette" in text
     assert "picture 2" not in text
 
 
@@ -2460,13 +2497,14 @@ def test_render_images_v2v_macro_scene_skips_portrait_upload(tmp_path: Path) -> 
     assert state["uploads"] == 1
 
 
-def test_render_images_v2v_threads_profile_anchor_and_faceless_flag(
+def test_render_images_v2v_never_injects_profile_text(
     tmp_path: Path,
 ) -> None:
-    """Fix 5b threading: render_images passes manifest.character_profiles to
-    _render_one_image; with NO portrait uploaded (here blocked by
-    has_clear_face=False) the text profile becomes the identity anchor and
-    the metadata-driven faceless flag selects the silhouette branch."""
+    """Root-cause fix (gon_vs_pitou_v5): render_images still threads
+    manifest.character_profiles to _render_one_image (retrocompat), but the
+    pure-translation prompt NEVER injects the profile text — the metadata
+    faceless flag (has_clear_face=False) selects the silhouette branch and
+    the profile stays out of the Qwen Edit prompt entirely."""
     project = tmp_path / "proj"
     (project / "00_source").mkdir(parents=True)
     (project / "00_source" / "frame_01.png").write_bytes(png_bytes())
@@ -2502,16 +2540,18 @@ def test_render_images_v2v_threads_profile_anchor_and_faceless_flag(
     text = workflow[positive]["inputs"]["prompt"]
     assert state["uploads"] == 1  # has_clear_face=False blocks the portrait
     # Metadata-driven faceless branch (no marker text in the prompt).
-    assert "Strictly preserve the exact silhouettes" in text
-    # The text profile anchor carries the identity with no portrait uploaded.
-    assert "Character appearance anchor: Spiky black hair, amber eyes." in text
+    assert "Preserve picture 1's exact silhouette" in text
+    # The text profile is NEVER injected (it used to join as the identity
+    # anchor and steer Qwen Edit toward an invented cast).
+    assert "Spiky black hair" not in text
+    assert "Character appearance anchor" not in text
 
 
-def test_render_images_v2v_anchor_from_profiles_when_no_portrait_on_disk(
+def test_render_images_v2v_no_portrait_on_disk_takes_normal_branch(
     tmp_path: Path,
 ) -> None:
-    # Fix 5b: character_refs set but the portrait was never cast -> the
-    # normal branch keeps the text anchor as the only identity source.
+    # character_refs set but the portrait was never cast -> the normal branch
+    # translates picture 1 with NO picture-2 clause and NO profile text.
     project = tmp_path / "proj"
     (project / "00_source").mkdir(parents=True)
     (project / "00_source" / "frame_01.png").write_bytes(png_bytes())
@@ -2546,8 +2586,176 @@ def test_render_images_v2v_anchor_from_profiles_when_no_portrait_on_disk(
     workflow = state["workflows"][0]
     positive, _ = comfy.qwen_text_encode_nodes(workflow)
     text = workflow[positive]["inputs"]["prompt"]
-    assert "Translate the 2D anime frame" in text  # normal branch
-    assert "Character appearance anchor: Spiky black hair, amber eyes." in text
+    assert "Transform the 2D anime frame" in text  # normal branch
+    assert "picture 2" not in text.lower()
+    # Neither the profile nor the scene prompt joins the prompt anymore.
+    assert "Spiky black hair" not in text
+    assert "Pain Madara hovering over ruined Konoha at night" not in text
+
+
+# ---------------------------------------------------------------------------
+# Bloque 7: QA smart retry — reinforcements route through qa_note, not
+# image_prompt (the v2v prompt is a pure translation that never injects it)
+# ---------------------------------------------------------------------------
+
+
+def _qa_retry_project(tmp_path: Path, **scene_meta: Any) -> Path:
+    """v2v project whose scene 1 is castable (source frame + portrait on disk)."""
+    project = tmp_path / "proj"
+    (project / "00_source").mkdir(parents=True)
+    (project / "00_source" / "frame_01.png").write_bytes(png_bytes())
+    (project / "00_refs").mkdir()
+    (project / "00_refs" / "gon_real.png").write_bytes(png_bytes())
+    data = make_manifest(
+        v2v_mode=True,
+        character_profiles={"gon": "Spiky black hair, amber eyes"},
+        scenes=[
+            make_scene(
+                scene_id=1,
+                duration_sec=4.0,
+                character_refs=["gon"],
+                source_frame_path="00_source/frame_01.png",
+                image_prompt="Gon Freecss throws a rock punch across the arena",
+                **scene_meta,
+            ),
+            make_scene(scene_id=2, duration_sec=4.0),
+            make_scene(scene_id=3, duration_sec=4.0),
+            make_scene(scene_id=4, duration_sec=3.0),
+        ],
+    )
+    (project / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+    return project
+
+
+def test_qa_retry_extra_person_routes_reinforcement_through_qa_note(
+    tmp_path: Path,
+) -> None:
+    """Root-cause fix: the QA reinforcement used to be concatenated into
+    scene.image_prompt — text the pure-translation prompt NEVER injects, so
+    the retry reinforcement was silently lost. It now reaches Qwen Edit via
+    qa_note, and image_prompt stays untouched."""
+    project = _qa_retry_project(tmp_path)
+    manifest = ProjectManifest.model_validate(
+        json.loads((project / "manifest.json").read_text())
+    )
+    scene = manifest.scenes[0]
+    original_prompt = scene.image_prompt
+    client, state = make_comfy_mock(view_content=png_bytes())
+    results = comfy.qa_retry_keyframes(
+        project,
+        manifest,
+        audit_results=[{"scene_id": 1, "pass": False, "defect": "extra_person"}],
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+    )
+    assert [result.status for result in results] == ["rendered"]
+    # image_prompt is no longer the reinforcement carrier.
+    assert scene.image_prompt == original_prompt
+    assert "single solo subject" not in scene.image_prompt
+    # The reinforcement reaches the Qwen Edit prompt through qa_note.
+    workflow = state["workflows"][0]
+    positive, _ = comfy.qwen_text_encode_nodes(workflow)
+    text = workflow[positive]["inputs"]["prompt"]
+    assert (
+        "single solo subject only, completely empty floor and background "
+        "around them" in text
+    )
+    # Fix 6b preserved: extra_person re-renders WITHOUT portrait injection
+    # (the portrait upload is what dragged the second body into the shot).
+    assert state["uploads"] == 1
+    # The retry re-rendered and persisted.
+    assert scene.image_status == "rendered"
+    persisted = json.loads((project / "manifest.json").read_text(encoding="utf-8"))
+    assert persisted["scenes"][0]["image_status"] == "rendered"
+    assert persisted["scenes"][0]["seed"] is not None
+
+
+def test_qa_retry_burned_text_routes_reinforcement_through_qa_note(
+    tmp_path: Path,
+) -> None:
+    project = _qa_retry_project(tmp_path)
+    manifest = ProjectManifest.model_validate(
+        json.loads((project / "manifest.json").read_text())
+    )
+    scene = manifest.scenes[0]
+    original_prompt = scene.image_prompt
+    client, state = make_comfy_mock(view_content=png_bytes())
+    results = comfy.qa_retry_keyframes(
+        project,
+        manifest,
+        audit_results=[{"scene_id": 1, "pass": False, "defect": "burned_text"}],
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+    )
+    assert [result.status for result in results] == ["rendered"]
+    assert scene.image_prompt == original_prompt
+    workflow = state["workflows"][0]
+    positive, _ = comfy.qwen_text_encode_nodes(workflow)
+    text = workflow[positive]["inputs"]["prompt"]
+    assert (
+        "completely clean bottom frame edge with uninterrupted floor surface"
+        in text
+    )
+    # burned_text is NOT extra_person: the portrait still joins (2 uploads).
+    assert state["uploads"] == 2
+
+
+def test_qa_retry_doll_eyes_reinforcement_skipped_on_faceless_scene(
+    tmp_path: Path,
+) -> None:
+    # _qa_reinforcement_is_destructive: demanding human eyes on a faceless
+    # silhouette destroys the shot (the scene_08 sabotage), so the doll-eyes
+    # reinforcement is dropped even through qa_note.
+    project = _qa_retry_project(tmp_path, has_clear_face=False)
+    manifest = ProjectManifest.model_validate(
+        json.loads((project / "manifest.json").read_text())
+    )
+    client, state = make_comfy_mock(view_content=png_bytes())
+    results = comfy.qa_retry_keyframes(
+        project,
+        manifest,
+        audit_results=[
+            {"scene_id": 1, "pass": False, "defect": "doll_or_laser_eyes"}
+        ],
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+    )
+    assert [result.status for result in results] == ["rendered"]
+    workflow = state["workflows"][0]
+    positive, _ = comfy.qwen_text_encode_nodes(workflow)
+    text = workflow[positive]["inputs"]["prompt"]
+    # Faceless branch, and NO eye reinforcement.
+    assert "Preserve picture 1's exact silhouette" in text
+    assert "natural normal-sized human eyes" not in text
+    # has_clear_face=False blocks the portrait upload (Fix 5a).
+    assert state["uploads"] == 1
+
+
+def test_qa_retry_stray_person_clears_refs_and_routes_empty_branch(
+    tmp_path: Path,
+) -> None:
+    # Mechanical fix, unchanged: stray_person clears character_refs so the
+    # scene routes through the people-free environment branch.
+    project = _qa_retry_project(tmp_path, visual_hint=None)
+    manifest = ProjectManifest.model_validate(
+        json.loads((project / "manifest.json").read_text())
+    )
+    scene = manifest.scenes[0]
+    client, state = make_comfy_mock(view_content=png_bytes())
+    results = comfy.qa_retry_keyframes(
+        project,
+        manifest,
+        audit_results=[{"scene_id": 1, "pass": False, "defect": "stray_person"}],
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+    )
+    assert [result.status for result in results] == ["rendered"]
+    assert scene.character_refs == []
+    workflow = state["workflows"][0]
+    positive, _ = comfy.qwen_text_encode_nodes(workflow)
+    text = workflow[positive]["inputs"]["prompt"]
+    assert "Pure uninhabited empty environment and atmosphere only" in text
+    assert state["uploads"] == 1
 
 
 # ---------------------------------------------------------------------------
@@ -3757,28 +3965,32 @@ def test_generate_v2v_manifest_script_lock_in_prompt() -> None:
     assert "SCRIPT LOCK" not in up2
 
 
-def test_v2v_keyframe_prompt_facing_lock_in_both_branches() -> None:
-    """FACING LOCK rides the shared preservation clause: the direction the
-    character faces in picture 1 survives in BOTH the normal and the
-    faceless/silhouette branches."""
-    facing = (
-        "FACING LOCK: preserve the exact direction the character faces in "
-        "picture 1"
-    )
+def test_v2v_keyframe_prompt_orientation_pinned_in_both_branches() -> None:
+    """Root-cause fix: the old shared preservation clause (FACING LOCK,
+    "never turn a back-facing or prone character toward the camera") is gone
+    with the T2I scaffolding — orientation is now pinned by each branch's
+    pure-translation wording: the normal branch preserves picture 1's exact
+    composition, camera angle and pose; the faceless branch preserves the
+    exact silhouette, hair shape and pose."""
     normal = comfy._v2v_keyframe_prompt(
         landscape=False, portraits=0, scene_prompt="hero standing in the rain"
     )
-    assert facing in normal
+    assert (
+        "Strictly preserve picture 1's exact composition, camera angle, "
+        "zoom level, pose" in normal
+    )
+    assert "FACING LOCK" not in normal
     faceless = comfy._v2v_keyframe_prompt(
         landscape=False,
         portraits=1,
         scene_prompt="faceless shadow silhouette in the dark",
     )
-    assert facing in faceless
-    # The faceless branch keeps its no-invented-heads wording and casts the
-    # performer's SILHOUETTE (never their face) into the shadow body.
-    assert "match their exact silhouette, hairstyle, build and wardrobe" in faceless
-    assert "without inventing extra human heads" in faceless
+    assert "Preserve picture 1's exact silhouette, hair shape, pose" in faceless
+    assert "FACING LOCK" not in faceless
+    # The faceless branch never carries a portrait addendum: demanding
+    # performer matching on a faceless shot invented the extra face (the
+    # scene_08 sabotage).
+    assert "picture 2" not in faceless.lower()
 
 
 def test_v2v_hard_rules_reach_director_prompt() -> None:
@@ -3929,14 +4141,12 @@ def test_render_images_v2v_extras_scene_keeps_human_branch_without_portraits(
     workflow = state["workflows"][0]
     positive, _ = comfy.qwen_text_encode_nodes(workflow)
     text = workflow[positive]["inputs"]["prompt"]
-    # Human branch, NOT the environment branch, and no picture-2 clause.
-    assert (
-        "Single unified 35mm cinema film frame with natural realistic human "
-        "facial proportions" in text
-    )
-    assert "No cast portrait was uploaded" in text
+    # Human (normal) branch, NOT the environment branch, and no picture-2
+    # clause: Qwen Edit translates picture 1 shot for shot.
+    assert "Transform the 2D anime frame" in text
+    assert "Strictly preserve picture 1's exact composition" in text
     assert "Pure uninhabited empty environment" not in text
-    assert "Match ONLY the facial identity" not in text
+    assert "picture 2" not in text.lower()
 
 
 def test_render_images_v2v_empty_shot_takes_environment_branch(
@@ -3965,5 +4175,8 @@ def test_render_images_v2v_empty_shot_takes_environment_branch(
         workflow = state["workflows"][0]
         positive, _ = comfy.qwen_text_encode_nodes(workflow)
         text = workflow[positive]["inputs"]["prompt"]
-        assert "Pure uninhabited empty environment" in text
-        assert "Single unified 35mm cinema film frame" not in text
+        assert "Pure uninhabited empty environment and atmosphere only" in text
+        # NOT the normal-character branch: no camera-angle preservation
+        # wording, no facial vocabulary.
+        assert "Strictly preserve picture 1's exact composition" not in text
+        assert "facial expression" not in text

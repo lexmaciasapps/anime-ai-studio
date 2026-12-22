@@ -1493,9 +1493,16 @@ def cast_characters(
                     )
                 )
                 continue
+            # v2v casting is FAITHFUL (root-cause fix, gon_vs_pitou_v5): the
+            # reference is a frame of the source video and the portrait must
+            # reproduce that person literally, so the Director's text profile
+            # — which carried clothing/androgynous traits that steered Qwen
+            # Edit toward an INVENTED identity (Pitou cast as a man in
+            # shorts) — never joins as a fidelity anchor. Classic casting
+            # keeps the profile anchor.
             prompt = _casting_prompt(
                 refs,
-                (character_profiles or {}).get(slug, ""),
+                "" if erase_overlays else (character_profiles or {}).get(slug, ""),
                 erase_overlays=erase_overlays,
             )
             # Settei case: the sheet is picture 1 and at most one extra face
@@ -1511,9 +1518,13 @@ def cast_characters(
                     load_workflow(QWEN_WORKFLOW),
                     uploaded_images=uploaded_images,
                     prompt=prompt,
-                    # Negative stays empty: any negative token could push Qwen
-                    # Edit to erase facial tattoos or "normalize" dyed anime hair.
-                    negative_prompt="",
+                    # v2v casting gets the same safe negative as the v2v
+                    # keyframe route: the reference is a 2D source-video frame
+                    # and the portrait must come out photorealistic, never
+                    # 2D/anime/lineart. Classic casting keeps the negative
+                    # empty: any negative token could push Qwen Edit to erase
+                    # facial tattoos or "normalize" dyed anime hair.
+                    negative_prompt=V2V_SAFE_NEGATIVE if erase_overlays else "",
                 )
                 prompt_id = queue_prompt(client, base_url, workflow, client_id)
                 entry = wait_for_completion(
@@ -1624,12 +1635,15 @@ def _scene_uses_portrait_refs(scene: Scene) -> bool:
     return not any(re.search(pattern, lowered) for pattern in _PORTRAIT_GATE_MARKERS)
 
 # The ONLY negative prompt the v2v image-edit route uses (classic routes keep
-# the empty negative). scene_06 came out a split-screen diptych with Pixar
-# doll eyes: naming those exact failure modes here steers Qwen Edit away from
-# them without the negation-fed vocabulary that lives in the positive prompt.
+# the empty negative). It names every known 2D->real translation failure mode:
+# the 2D art style itself (2d/anime/anime face/lineart/cel shading/flat color/
+# cartoon/illustration/drawing — the gon_vs_pitou_v5 keyframes kept 2D faces
+# pasted onto the translation), the split-screen diptych and the
+# doll-face/oversized-eyes artifact (scene_06), and burned-in text.
 V2V_SAFE_NEGATIVE = (
-    "split screen, diptych, collage, two panels, anime eyes, oversized eyes, "
-    "doll face, 3d cgi, cartoon, cel shading, subtitles, watermark, text"
+    "2d, anime, anime face, lineart, cel shading, flat color, cartoon, "
+    "illustration, drawing, 3d cgi, split screen, diptych, collage, two "
+    "panels, oversized eyes, doll face, subtitles, watermark, text"
 )
 
 
@@ -1641,159 +1655,104 @@ def _v2v_keyframe_prompt(
     has_characters: bool = True,
     is_faceless: bool = False,
     profile_anchor: str = "",
+    qa_note: str = "",
 ) -> str:
-    """Qwen Edit prompt for the v2v keyframe route (Bloque 7).
+    """Qwen Edit prompt for the v2v keyframe route: PURE translation.
 
-    Picture 1 is the source segment's representative frame. Normal character
-    shots describe the desired realistic result 100% POSITIVELY (single
-    unified 35mm frame, natural realistic facial proportions, normal-sized
-    human eyes): the old negation-fed anatomy formula ("Strictly render
-    realistic HUMAN anatomy ... PROHIBITED: oversized cartoon/Pixar anime
-    eyes ...") fed the very tokens it tried to ban. The cast-performer clause
-    is CONDITIONAL on uploaded portraits and pins ONLY facial identity,
-    apparent age, gender and hair: matching "attire" too let Qwen Edit
-    restyle the whole frame around the portrait (the scene_06 split-screen
-    failure), with clothing/pose/expression/lighting kept pinned to picture 1.
-    Unconditionally referencing "picture 2" when no portrait was uploaded made
-    Qwen Edit hallucinate a second person. With two portraits the second
-    performer joins as picture 3. Every shot
-    preserves picture 1's exact framing/zoom and its background environment:
-    the model kept zooming out and inventing background objects that were not
-    in the source frame. Copying the drawn anime eye proportions produced
-    Pixar doll faces instead of real humans, so the old
-    "preserve every exact visual detail ... exact eye color and shape"
-    formula is PROHIBITED. The FACING LOCK clause keeps the direction the
-    character faces in picture 1 (a back-facing or prone character is never
-    turned toward the camera). Faceless/aura/torso-only shots enter the
-    silhouette-preserving branch when ``scene_prompt`` explicitly says so
-    via ``_FACELESS_SHOT_MARKERS`` OR when the caller passes ``is_faceless``
-    (Fix 5b: the metadata-driven flag from
-    :func:`studio.vision.scene_is_faceless` — ``has_clear_face=False`` /
-    faceless ``shot_type`` — catches shots whose prompt carries no marker
-    text); they preserve silhouettes, darkness and glowing aura highlights
-    WITHOUT any facial formula, so no extra human head is invented (a cast
-    portrait joining a faceless shot keeps the picture-2 performer
-    addendum). With NO portrait uploaded (``portraits == 0``) and
-    characters present, ``profile_anchor`` (the Director's text profile for
-    the scene's ``character_refs``, Fix 5b) joins as the "Character
-    appearance anchor" — the only identity source left when the portrait
-    gate or the cast skipped the face. Pure environment / aura / energy shots
-    (``scene.character_refs == []``, passed as ``has_characters=False``)
-    take a DEDICATED people-free branch: the human-anatomy and performer
-    vocabulary made Qwen Edit hallucinate strangers (a child, a doll, a
-    neon back) inside abstract frames, and noun-negations ("NO people, NO
-    characters, NO human bodies, NO silhouettes of strangers") backfired —
-    the negated nouns themselves became tokens the model drew anyway — so
-    that branch uses 100% POSITIVE wording: it describes the empty scene
-    that must be there ("Pure uninhabited empty environment, dark
-    architecture, atmosphere, and energy-effect shot only") and gives the
-    model nothing to populate.
-    Burned-in subtitles are erased; only the 2D cel-shaded style
-    is replaced. The scene's own ``image_prompt`` joins at the end as
-    scene/character context.
+    Root-cause fix (gon_vs_pitou_v5): the old prompt injected ~300 words of
+    T2I text (the Gemini ``image_prompt`` as "Scene and character context"
+    plus the ``character_profiles`` text anchor) and Qwen Edit IGNORED
+    picture 1, inventing an alternate cast and location (castillos, cabezotas
+    en ventanas de piedra, Pitou as a man, a 2D face pasted onto scene_10).
+    picture 1 is now the ONLY creative input: composition, framing, zoom,
+    pose, apparent age, gender, hairstyle, clothing, lighting and background
+    are preserved literally, and the cast portraits (picture 2/3) contribute
+    facial identity ONLY.
+
+    Three branches: pure environment (``has_characters=False``),
+    faceless/silhouette (``is_faceless`` OR a ``_FACELESS_SHOT_MARKERS`` hit
+    in ``scene_prompt``), normal character. ``scene_prompt`` and
+    ``profile_anchor`` are kept for retrocompat but NEVER injected:
+    ``scene_prompt`` only drives the faceless-marker detection and
+    ``profile_anchor`` is ignored on every branch. ``qa_note`` appends the
+    QA-retry reinforcement (the retry used to concatenate it into
+    ``image_prompt``, which this pure-translation prompt never reads).
     """
     framing = "widescreen 16:9 anamorphic" if landscape else "vertical 9:16"
-    # Framing/zoom + environment + facing preservation: Qwen Edit kept
-    # re-zooming out, inventing background objects that were not in the source
-    # frame, and — worst — turning back-facing or prone characters toward the
-    # camera, destroying the source composition it must reproduce shot for shot.
-    preservation = (
-        " Preserve picture 1's exact framing, camera distance and zoom level — "
-        "do NOT zoom out, reframe or crop differently. Keep picture 1's "
-        "background environment exactly as it is: same location, same objects, "
-        "same lighting; never add, remove or replace background objects. "
-        "FACING LOCK: preserve the exact direction the character faces in "
-        "picture 1 — if they face away from the camera, are seen from behind, "
-        "or lie prone/face-down, keep that exact orientation; NEVER turn a "
-        "back-facing or prone character toward the camera."
-    )
-    lowered = scene_prompt.lower()
     if not has_characters:
         # Pure environment / aura / energy shot (scene.character_refs == []):
-        # 100% POSITIVE wording only. The human branch below made Qwen Edit
-        # invent people inside abstract frames (gon_vs_pitou_v2 S02-S05/
-        # S07/S08: a child in a tube, a chibi doll, a neon back), and the
-        # noun-negations that followed ("NO people, NO characters, NO human
-        # bodies, NO silhouettes of strangers") backfired the same way: the
-        # negated nouns themselves became tokens the model drew anyway.
+        # 100% POSITIVE wording only — the human branch made Qwen Edit
+        # hallucinate strangers (a child, a doll, a neon back) inside
+        # abstract frames, and noun-negations ("NO people, NO characters...")
+        # backfired: the negated nouns became tokens the model drew anyway.
         # Describe the empty scene that must be there instead — the model
-        # gets nothing to populate. No FACING LOCK either: there is no
-        # character to orient; the shot's own preservation wording covers
-        # framing.
+        # gets nothing to populate.
         prompt = (
-            f"Convert the 2D anime frame in picture 1 into an "
-            f"ultra-photorealistic 35mm live-action film still in {framing} "
-            f"framing. Pure uninhabited empty environment, dark architecture, "
-            f"atmosphere, and energy-effect shot only. "
-            f"Preserve picture 1's exact framing, camera distance, zoom "
-            f"level, shadows, and glowing energy highlights. Remove and "
-            f"cleanly erase any burned-in subtitle text at the bottom. "
-            f"Render realistic volumetric smoke, dark energy, concrete "
-            f"texture, lighting, and 35mm film grain."
+            "Transform the 2D anime frame in picture 1 into a photorealistic "
+            "35mm live-action film still in "
+            f"{framing} framing. Pure uninhabited empty environment and "
+            "atmosphere only. Preserve picture 1's exact composition, camera "
+            "distance, zoom level, lighting, shadows, and energy effects "
+            "without adding or changing any objects. Cleanly erase any "
+            "subtitle text at the bottom. Replace only the 2D cel-shaded art "
+            "style with realistic textures, volumetric smoke, and 35mm film "
+            "grain."
         )
-    elif is_faceless or any(marker in lowered for marker in _FACELESS_SHOT_MARKERS):
-        # Fix 5b: the faceless branch is driven by BOTH the prompt markers
-        # and the metadata flag (scene_is_faceless: has_clear_face=False /
-        # faceless shot_type), so a faceless shot whose image_prompt carries
-        # no marker text still gets the silhouette-preserving wording.
+    elif is_faceless or any(marker in scene_prompt.lower() for marker in _FACELESS_SHOT_MARKERS):
+        # Faceless/aura/torso-only shots preserve silhouettes, darkness and
+        # glowing aura highlights WITHOUT any facial formula — and WITHOUT a
+        # portrait addendum even when portraits were uploaded: demanding
+        # performer matching on a faceless shot is what invented the extra
+        # face (the scene_08 sabotage). Faceless scenes never take portraits
+        # on the render path (Fix 5a); this pins the prompt too.
         prompt = (
-            "Convert the 2D anime frame in picture 1 into an "
-            "ultra-photorealistic 35mm dark fantasy live-action film still in "
-            f"{framing} framing. Strictly preserve the exact silhouettes, "
-            "darkness, shadows, glowing aura highlights, framing and "
-            "composition from picture 1 without inventing extra human heads "
-            "or cartoon eyes. Remove and cleanly erase any burned-in subtitle "
-            "text at the bottom of the frame. Render realistic volumetric "
-            "smoke, dark energy, lighting and film grain."
+            "Transform the 2D anime frame in picture 1 into a photorealistic "
+            "35mm live-action dark-fantasy film still in "
+            f"{framing} framing. Preserve picture 1's exact silhouette, hair "
+            "shape, pose, camera distance, zoom level, darkness, shadows, "
+            "glowing aura highlights, and background without adding any "
+            "objects, changing the location, or inventing extra faces. "
+            "Cleanly erase any subtitle text at the bottom. Replace only the "
+            "2D cel-shaded style with realistic 35mm film grain, smoke, and "
+            "light."
         )
-        if portraits:
-            prompt += (
-                " Picture 2 shows the live-action performer(s) cast for this "
-                "scene: match their exact silhouette, hairstyle, build and wardrobe "
-                "in the transformed frame."
-            )
-        prompt += preservation
     else:
+        # Normal character shot: pure shot-for-shot translation of picture 1.
+        # The cast portraits pin facial identity ONLY — matching "attire" or
+        # age/gender too let Qwen Edit restyle the whole frame around the
+        # portrait (the scene_06 split-screen failure), and referencing
+        # "picture 2" when no portrait was uploaded hallucinated a second
+        # person (hence the portraits-conditional clause).
         prompt = (
-            f"Translate the 2D anime frame in picture 1 into an "
-            f"ultra-photorealistic 35mm live-action film still in {framing} "
-            f"framing. Single unified 35mm cinema film frame with natural "
-            f"realistic human facial proportions, normal-sized human eyes, "
-            f"realistic skin texture, and natural bone structure. "
+            "Transform the 2D anime frame in picture 1 into a photorealistic "
+            "35mm live-action movie still in "
+            f"{framing} framing. Strictly preserve picture 1's exact "
+            "composition, camera angle, zoom level, pose, facial expression, "
+            "apparent age and gender, hairstyle, clothing, lighting, "
+            "shadows, and background without zooming out, reframing, or "
+            "adding any objects. "
         )
         if portraits >= 2:
             prompt += (
-                "Match ONLY the facial identity, apparent age, gender, and "
-                "hair color/texture of the performers in picture 2 and "
-                "picture 3; strictly preserve the exact clothing, pose, "
-                "facial expression, and lighting from picture 1."
+                "Use ONLY the facial identities of the real actors in "
+                "picture 2 and picture 3 while keeping picture 1's exact "
+                "framing, pose, expression, clothing, and lighting. "
             )
         elif portraits == 1:
             prompt += (
-                "Match ONLY the facial identity, apparent age, gender, and "
-                "hair color/texture of the performer in picture 2; strictly "
-                "preserve the exact clothing, pose, facial expression, and "
-                "lighting from picture 1."
-            )
-        else:
-            prompt += (
-                "No cast portrait was uploaded: build the performer strictly "
-                "from picture 1, preserving their apparent age, gender, build "
-                "and wardrobe as drawn in the source frame."
+                "Use ONLY the facial identity of the real actor in picture 2 "
+                "while keeping picture 1's exact framing, pose, expression, "
+                "clothing, and lighting. "
             )
         prompt += (
-            " Remove and cleanly erase any burned-in subtitle text at the "
-            "bottom. Only replace the 2D cel-shaded drawing style with "
-            "realistic human skin pores, individual real hair strands, and "
-            "natural fabric texture, shot on 35mm lens."
+            "Cleanly erase any subtitle text at the bottom. Replace 100% of "
+            "the 2D anime cel-shaded drawing style with realistic human skin "
+            "pores, real individual hair strands, natural-sized human eyes, "
+            "real fabric textures, and 35mm cinema film grain."
         )
-        prompt += preservation
-    if has_characters and portraits == 0 and profile_anchor.strip():
-        # Fix 5b: with NO portrait uploaded the Director's text profile is
-        # the only identity anchor — it joins BEFORE the scene context.
-        prompt += f" Character appearance anchor: {profile_anchor.strip()}."
-    if scene_prompt.strip():
-        prompt += f" Scene and character context: {scene_prompt.strip()}"
+    note = qa_note.strip().lstrip(",").strip()
+    if note:
+        prompt = f"{prompt} {note}"
     return prompt
 
 
@@ -1806,6 +1765,7 @@ def _render_one_image(
     v2v_mode: bool = False,
     use_refs: bool = True,
     character_profiles: dict[str, str] | None = None,
+    qa_note: str = "",
 ) -> tuple[Path, int]:
     base_url = settings.comfyui_url
     client_id = uuid.uuid4().hex
@@ -1817,10 +1777,13 @@ def _render_one_image(
         (project_dir / scene.source_frame_path) if scene.source_frame_path else None
     )
     if v2v_mode and source_frame is not None and source_frame.is_file():
-        # Bloque 7 v2v: picture 1 is the source segment's representative frame;
-        # cast live-action portraits (*_real.png) join as picture 2/3 so the
-        # performer identity is pinned while Qwen Edit remakes the composition.
-        # ``use_refs=False`` (``studio render --no-refs``) skips the portrait
+        # Bloque 7 v2v: picture 1 is the source segment's representative frame
+        # and the ONLY creative input — the keyframe prompt is a pure
+        # shot-for-shot translation of it (root-cause fix: the injected T2I
+        # text made Qwen Edit ignore picture 1 and invent an alternate cast
+        # and location). Cast live-action portraits (*_real.png) join as
+        # picture 2/3 and pin facial identity ONLY. ``use_refs=False`` (QA
+        # extra_person retry, ``studio render --no-refs``) skips the portrait
         # uploads: the keyframe renders from picture 1 alone.
         from studio.vision import (  # lazy: VLM domain, no import cycle
             scene_is_faceless,
@@ -1840,15 +1803,17 @@ def _render_one_image(
                     uploaded_images.append(upload_image(client, base_url, real_path))
                     portraits += 1
         # character_refs == [] does NOT mean "empty shot": an anonymous-extras
-        # shot (visual_hint shows 1+ people) keeps the human-anatomy branch
-        # with ZERO portraits — Qwen Edit translates picture 1 directly, no
-        # picture-2 performer clause. Only a truly empty shot (no hint or a
-        # zero-person hint) takes the people-free environment branch.
+        # shot (visual_hint shows 1+ people) keeps the human branch with ZERO
+        # portraits — Qwen Edit translates picture 1 directly, no picture-2
+        # performer clause. Only a truly empty shot (no hint or a zero-person
+        # hint) takes the people-free environment branch.
         has_characters = bool(scene.character_refs) or v2v_scene_has_people(scene)
-        # Fix 5b: the metadata-driven faceless flag (has_clear_face=False /
-        # faceless shot_type — the prompt markers alone missed shots whose
-        # image_prompt carried no marker text) and the text identity anchor
-        # that replaces the portrait when none was uploaded.
+        # Fix 5b threading kept for retrocompat: ``character_profiles`` still
+        # feeds a text anchor, but the pure-translation prompt NEVER injects
+        # it (the anchor carried clothing/androgynous traits that steered
+        # Qwen Edit toward an invented cast — gon_vs_pitou_v5). The metadata
+        # faceless flag (scene_is_faceless: has_clear_face=False / faceless
+        # shot_type / markers) selects the silhouette branch instead.
         is_faceless = scene_is_faceless(scene, _FACELESS_SHOT_MARKERS)
         profile_anchor = ""
         if portraits == 0 and character_profiles:
@@ -1867,12 +1832,13 @@ def _render_one_image(
                 has_characters=has_characters,
                 is_faceless=is_faceless,
                 profile_anchor=profile_anchor,
+                qa_note=qa_note,
             ),
-            # The v2v route names its known failure modes (split-screen
-            # diptych, Pixar doll eyes, burned-in subtitles) in a safe
-            # negative; the classic routes keep the empty negative because a
-            # scene negative could push Qwen Edit to erase tattoos or dye
-            # anime hair back to natural colors.
+            # The v2v route names its known failure modes (2D-artifact
+            # leftovers, split-screen diptych, Pixar doll eyes, burned-in
+            # subtitles) in a safe negative; the classic routes keep the
+            # empty negative because a scene negative could push Qwen Edit to
+            # erase tattoos or dye anime hair back to natural colors.
             negative_prompt=V2V_SAFE_NEGATIVE,
             seed=seed,
         )
@@ -1993,11 +1959,13 @@ def render_images(
 # Auto-QA: targeted reinforcement + single smart retry for failed keyframes
 # ---------------------------------------------------------------------------
 
-#: Positive reinforcements appended to a failed scene's image_prompt per QA
-#: defect. ``stray_person`` has NO text reinforcement: its fix is mechanical
-#: (clear ``character_refs`` so the scene routes through the people-free
-#: ``has_characters=False`` branch). Every reinforcement is 100% positive —
-#: negations with nouns make Qwen Edit draw the negated noun.
+#: Positive reinforcements routed through ``qa_note`` per QA defect (the v2v
+#: keyframe prompt is a pure translation that NEVER injects ``image_prompt``,
+#: so the old concatenation into it was silently lost). ``stray_person`` has
+#: NO text reinforcement: its fix is mechanical (clear ``character_refs`` so
+#: the scene routes through the people-free ``has_characters=False`` branch).
+#: Every reinforcement is 100% positive — negations with nouns make Qwen Edit
+#: draw the negated noun.
 _QA_DEFECT_REINFORCEMENTS = {
     "extra_person": (
         ", single solo subject only, completely empty floor and background "
@@ -2042,24 +2010,25 @@ def qa_retry_keyframes(
     """Smart retry: reinforce each QA-failed keyframe ONCE, then re-render it.
 
     Per failed scene: ``stray_person`` clears ``character_refs`` (pure empty
-    environment route); the other defects append their positive reinforcement
-    to ``image_prompt`` (:data:`_QA_DEFECT_REINFORCEMENTS`) — except the
-    doll-eyes reinforcement, which is SKIPPED on faceless shots
-    (:func:`_qa_reinforcement_is_destructive`): demanding human eyes on a
-    faceless silhouette destroys the shot; every failed
-    scene gets a fresh ``seed`` (the old seed reproduced the defect) and is
-    re-rendered exactly once through the normal keyframe route. Fix 6b: an
-    ``extra_person`` scene re-renders with ``use_refs=False`` — the portrait
-    injection (picture 2/3) is what dragged the second body into the shot,
-    so cutting the refs removes the cause instead of only reinforcing the
-    text. The manifest is persisted before the retry and after every
-    re-rendered scene.
+    environment route); the other defects route their positive reinforcement
+    through ``qa_note`` (:data:`_QA_DEFECT_REINFORCEMENTS`), which the
+    pure-translation v2v prompt appends verbatim — the old concatenation into
+    ``image_prompt`` was silently lost because that text is never injected
+    anymore — except the doll-eyes reinforcement, which is SKIPPED on faceless
+    shots (:func:`_qa_reinforcement_is_destructive`): demanding human eyes on
+    a faceless silhouette destroys the shot; every failed scene gets a fresh
+    ``seed`` (the old seed reproduced the defect) and is re-rendered exactly
+    once through the normal keyframe route. Fix 6b: an ``extra_person`` scene
+    re-renders with ``use_refs=False`` — the portrait injection (picture 2/3)
+    is what dragged the second body into the shot, so cutting the refs removes
+    the cause instead of only reinforcing the text. The manifest is persisted
+    before the retry and after every re-rendered scene.
     """
     settings = settings or get_settings()
     by_id = {scene.scene_id: scene for scene in manifest.scenes}
-    # (scene, use_refs) per failed scene — extra_person re-renders without
-    # portrait injection (Fix 6b), every other defect keeps the refs.
-    targets: list[tuple[Scene, bool]] = []
+    # (scene, use_refs, qa_note) per failed scene — extra_person re-renders
+    # without portrait injection (Fix 6b), every other defect keeps the refs.
+    targets: list[tuple[Scene, bool, str]] = []
     for result in audit_results:
         if result.get("pass"):
             continue
@@ -2071,12 +2040,12 @@ def qa_retry_keyframes(
             # Pure empty environment shot: clear the cast so the scene routes
             # through the people-free branch instead of dragging a performer.
             scene.character_refs = []
-        reinforcement = _QA_DEFECT_REINFORCEMENTS.get(defect)
-        if reinforcement and not _qa_reinforcement_is_destructive(scene, defect):
-            scene.image_prompt = f"{scene.image_prompt}{reinforcement}"
+        reinforcement = _QA_DEFECT_REINFORCEMENTS.get(defect) or ""
+        if reinforcement and _qa_reinforcement_is_destructive(scene, defect):
+            reinforcement = ""
         scene.seed = None
         scene.image_status = "needs_redo"
-        targets.append((scene, defect != "extra_person"))
+        targets.append((scene, defect != "extra_person", reinforcement))
     if not targets:
         return []
     persist_manifest(project_dir, manifest)
@@ -2085,7 +2054,7 @@ def qa_retry_keyframes(
     client = client or default_client()
     try:
         landscape = manifest.aspect_ratio == "16:9"
-        for scene, use_refs in targets:
+        for scene, use_refs, qa_note in targets:
             try:
                 path, seed = _render_one_image(
                     project_dir,
@@ -2096,6 +2065,7 @@ def qa_retry_keyframes(
                     manifest.v2v_mode,
                     use_refs,
                     manifest.character_profiles,
+                    qa_note=qa_note,
                 )
             except _RENDER_ERRORS as exc:
                 results.append(

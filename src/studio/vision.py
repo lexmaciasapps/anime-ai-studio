@@ -312,24 +312,32 @@ def describe_frames(
 # ---------------------------------------------------------------------------
 
 #: Strict validation prompt for one downloaded casting reference: the VLM
-#: answers ONE JSON verdict so a wrong-character hit, a group shot where the
-#: character is not identifiable, or a degraded web image never becomes a
-#: casting reference. Mirrors :func:`_parse_audit_response`'s fail-open
-#: philosophy: an unparseable answer accepts the reference (a false reject
-#: costs the character its offline fallback; a false accept costs one bad
-#: portrait the human reviewer can redo).
+#: answers ONE JSON verdict so a degraded web image never becomes a casting
+#: reference. Root-cause fix (gon_vs_pitou_v5): the old template rejected "a
+#: different character" and judged the image against the brief, so it FALSELY
+#: rejected frame_01.png — Gon's real face in deep dramatic shadow. The gate
+#: now accepts ANY clearly visible single face (dark or dramatic shadow,
+#: clothing/expression/lighting differing from the brief) and rejects ONLY
+#: frames with no usable face at all. Mirrors :func:`_parse_audit_response`'s
+#: fail-open philosophy: an unparseable answer accepts the reference (a false
+#: reject costs the character its offline fallback; a false accept costs one
+#: bad portrait the human reviewer can redo).
 _VALIDATE_REF_PROMPT_TEMPLATE = (
     "You are validating a candidate reference image for casting the anime "
     "character '{name}' as a live-action performer. Intended appearance "
-    "(character brief): {profile}. Reply with ONE single JSON object and "
-    "nothing else, matching exactly this structure: "
+    "(character brief): {profile}. The brief is context only: judge the face, "
+    "never the outfit — clothing, expression or lighting may differ from the "
+    "brief and the reference is STILL usable. Reply with ONE single JSON "
+    "object and nothing else, matching exactly this structure: "
     '{{"usable": true, "reason": "short sentence"}} or '
     '{{"usable": false, "reason": "short sentence"}}. '
-    "Answer usable=false when the image does not clearly show a single "
-    "person who could be this character: a different character, a group "
-    "shot where this character is not identifiable, a text-only image, a "
-    "logo, a UI screenshot, or a blurry/degraded frame. Judge ONLY what is "
-    "literally visible; never guess."
+    "Answer usable=true whenever ONE person's face or head is clearly "
+    "visible, even in dark or dramatic shadow, even with different clothing "
+    "or expression. Answer usable=false ONLY for unusable-face frames: a "
+    "hand, a headless torso, the back of a body, a fully black silhouette "
+    "without facial features, a crowd where this character cannot be "
+    "identified, pure text, a logo, or a fully blurry/white frame. Judge "
+    "ONLY what is literally visible; never guess."
 )
 
 
@@ -363,9 +371,15 @@ def validate_character_ref(
 ) -> tuple[bool, str]:
     """VLM gate for one downloaded casting reference: ``(usable, reason)``.
 
-    Asks the local VLM whether ``image_path`` clearly shows a single person
-    who could be ``character_name`` given ``profile`` (the Director's
-    character brief). Missing file -> ``(False, ...)`` without loading the
+    Asks the local VLM whether ``image_path`` clearly shows ONE person's face
+    or head for ``character_name`` — ANY clearly visible face is usable, even
+    in dark or dramatic shadow and even when clothing, expression or lighting
+    differ from ``profile`` (the Director's character brief, context only;
+    the old "different character" rejection falsely rejected real faces in
+    shadow, gon_vs_pitou_v5). ``usable=false`` is reserved for frames with no
+    usable face at all: hands, headless torsos, back-of-body shots, fully
+    black silhouettes, unidentifiable crowds, pure text, logos, fully
+    blurry/white frames. Missing file -> ``(False, ...)`` without loading the
     model; ``VISION_ENABLED=false`` -> ``(True, ...)`` (validation skipped,
     the reference is accepted unvalidated). Otherwise the same VRAM handshake
     and release discipline as :func:`describe_frames` apply: on CUDA Strata

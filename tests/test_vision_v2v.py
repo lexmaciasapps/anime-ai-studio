@@ -1092,8 +1092,10 @@ def test_qa_retry_keyframes_applies_targeted_reinforcements(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Every defect gets its targeted fix ONCE: stray_person clears the cast
-    # (pure people-free route, no text), the rest append 100% positive
-    # reinforcements; every failed scene gets a fresh seed and is re-rendered.
+    # (pure people-free route, no text), the rest route 100% positive
+    # reinforcements through qa_note (image_prompt is never the carrier
+    # anymore — the pure-translation v2v prompt never injects it); every
+    # failed scene gets a fresh seed and is re-rendered.
     project = tmp_path / "proj"
     (project / "01_images").mkdir(parents=True)
     manifest = _qa_manifest(
@@ -1113,13 +1115,16 @@ def test_qa_retry_keyframes_applies_targeted_reinforcements(
     ]
     rendered: list[int] = []
     use_refs_by_scene: dict[int, bool] = {}
+    qa_note_by_scene: dict[int, str] = {}
 
     def fake_render(project_dir: Path, scene: Scene, settings: Any, client: Any,
                     landscape: bool = False, v2v_mode: bool = False,
                     use_refs: bool = True,
-                    character_profiles: dict[str, str] | None = None) -> tuple[Path, int]:
+                    character_profiles: dict[str, str] | None = None,
+                    qa_note: str = "") -> tuple[Path, int]:
         rendered.append(scene.scene_id)
         use_refs_by_scene[scene.scene_id] = use_refs
+        qa_note_by_scene[scene.scene_id] = qa_note
         dest = project_dir / "01_images" / comfy.scene_asset_filename(scene.scene_id, "png")
         dest.write_bytes(b"png")
         return dest, 4242
@@ -1137,21 +1142,22 @@ def test_qa_retry_keyframes_applies_targeted_reinforcements(
     # the refs (stray_person's fix is the mechanical cast clear, not the refs).
     assert use_refs_by_scene == {1: True, 2: True, 3: False, 4: True}
     assert [result.status for result in results] == ["rendered"] * 4
-    s1, s2, s3, s4 = manifest.scenes
-    # doll_or_laser_eyes: positive eye reinforcement, cast untouched.
-    assert s1.image_prompt == original_prompts[0] + (
+    # image_prompt is NEVER the reinforcement carrier anymore.
+    assert [scene.image_prompt for scene in manifest.scenes] == original_prompts
+    # doll_or_laser_eyes: positive eye reinforcement via qa_note, cast untouched.
+    assert qa_note_by_scene[1] == (
         ", natural normal-sized human eyes catching soft dim ambient light"
     )
-    assert s1.character_refs == ["gon"]
+    assert manifest.scenes[0].character_refs == ["gon"]
     # stray_person: cast cleared (people-free route), NO text reinforcement.
-    assert s2.character_refs == []
-    assert s2.image_prompt == original_prompts[1]
-    # extra_person: solo-subject reinforcement.
-    assert s3.image_prompt == original_prompts[2] + (
+    assert manifest.scenes[1].character_refs == []
+    assert qa_note_by_scene[2] == ""
+    # extra_person: solo-subject reinforcement via qa_note.
+    assert qa_note_by_scene[3] == (
         ", single solo subject only, completely empty floor and background around them"
     )
-    # burned_text: clean-bottom-edge reinforcement.
-    assert s4.image_prompt == original_prompts[3] + (
+    # burned_text: clean-bottom-edge reinforcement via qa_note.
+    assert qa_note_by_scene[4] == (
         ", completely clean bottom frame edge with uninterrupted floor surface"
     )
     # The old seed (which reproduced the defect) is gone; statuses persisted.
@@ -1165,7 +1171,7 @@ def test_qa_retry_keyframes_skips_doll_eyes_reinforcement_for_faceless_scenes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """scene_08: the inspector read the INTENDED white light flares of a
-    faceless shadow specter as doll_or_laser_eyes. Appending ", natural
+    faceless shadow specter as doll_or_laser_eyes. Routing ", natural
     normal-sized human eyes catching soft dim ambient light" to a faceless
     shot destroys it — the reinforcement is skipped for faceless scenes
     (hint marker or shot metadata), while the scene still gets a fresh seed
@@ -1202,12 +1208,15 @@ def test_qa_retry_keyframes_skips_doll_eyes_reinforcement_for_faceless_scenes(
         {"scene_id": 4, "pass": False, "defect": "extra_person", "reason": "extra body"},
     ]
     rendered: list[int] = []
+    qa_note_by_scene: dict[int, str] = {}
 
     def fake_render(project_dir: Path, scene: Scene, settings: Any, client: Any,
                     landscape: bool = False, v2v_mode: bool = False,
                     use_refs: bool = True,
-                    character_profiles: dict[str, str] | None = None) -> tuple[Path, int]:
+                    character_profiles: dict[str, str] | None = None,
+                    qa_note: str = "") -> tuple[Path, int]:
         rendered.append(scene.scene_id)
+        qa_note_by_scene[scene.scene_id] = qa_note
         dest = project_dir / "01_images" / comfy.scene_asset_filename(scene.scene_id, "png")
         dest.write_bytes(b"png")
         return dest, 4242
@@ -1221,18 +1230,19 @@ def test_qa_retry_keyframes_skips_doll_eyes_reinforcement_for_faceless_scenes(
 
     assert rendered == [1, 2, 3, 4]  # every failed scene still re-renders once
     assert [result.status for result in results] == ["rendered"] * 4
-    s1, s2, s3, s4 = manifest.scenes
+    # image_prompt is NEVER the reinforcement carrier anymore.
+    assert [scene.image_prompt for scene in manifest.scenes] == original_prompts
     # Faceless scenes (visual_hint marker / shot_type silhouette): eye
-    # reinforcement SKIPPED, prompt UNTOUCHED.
-    assert s1.image_prompt == original_prompts[0]
-    assert s2.image_prompt == original_prompts[1]
+    # reinforcement SKIPPED (empty qa_note).
+    assert qa_note_by_scene[1] == ""
+    assert qa_note_by_scene[2] == ""
     # Clear-face control: the eye reinforcement still applies.
-    assert s3.image_prompt == original_prompts[2] + (
+    assert qa_note_by_scene[3] == (
         ", natural normal-sized human eyes catching soft dim ambient light"
     )
     # Faceless + face-agnostic defect: the extra_person reinforcement STILL
     # applies (the guard is scoped to doll_or_laser_eyes only).
-    assert s4.image_prompt == original_prompts[3] + (
+    assert qa_note_by_scene[4] == (
         ", single solo subject only, completely empty floor and background "
         "around them"
     )
@@ -1273,7 +1283,8 @@ def test_qa_retry_keyframes_render_failure_is_reported(
     def fake_render(project_dir: Path, scene: Scene, settings: Any, client: Any,
                     landscape: bool = False, v2v_mode: bool = False,
                     use_refs: bool = True,
-                    character_profiles: dict[str, str] | None = None) -> tuple[Path, int]:
+                    character_profiles: dict[str, str] | None = None,
+                    qa_note: str = "") -> tuple[Path, int]:
         raise RuntimeError("ComfyUI exploded")
 
     monkeypatch.setattr(comfy, "_render_one_image", fake_render)
@@ -1543,6 +1554,55 @@ def test_validate_character_ref_parses_verdict_and_fails_open(
     assert "Kite" in prompts_seen[0]
     assert "scarred man with white hair" in prompts_seen[0]
     assert "(no brief provided)" in prompts_seen[2]
+
+
+def test_validate_character_ref_prompt_accepts_shadowed_faces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Root-cause fix (gon_vs_pitou_v5): the old template rejected "a
+    different character" and judged the image against the brief, so it
+    FALSELY rejected frame_01.png — Gon's real face in deep dramatic shadow.
+    The gate now accepts ANY clearly visible single face (dark, dramatic
+    shadow, clothing or expression differing from the brief) and rejects
+    ONLY frames with no usable face at all."""
+    image = tmp_path / "frame_01.png"
+    image.write_bytes(b"fake-bytes")
+    prompts_seen: list[str] = []
+
+    def fake_generate(model: Any, processor: Any, path: Path, prompt: str) -> str:
+        prompts_seen.append(prompt)
+        return '{"usable": true, "reason": "ok"}'
+
+    monkeypatch.setattr(vision, "_generate_for_image", fake_generate)
+    settings = make_settings(vision_device="cpu")
+    vision.validate_character_ref(
+        image, "Gon Freecss", "spiky black hair, amber eyes",
+        settings=settings, model=_FakeModel(), processor=_FakeProcessor("x"),
+    )
+    prompt = prompts_seen[0]
+    # A clearly visible single face is usable EVEN in dark/dramatic shadow
+    # and even when clothing/expression/lighting differ from the brief.
+    assert "ONE person's face or head is clearly" in prompt
+    assert "dark or dramatic shadow" in prompt
+    assert "different clothing" in prompt
+    # The false-rejection rule ("a different character") is gone.
+    assert "different character" not in prompt
+    # usable=false ONLY for genuinely unusable-face frames.
+    assert "usable=false ONLY" in prompt
+    for unusable in (
+        "hand",
+        "headless torso",
+        "back of a body",
+        "fully black silhouette",
+        "crowd",
+        "pure text",
+        "logo",
+        "blurry/white",
+    ):
+        assert unusable in prompt
+    # The name + brief placeholders keep working (retrocompat).
+    assert "Gon Freecss" in prompt
+    assert "spiky black hair, amber eyes" in prompt
 
 
 def test_validate_character_ref_cuda_handshake_and_release(
