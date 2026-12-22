@@ -25,6 +25,8 @@ from studio.director import (
 )
 from studio.gemini_director import (
     GeminiDirectorError,
+    build_manual_plan_prompt,
+    load_plan_from_json,
     plan_from_video_gemini,
     plan_to_manifest,
     timestamp_to_sec,
@@ -349,6 +351,20 @@ def from_video(
             ),
         ),
     ] = False,
+    plan_json: Annotated[
+        Path | None,
+        typer.Option(
+            "--plan-json",
+            help=(
+                "Bring-Your-Own-Plan: load a pre-built GeminiVideoPlan JSON from "
+                "this file (build one with `studio plan-prompt` pasted into Google "
+                "AI Studio web). Skips the Gemini API call and the local Director "
+                "entirely — no GEMINI_API_KEY and no --idea needed."
+            ),
+            exists=True,
+            dir_okay=False,
+        ),
+    ] = None,
 ) -> None:
     """Adapt an existing video into a new episode (Bloque 7: Wan VACE v2v).
 
@@ -367,26 +383,47 @@ def from_video(
     ``studio render`` (Qwen Edit keyframes + Wan VACE clips).
     """
     settings = get_settings()
-    use_gemini = bool((settings.gemini_api_key or "").strip()) and not local_director
-    if not use_gemini and not idea.strip():
-        console.print(
-            "[red]--idea is required on the local Director route[/red] — the local "
-            "pipeline needs a creative brief. Set GEMINI_API_KEY in .env for the "
-            "video-native Gemini director (it infers the idea, the section and "
-            "the scenes from the video itself), or pass --idea."
-        )
-        raise typer.Exit(code=1)
+    plan = None
+    if plan_json is not None:
+        # Bring-Your-Own-Plan: the plan was produced by hand (AI Studio web via
+        # `studio plan-prompt`); no Gemini API call, no local Director, no
+        # GEMINI_API_KEY and no --idea required.
+        try:
+            plan = load_plan_from_json(plan_json)
+        except GeminiDirectorError as exc:
+            console.print(f"[red]--plan-json failed:[/red] {escape(str(exc))}")
+            raise typer.Exit(code=1) from exc
+        use_gemini = False
+    else:
+        use_gemini = bool((settings.gemini_api_key or "").strip()) and not local_director
+        if not use_gemini and not idea.strip():
+            console.print(
+                "[red]--idea is required on the local Director route[/red] — the local "
+                "pipeline needs a creative brief. Set GEMINI_API_KEY in .env for the "
+                "video-native Gemini director (it infers the idea, the section and "
+                "the scenes from the video itself), or pass --idea."
+            )
+            raise typer.Exit(code=1)
 
-    route_label = (
-        f"Gemini multimodal director ({escape(settings.gemini_model)})"
-        if use_gemini
-        else f"Local Director {escape(settings.llm_model)} @ {escape(settings.llm_base_url)}"
-    )
+    if plan is not None:
+        route_label = f"Bring-Your-Own-Plan ({escape(str(plan_json))})"
+    elif use_gemini:
+        route_label = f"Gemini multimodal director ({escape(settings.gemini_model)})"
+    else:
+        route_label = (
+            f"Local Director {escape(settings.llm_model)} @ {escape(settings.llm_base_url)}"
+        )
+    if idea.strip():
+        idea_line = escape(idea)
+    elif plan is not None:
+        idea_line = "(plan loaded from --plan-json)"
+    else:
+        idea_line = "(inferred by Gemini from the video)"
     console.print(
         Panel(
             f"Route: [bold]{route_label}[/bold]\n"
             f"Source: {escape(source)}\n"
-            f"Idea: {escape(idea) if idea.strip() else '(inferred by Gemini from the video)'}",
+            f"Idea: {idea_line}",
             title="studio from-video",
             expand=False,
         )
@@ -402,7 +439,6 @@ def from_video(
             )
             raise typer.Exit(code=1)
 
-    plan = None
     if use_gemini:
         try:
             with console.status(
@@ -518,6 +554,85 @@ def from_video(
     _print_summary(manifest, project_dir)
     _print_scenes_table(manifest)
     console.print(f"[green]Project created:[/green] {project_dir}")
+
+
+@app.command("plan-prompt")
+def plan_prompt(
+    idea: Annotated[
+        str,
+        typer.Option("--idea", help="Creative brief for the adaptation (optional)."),
+    ] = "",
+    lang: Annotated[
+        Literal["en", "es", "ja"],
+        typer.Option("--lang", help="Narration language of the reel."),
+    ] = "ja",
+    subtitle_lang: Annotated[
+        Literal["en", "es"] | None,
+        typer.Option("--subtitle-lang", help="Subtitle language for 'ja' reels."),
+    ] = "es",
+    style: Annotated[
+        Literal["story", "trailer"],
+        typer.Option("--style", help="Creative style mode."),
+    ] = "trailer",
+    aspect: Annotated[
+        Literal["9:16", "16:9"],
+        typer.Option("--aspect", help="Output aspect ratio."),
+    ] = "9:16",
+    max_scenes: Annotated[
+        int,
+        typer.Option("--max-scenes", help="Maximum number of scenes to plan."),
+    ] = 12,
+    start: Annotated[
+        str | None,
+        typer.Option("--start", help="Optional source window start (video time)."),
+    ] = None,
+    end: Annotated[
+        str | None,
+        typer.Option("--end", help="Optional source window end (video time)."),
+    ] = None,
+    script: Annotated[
+        str | None,
+        typer.Option("--script", help="Exact narration lines (one per scene)."),
+    ] = None,
+    local_file: Annotated[
+        bool,
+        typer.Option(
+            "--local-file",
+            help="The source is a local file (timestamps are clip-relative), not a URL.",
+        ),
+    ] = False,
+    out: Annotated[
+        Path | None,
+        typer.Option(
+            "--out", help="Save the prompt to this UTF-8 file instead of stdout."
+        ),
+    ] = None,
+) -> None:
+    """Print (or save) a copy-paste prompt for Google AI Studio web (BYO-Plan).
+
+    Builds the full director prompt — system rules, your brief and the exact
+    GeminiVideoPlan JSON schema — so pasting your video plus this prompt into
+    AI Studio yields a plan that ``studio from-video --plan-json`` loads with
+    zero API quota.
+    """
+    prompt = build_manual_plan_prompt(
+        idea=idea,
+        language=lang,
+        subtitle_language=subtitle_lang,
+        style_mode=style,
+        aspect_ratio=aspect,
+        max_scenes=max_scenes,
+        start=start,
+        end=end,
+        script=script,
+        is_url=not local_file,
+    )
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(prompt, encoding="utf-8")
+        console.print(f"[green]Plan prompt saved to {out}[/green]")
+    else:
+        typer.echo(prompt)
 
 
 @app.command()

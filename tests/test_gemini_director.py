@@ -33,6 +33,8 @@ from studio.gemini_director import (
     GeminiVideoPlan,
     _build_user_prompt,
     _plan_json_schema,
+    build_manual_plan_prompt,
+    load_plan_from_json,
     plan_from_video_gemini,
     plan_to_manifest,
     timestamp_to_sec,
@@ -1319,3 +1321,279 @@ def test_mcp_create_from_video_use_gemini_true_without_key_errors(
     )
     with pytest.raises(GeminiDirectorError):
         mcp_server.create_from_video("/videos/source.mp4", "idea", use_gemini=True)
+
+
+# ---------------------------------------------------------------------------
+# Bring-Your-Own-Plan: load_plan_from_json
+# ---------------------------------------------------------------------------
+
+
+def test_load_plan_from_json_reads_a_file(tmp_path: Path) -> None:
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text(json.dumps(_plan_dict()), encoding="utf-8")
+    plan = load_plan_from_json(plan_file)
+    assert isinstance(plan, GeminiVideoPlan)
+    assert plan.project_id == "gon_vs_pitou"
+    assert len(plan.scenes) == 8
+
+
+def test_load_plan_from_json_accepts_a_file_path_string(tmp_path: Path) -> None:
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text(json.dumps(_plan_dict()), encoding="utf-8")
+    plan = load_plan_from_json(str(plan_file))
+    assert plan.project_id == "gon_vs_pitou"
+
+
+def test_load_plan_from_json_accepts_raw_json_string() -> None:
+    plan = load_plan_from_json(json.dumps(_plan_dict()))
+    assert isinstance(plan, GeminiVideoPlan)
+    assert plan.title == "Adult Gon vs Pitou — The En Voice"
+
+
+def test_load_plan_from_json_strips_markdown_fences() -> None:
+    raw = "```json\n" + json.dumps(_plan_dict()) + "\n```"
+    plan = load_plan_from_json(raw)
+    assert plan.project_id == "gon_vs_pitou"
+
+
+def test_load_plan_from_json_strips_think_blocks_and_commentary() -> None:
+    raw = (
+        "<think>Let me analyze the video...</think>\n"
+        "Here is the production plan you asked for:\n"
+        + json.dumps(_plan_dict())
+        + "\nLet me know if you want changes!"
+    )
+    plan = load_plan_from_json(raw)
+    assert plan.project_id == "gon_vs_pitou"
+
+
+def test_load_plan_from_json_rejects_malformed_json() -> None:
+    with pytest.raises(GeminiDirectorError):
+        load_plan_from_json("{ this is not valid json ")
+
+
+def test_load_plan_from_json_rejects_schema_violation() -> None:
+    bad = _plan_dict()
+    bad["title"] = "x"  # violates min_length=3
+    with pytest.raises(GeminiDirectorError):
+        load_plan_from_json(json.dumps(bad))
+
+
+def test_load_plan_from_json_rejects_missing_file(tmp_path: Path) -> None:
+    with pytest.raises(GeminiDirectorError):
+        load_plan_from_json(tmp_path / "no_such_plan.json")
+
+
+# ---------------------------------------------------------------------------
+# Bring-Your-Own-Plan: build_manual_plan_prompt
+# ---------------------------------------------------------------------------
+
+
+def test_build_manual_plan_prompt_bundles_system_prompt_schema_and_directive() -> None:
+    prompt = build_manual_plan_prompt()
+    assert GEMINI_SYSTEM_PROMPT in prompt
+    assert "# STRICT OUTPUT JSON SCHEMA" in prompt
+    assert json.dumps(_plan_json_schema(), indent=2) in prompt
+    assert (
+        "Return ONLY one valid JSON object matching the schema above, "
+        "no markdown commentary." in prompt
+    )
+
+
+def test_build_manual_plan_prompt_pins_brief_language_and_scene_count() -> None:
+    prompt = build_manual_plan_prompt(
+        idea="my creative brief",
+        language="en",
+        subtitle_language=None,
+        style_mode="story",
+        aspect_ratio="16:9",
+        max_scenes=10,
+    )
+    assert "Creative brief from the user: my creative brief" in prompt
+    assert "Narration language: en." in prompt
+    assert "Aspect ratio: 16:9" in prompt
+    assert "between 8 and 10 scenes" in prompt
+
+
+# ---------------------------------------------------------------------------
+# CLI: plan-prompt command
+# ---------------------------------------------------------------------------
+
+
+def test_cli_plan_prompt_prints_plain_prompt_by_default() -> None:
+    from typer.testing import CliRunner
+
+    result = CliRunner().invoke(
+        cli.app, ["plan-prompt", "--lang", "en", "--style", "story", "--aspect", "16:9"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "# STRICT OUTPUT JSON SCHEMA" in result.output
+    assert "Return ONLY one valid JSON object" in result.output
+
+
+def test_cli_plan_prompt_saves_to_out_file(tmp_path: Path) -> None:
+    from typer.testing import CliRunner
+
+    out = tmp_path / "prompt.txt"
+    result = CliRunner().invoke(cli.app, ["plan-prompt", "--out", str(out)])
+    assert result.exit_code == 0, result.output
+    assert out.exists()
+    content = out.read_text(encoding="utf-8")
+    assert "# STRICT OUTPUT JSON SCHEMA" in content
+    assert GEMINI_SYSTEM_PROMPT in content
+
+
+# ---------------------------------------------------------------------------
+# CLI: from-video --plan-json (BYO route, no Gemini key, no idea)
+# ---------------------------------------------------------------------------
+
+
+def _wire_cli_plan_json(
+    monkeypatch: pytest.MonkeyPatch,
+    projects: Path,
+    plan: GeminiVideoPlan,
+) -> dict[str, Any]:
+    """Wire cli.from-video for the BYO route: NO Gemini key, plan loaded from file."""
+    captured: dict[str, Any] = {"plan_calls": [], "fetch": [], "extract": []}
+    segments = _planned_segments(plan)
+    monkeypatch.setattr(
+        cli,
+        "get_settings",
+        lambda: make_settings(projects_dir=projects, gemini_api_key=""),
+    )
+
+    def fake_plan(source: str, **kwargs: Any) -> GeminiVideoPlan:
+        captured["plan_calls"].append((source, kwargs))
+        return plan
+
+    def fake_fetch(project_dir: Path, source: str, *, start=None, end=None) -> Path:
+        captured["fetch"].append((project_dir, source, start, end))
+        return project_dir / "00_source" / "source.mp4"
+
+    def fake_extract(project_dir: Path, scenes: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        captured["extract"].append((project_dir, len(scenes), kwargs))
+        return segments
+
+    monkeypatch.setattr(cli, "plan_from_video_gemini", fake_plan)
+    monkeypatch.setattr(cli, "fetch_source_video", fake_fetch)
+    monkeypatch.setattr(cli, "extract_planned_segments", fake_extract)
+    return captured
+
+
+def test_cli_from_video_plan_json_skips_gemini_and_idea(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    plan = _plan()
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text(json.dumps(_plan_dict()), encoding="utf-8")
+    captured = _wire_cli_plan_json(monkeypatch, projects, plan)
+    result = CliRunner().invoke(
+        cli.app,
+        ["from-video", "https://youtu.be/abc", "--plan-json", str(plan_file)],
+    )
+    assert result.exit_code == 0, result.output
+    # No GEMINI_API_KEY and no --idea, yet the plan loaded from the file.
+    assert captured["plan_calls"] == []  # plan_from_video_gemini never ran
+    assert captured["fetch"], "the planned section must still be fetched"
+    assert captured["extract"], "the planned segments must still be cut"
+    manifest = json.loads(
+        (projects / "gon_vs_pitou" / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest["project_id"] == "gon_vs_pitou"
+    assert manifest["v2v_mode"] is True
+
+
+def test_cli_from_video_plan_json_invalid_file_exits_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    bad_file = tmp_path / "bad.json"
+    bad_file.write_text("{ not json", encoding="utf-8")
+    _wire_cli_plan_json(monkeypatch, projects, _plan())
+    result = CliRunner().invoke(
+        cli.app,
+        ["from-video", "https://youtu.be/abc", "--plan-json", str(bad_file)],
+    )
+    assert result.exit_code == 1
+    assert "--plan-json failed" in result.output
+
+
+# ---------------------------------------------------------------------------
+# MCP: create_from_video(plan_json=...) (BYO route)
+# ---------------------------------------------------------------------------
+
+
+def _wire_mcp_plan_json(
+    monkeypatch: pytest.MonkeyPatch,
+    projects: Path,
+    plan: GeminiVideoPlan,
+) -> dict[str, Any]:
+    """Wire mcp_server.create_from_video for the BYO route: NO Gemini key."""
+    captured: dict[str, Any] = {"plan_calls": [], "fetch": [], "extract": []}
+    monkeypatch.setattr(
+        mcp_server,
+        "get_settings",
+        lambda: make_settings(projects_dir=projects, gemini_api_key=""),
+    )
+
+    def fake_plan(source: str, **kwargs: Any) -> GeminiVideoPlan:
+        captured["plan_calls"].append((source, kwargs))
+        return plan
+
+    def fake_fetch(project_dir: Path, source: str, *, start=None, end=None) -> Path:
+        captured["fetch"].append((project_dir, source, start, end))
+        return project_dir / "00_source" / "source.mp4"
+
+    def fake_extract(project_dir: Path, scenes: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        captured["extract"].append((project_dir, len(scenes), kwargs))
+        return _planned_segments(plan)
+
+    monkeypatch.setattr(mcp_server, "plan_from_video_gemini", fake_plan)
+    monkeypatch.setattr(mcp_server, "fetch_source_video", fake_fetch)
+    monkeypatch.setattr(mcp_server, "extract_planned_segments", fake_extract)
+    return captured
+
+
+def test_mcp_create_from_video_plan_json_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    plan = _plan()
+    captured = _wire_mcp_plan_json(monkeypatch, projects, plan)
+    result = mcp_server.create_from_video(
+        "https://youtu.be/abc",
+        plan_json=json.dumps(_plan_dict()),
+    )
+    assert result["director"] == "plan_json"
+    assert result["project_id"] == "gon_vs_pitou"
+    assert result["v2v_mode"] is True
+    assert result["scene_count"] == 8
+    assert captured["plan_calls"] == []  # Gemini never ran
+    assert captured["fetch"]
+    assert captured["extract"]
+
+
+def test_mcp_create_from_video_plan_json_from_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    plan = _plan()
+    captured = _wire_mcp_plan_json(monkeypatch, projects, plan)
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text(json.dumps(_plan_dict()), encoding="utf-8")
+    result = mcp_server.create_from_video(
+        "https://youtu.be/abc",
+        plan_json=str(plan_file),
+    )
+    assert result["director"] == "plan_json"
+    assert result["project_id"] == "gon_vs_pitou"
+    assert captured["plan_calls"] == []

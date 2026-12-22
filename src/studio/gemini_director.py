@@ -23,6 +23,7 @@ manifest can never drift from the cuts on disk.
 from __future__ import annotations
 
 import contextlib
+import json
 import re
 import time
 from pathlib import Path
@@ -685,6 +686,114 @@ def _plan_json_schema() -> dict[str, Any]:
     Pydantic models stay the source of truth for validation.
     """
     return _sanitize_schema(GeminiVideoPlan.model_json_schema())
+
+
+#: ``<think> ... </think`` reasoning blocks AI Studio may prepend.
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+#: ```json ... ``` / ``` ... ``` markdown fences around the plan.
+_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+
+
+def _extract_plan_json(raw: str) -> str:
+    """Strip think blocks + markdown fences and return the outermost ``{...}``."""
+    text = _THINK_BLOCK_RE.sub("", raw)
+    fence = _CODE_FENCE_RE.search(text)
+    if fence:
+        text = fence.group(1)
+    start = text.find("{")
+    end = text.rfind("}")
+    if start == -1 or end <= start:
+        raise GeminiDirectorError(
+            "no JSON object found in the plan input — expected a single {...} "
+            "object (paste the raw JSON from AI Studio, or point --plan-json / "
+            "plan_json at a .json file)"
+        )
+    return text[start : end + 1]
+
+
+def _read_plan_file(path: Path) -> str:
+    """Read a plan file as UTF-8, raising :class:`GeminiDirectorError` on failure."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise GeminiDirectorError(f"could not read plan file {path}: {exc}") from exc
+
+
+def load_plan_from_json(source: Path | str) -> GeminiVideoPlan:
+    """Load a :class:`GeminiVideoPlan` for the Bring-Your-Own-Plan route.
+
+    ``source`` may be a :class:`~pathlib.Path`, a string naming an existing
+    file, or a raw JSON string (hand-pasted from Google AI Studio web or an
+    MCP chat). ``<think>`` blocks and markdown fences are stripped and the
+    outermost ``{...}`` object extracted before Pydantic validation, so a
+    plan copied straight out of the AI Studio chat validates cleanly.
+
+    Raises :class:`GeminiDirectorError` on unreadable files, malformed JSON
+    or schema-validation failures.
+    """
+    if isinstance(source, Path):
+        raw = _read_plan_file(source)
+    else:
+        text = str(source)
+        candidate = Path(text).expanduser()
+        try:
+            exists = candidate.is_file()
+        except (OSError, ValueError):
+            # A pasted JSON blob is not a valid path (its name can be too long
+            # for the filesystem, or hold characters stat() rejects); treat any
+            # stat failure as "not a file" and use the string as raw JSON.
+            exists = False
+        raw = _read_plan_file(candidate) if exists else text
+    cleaned = _extract_plan_json(raw)
+    try:
+        return GeminiVideoPlan.model_validate_json(cleaned)
+    except ValidationError as exc:
+        raise GeminiDirectorError(f"plan JSON failed validation: {exc}") from exc
+
+
+def build_manual_plan_prompt(
+    *,
+    idea: str = "",
+    language: str = "ja",
+    subtitle_language: str | None = "es",
+    style_mode: str = "trailer",
+    aspect_ratio: str = "9:16",
+    max_scenes: int = 12,
+    start: str | None = None,
+    end: str | None = None,
+    script: str | None = None,
+    is_url: bool = True,
+) -> str:
+    """Build a copy-paste prompt for Google AI Studio web (BYO-Plan route).
+
+    The AI Studio chat UI does not honour the API ``response_schema``, so the
+    model would freestyle its JSON. This bundles the system prompt, the
+    per-run user instructions and the EXACT :class:`GeminiVideoPlan` JSON
+    schema, closing with a strict "return ONLY the JSON object" directive —
+    so pasting the video plus this prompt into AI Studio yields JSON that
+    :func:`load_plan_from_json` validates without any API quota.
+    """
+    user_prompt = _build_user_prompt(
+        idea=idea,
+        language=language,
+        subtitle_language=subtitle_language,
+        style_mode=style_mode,
+        aspect_ratio=aspect_ratio,
+        max_scenes=max_scenes,
+        start=start,
+        end=end,
+        script=script,
+        is_url=is_url,
+    )
+    schema_json = json.dumps(_plan_json_schema(), indent=2)
+    return (
+        f"{GEMINI_SYSTEM_PROMPT}\n\n"
+        f"{user_prompt}\n\n"
+        f"# STRICT OUTPUT JSON SCHEMA\n\n"
+        f"{schema_json}\n\n"
+        f"Return ONLY one valid JSON object matching the schema above, "
+        f"no markdown commentary."
+    )
 
 
 def plan_from_video_gemini(

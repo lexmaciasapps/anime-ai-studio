@@ -27,6 +27,7 @@ from studio.director import (
     scaffold_project_dir,
 )
 from studio.gemini_director import (
+    load_plan_from_json,
     plan_from_video_gemini,
     plan_to_manifest,
     timestamp_to_sec,
@@ -148,6 +149,7 @@ def create_from_video(
     max_scenes: int = 14,
     script: str | None = None,
     use_gemini: bool | None = None,
+    plan_json: str | None = None,
 ) -> dict:
     """Adapt an existing video into a new episode (Bloque 7: Wan VACE v2v).
 
@@ -167,6 +169,11 @@ def create_from_video(
     ``use_gemini``: True forces the multimodal Gemini director, False forces
     the local pipeline; None (default) auto-routes Gemini when
     GEMINI_API_KEY is set.
+    ``plan_json``: Bring-Your-Own-Plan — a GeminiVideoPlan JSON string (or a
+    path to a .json file) produced by hand (e.g. via `studio plan-prompt`
+    pasted into Google AI Studio web). When given, the Gemini API call and
+    the local Director are both skipped; no GEMINI_API_KEY and no idea are
+    required.
 
     Gemini route: Gemini watches the FULL video (image + audio), infers the
     most epic 55-90s section when no window is given, picks the iconic scenes
@@ -193,18 +200,25 @@ def create_from_video(
         msg = "style must be one of: story, trailer"
         raise ValueError(msg)
     settings = get_settings()
-    if use_gemini is None:
-        use_gemini = bool((settings.gemini_api_key or "").strip())
-    if not use_gemini and not idea.strip():
-        msg = (
-            "idea is required on the local Director route — the local pipeline "
-            "needs a creative brief. Set GEMINI_API_KEY for the video-native "
-            "Gemini director (it infers the idea from the video itself), or "
-            "pass idea."
-        )
-        raise ValueError(msg)
-
     plan = None
+    if plan_json is not None:
+        # Bring-Your-Own-Plan: the plan was produced by hand (AI Studio web via
+        # `studio plan-prompt`); skip the Gemini API call and the local route,
+        # and neither a GEMINI_API_KEY nor an idea are required.
+        plan = load_plan_from_json(plan_json)
+        use_gemini = False
+    else:
+        if use_gemini is None:
+            use_gemini = bool((settings.gemini_api_key or "").strip())
+        if not use_gemini and not idea.strip():
+            msg = (
+                "idea is required on the local Director route — the local pipeline "
+                "needs a creative brief. Set GEMINI_API_KEY for the video-native "
+                "Gemini director (it infers the idea from the video itself), or "
+                "pass idea."
+            )
+            raise ValueError(msg)
+
     if use_gemini:
         plan = plan_from_video_gemini(
             source,
@@ -289,7 +303,11 @@ def create_from_video(
         "scene_count": len(manifest.scenes),
         "segment_count": len(segments),
         "v2v_mode": manifest.v2v_mode,
-        "director": "gemini" if plan is not None else "local",
+        "director": (
+            "plan_json"
+            if plan_json is not None
+            else ("gemini" if plan is not None else "local")
+        ),
     }
 
 
