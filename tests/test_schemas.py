@@ -138,3 +138,70 @@ def test_scaffold_project_dir_creates_structure(tmp_path) -> None:
         json.loads(manifest_path.read_text(encoding="utf-8"))
     )
     assert reloaded == manifest
+
+
+# ---------------------------------------------------------------------------
+# Scene shot metadata: shot_type / has_clear_face / crop_anchor
+# ---------------------------------------------------------------------------
+
+
+def _manifest_with_first_scene(**overrides: object) -> ProjectManifest:
+    """A valid 15.0s manifest (4 scenes, per-scene cap 6s) whose FIRST scene
+    carries the overrides under test."""
+    scenes = [make_scene(scene_id=1, duration_sec=4.0, **overrides)]
+    scenes += [make_scene(scene_id=i, duration_sec=4.0) for i in (2, 3)]
+    scenes.append(make_scene(scene_id=4, duration_sec=3.0))
+    return ProjectManifest.model_validate(make_manifest(scenes=scenes))
+
+
+def test_scene_shot_metadata_defaults_keep_old_manifests_valid() -> None:
+    """Backward compatibility: scenes serialized before these fields existed
+    (no shot_type / has_clear_face / crop_anchor keys) still validate, and
+    the defaults are shot-agnostic: crop centered, metadata unknown."""
+    scene = _manifest_with_first_scene().scenes[0]
+    assert scene.shot_type is None
+    assert scene.has_clear_face is None
+    assert scene.crop_anchor == "center"
+
+
+@pytest.mark.parametrize(
+    "shot_type",
+    [
+        "face_portrait",
+        "medium",
+        "wide",
+        "back_view",
+        "silhouette",
+        "macro_detail",
+        "environment",
+    ],
+)
+def test_scene_shot_type_accepts_known_values(shot_type: str) -> None:
+    scene = _manifest_with_first_scene(shot_type=shot_type).scenes[0]
+    assert scene.shot_type == shot_type
+
+
+def test_scene_shot_type_rejects_unknown_values() -> None:
+    with pytest.raises(ValidationError, match="shot_type"):
+        _manifest_with_first_scene(shot_type="extreme_closeup_macro")
+
+
+def test_scene_has_clear_face_roundtrips_through_json() -> None:
+    raw = make_manifest(
+        scenes=[make_scene(scene_id=1, duration_sec=4.0, has_clear_face=False)]
+        + [make_scene(scene_id=i, duration_sec=4.0) for i in (2, 3)]
+        + [make_scene(scene_id=4, duration_sec=3.0)]
+    )
+    reloaded = ProjectManifest.model_validate(json.loads(json.dumps(raw)))
+    assert reloaded.scenes[0].has_clear_face is False
+
+
+@pytest.mark.parametrize("anchor", ["left", "center", "right"])
+def test_scene_crop_anchor_accepts_known_values(anchor: str) -> None:
+    scene = _manifest_with_first_scene(crop_anchor=anchor).scenes[0]
+    assert scene.crop_anchor == anchor
+
+
+def test_scene_crop_anchor_rejects_unknown_values() -> None:
+    with pytest.raises(ValidationError, match="crop_anchor"):
+        _manifest_with_first_scene(crop_anchor="diagonal")

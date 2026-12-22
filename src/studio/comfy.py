@@ -1269,9 +1269,11 @@ def cast_characters(
     ``visual_hint``-scored frame (copied to ``00_refs/<slug>.png``) when one
     scores positively, so every v2v project can produce ``*_real.png``
     portraits fully offline. When every frame scores <= 0 (faceless in every
-    shot), a clean full-body reference is first attempted via the web image
-    search (series-title context), falling back to the best frame so offline
-    mode never breaks.
+    shot), a clean full-body reference is attempted first via the web image
+    search (series-title context). When that lands nothing either, the
+    character is SKIPPED: casting from a faceless/headless-torso frame
+    invents a human face, so the scenes rely on the source frame + text
+    profile instead of a hallucinated portrait.
     """
     settings = settings or get_settings()
     base_url = settings.comfyui_url
@@ -1310,8 +1312,10 @@ def cast_characters(
                 # faithful, no internet needed. When EVERY frame scores <= 0
                 # (the character is faceless in every shot), first try a clean
                 # full-body reference from the web image search (context-aware
-                # query from the series title), then fall back to the best
-                # frame so offline mode never breaks.
+                # query from the series title). If that lands nothing too, the
+                # character is SKIPPED: casting from a faceless/headless-torso
+                # frame invents a human face (the gon_vs_pitou women), so the
+                # scenes rely on the source frame + text profile instead.
                 fallback, best_score = _v2v_fallback_ref_scored(project_dir, slug)
                 if fallback is not None and best_score > 0:
                     refs_dir = project_dir / "00_refs"
@@ -1332,12 +1336,21 @@ def cast_characters(
                         )
                     refs = find_character_refs(project_dir / "00_refs", slug)
                     if not refs:
-                        # Offline guarantee: no web reference landed, cast from
-                        # the best available source frame anyway.
-                        refs_dir = project_dir / "00_refs"
-                        refs_dir.mkdir(parents=True, exist_ok=True)
-                        shutil.copyfile(fallback, refs_dir / f"{slug}.png")
-                        refs = find_character_refs(refs_dir, slug)
+                        # No clear facial reference exists anywhere: skip this
+                        # character rather than hallucinate a face from a
+                        # faceless frame. No copy, no portrait, no upload.
+                        results.append(
+                            CastResult(
+                                name,
+                                "skipped",
+                                detail=(
+                                    "no clear facial reference available; "
+                                    "scenes will rely on source frame + text "
+                                    "profile"
+                                ),
+                            )
+                        )
+                        continue
             if not refs:
                 results.append(
                     CastResult(
@@ -1441,6 +1454,15 @@ _FACELESS_SHOT_MARKERS = (
     "no head",
 )
 
+# The ONLY negative prompt the v2v image-edit route uses (classic routes keep
+# the empty negative). scene_06 came out a split-screen diptych with Pixar
+# doll eyes: naming those exact failure modes here steers Qwen Edit away from
+# them without the negation-fed vocabulary that lives in the positive prompt.
+V2V_SAFE_NEGATIVE = (
+    "split screen, diptych, collage, two panels, anime eyes, oversized eyes, "
+    "doll face, 3d cgi, cartoon, cel shading, subtitles, watermark, text"
+)
+
 
 def _v2v_keyframe_prompt(
     landscape: bool,
@@ -1452,11 +1474,18 @@ def _v2v_keyframe_prompt(
     """Qwen Edit prompt for the v2v keyframe route (Bloque 7).
 
     Picture 1 is the source segment's representative frame. Normal character
-    shots force REALISTIC HUMAN anatomy: natural human-sized eyes, natural
-    facial proportions and real bone structure. The cast-performer clause is
-    CONDITIONAL on uploaded portraits: unconditionally referencing "picture 2"
-    when no portrait was uploaded made Qwen Edit hallucinate a second person.
-    With two portraits the second performer joins as picture 3. Every shot
+    shots describe the desired realistic result 100% POSITIVELY (single
+    unified 35mm frame, natural realistic facial proportions, normal-sized
+    human eyes): the old negation-fed anatomy formula ("Strictly render
+    realistic HUMAN anatomy ... PROHIBITED: oversized cartoon/Pixar anime
+    eyes ...") fed the very tokens it tried to ban. The cast-performer clause
+    is CONDITIONAL on uploaded portraits and pins ONLY facial identity,
+    apparent age, gender and hair: matching "attire" too let Qwen Edit
+    restyle the whole frame around the portrait (the scene_06 split-screen
+    failure), with clothing/pose/expression/lighting kept pinned to picture 1.
+    Unconditionally referencing "picture 2" when no portrait was uploaded made
+    Qwen Edit hallucinate a second person. With two portraits the second
+    performer joins as picture 3. Every shot
     preserves picture 1's exact framing/zoom and its background environment:
     the model kept zooming out and inventing background objects that were not
     in the source frame. Copying the drawn anime eye proportions produced
@@ -1545,20 +1574,23 @@ def _v2v_keyframe_prompt(
         prompt = (
             f"Translate the 2D anime frame in picture 1 into an "
             f"ultra-photorealistic 35mm live-action film still in {framing} "
-            f"framing. Strictly render realistic HUMAN anatomy with natural "
-            f"human-sized eyes, natural facial proportions, and real bone "
-            f"structure (PROHIBITED: oversized cartoon/Pixar anime eyes, alien "
-            f"proportions, or doll faces). "
+            f"framing. Single unified 35mm cinema film frame with natural "
+            f"realistic human facial proportions, normal-sized human eyes, "
+            f"realistic skin texture, and natural bone structure. "
         )
         if portraits >= 2:
             prompt += (
-                "Match the live-action performers in picture 2 and picture 3 "
-                "for facial identity, hairstyle, and attire."
+                "Match ONLY the facial identity, apparent age, gender, and "
+                "hair color/texture of the performers in picture 2 and "
+                "picture 3; strictly preserve the exact clothing, pose, "
+                "facial expression, and lighting from picture 1."
             )
         elif portraits == 1:
             prompt += (
-                "Match the live-action performer in picture 2 for facial "
-                "identity, hairstyle, and attire."
+                "Match ONLY the facial identity, apparent age, gender, and "
+                "hair color/texture of the performer in picture 2; strictly "
+                "preserve the exact clothing, pose, facial expression, and "
+                "lighting from picture 1."
             )
         else:
             prompt += (
@@ -1627,9 +1659,12 @@ def _render_one_image(
                 scene_prompt=scene.image_prompt,
                 has_characters=has_characters,
             ),
-            # Empty negative on the image-edit path: a scene negative could push
-            # Qwen Edit to erase tattoos or dye anime hair back to natural colors.
-            negative_prompt="",
+            # The v2v route names its known failure modes (split-screen
+            # diptych, Pixar doll eyes, burned-in subtitles) in a safe
+            # negative; the classic routes keep the empty negative because a
+            # scene negative could push Qwen Edit to erase tattoos or dye
+            # anime hair back to natural colors.
+            negative_prompt=V2V_SAFE_NEGATIVE,
             seed=seed,
         )
     elif scene.character_refs:
@@ -1767,6 +1802,25 @@ _QA_DEFECT_REINFORCEMENTS = {
 }
 
 
+def _qa_reinforcement_is_destructive(scene: Scene, defect: str) -> bool:
+    """True when a defect's reinforcement would DESTROY a faceless shot.
+
+    The doll-eyes reinforcement ("natural normal-sized human eyes ...") is
+    face-specific: appending it to a faceless/dark-silhouette shot demands a
+    face the shot must not have. scene_08 sabotage: the inspector read the
+    INTENDED white light flares of a faceless shadow specter as
+    doll_or_laser_eyes, and the retry rewrote the shot. The other
+    reinforcements (extra_person, burned_text) are face-agnostic and stay
+    valid on every shot. Detection mirrors :func:`studio.vision.
+    scene_is_faceless` (lazy import: VLM domain, no import cycle).
+    """
+    if defect != "doll_or_laser_eyes":
+        return False
+    from studio.vision import scene_is_faceless  # lazy: no import cycle
+
+    return scene_is_faceless(scene, _FACELESS_SHOT_MARKERS)
+
+
 def qa_retry_keyframes(
     project_dir: Path,
     manifest: ProjectManifest,
@@ -1779,7 +1833,10 @@ def qa_retry_keyframes(
 
     Per failed scene: ``stray_person`` clears ``character_refs`` (pure empty
     environment route); the other defects append their positive reinforcement
-    to ``image_prompt`` (:data:`_QA_DEFECT_REINFORCEMENTS`); every failed
+    to ``image_prompt`` (:data:`_QA_DEFECT_REINFORCEMENTS`) — except the
+    doll-eyes reinforcement, which is SKIPPED on faceless shots
+    (:func:`_qa_reinforcement_is_destructive`): demanding human eyes on a
+    faceless silhouette destroys the shot; every failed
     scene gets a fresh ``seed`` (the old seed reproduced the defect) and is
     re-rendered exactly once through the normal keyframe route. The manifest
     is persisted before the retry and after every re-rendered scene.
@@ -1799,7 +1856,7 @@ def qa_retry_keyframes(
             # through the people-free branch instead of dragging a performer.
             scene.character_refs = []
         reinforcement = _QA_DEFECT_REINFORCEMENTS.get(defect)
-        if reinforcement:
+        if reinforcement and not _qa_reinforcement_is_destructive(scene, defect):
             scene.image_prompt = f"{scene.image_prompt}{reinforcement}"
         scene.seed = None
         scene.image_status = "needs_redo"

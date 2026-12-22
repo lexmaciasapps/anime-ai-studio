@@ -104,10 +104,26 @@ def _plan_dict(scene_count: int = 8, **overrides: Any) -> dict[str, Any]:
         "cta_comment_question": "Would you press the En button?",
         "voice_instruct": "deep raspy narrator voice",
         "characters": ["Gon Freecss", "Pitou"],
-        "character_profiles": {
-            "Gon Freecss": "young man, spiky blond hair, brown eyes",
-            "Pitou": "pale figure, long white hair, red eyes",
-        },
+        "character_profiles": [
+            {
+                "name": "Gon Freecss",
+                "gender": "male",
+                "age_appearance": "young man in his late teens",
+                "profile": (
+                    "spiky blond hair, bright brown eyes, tan skin, green "
+                    "hunter vest with yellow trim"
+                ),
+            },
+            {
+                "name": "Pitou",
+                "gender": "androgynous",
+                "age_appearance": "pale humanoid child",
+                "profile": (
+                    "long white hair, red eyes, royal-guard carapace armor, "
+                    "four arms, inhuman grace"
+                ),
+            },
+        ],
         "scenes": [_scene_payload(index) for index in range(1, scene_count + 1)],
     }
     plan.update(overrides)
@@ -623,7 +639,16 @@ def test_plan_json_schema_is_developer_api_safe() -> None:
 def test_plan_to_manifest_slugifies_character_profile_keys() -> None:
     """comfy.cast_characters looks profiles up BY SLUG: 'Adult Gon' must land
     as 'adult_gon' even when Gemini returns display names with spaces/case."""
-    plan = _plan(character_profiles={"Adult Gon": "mature man, long blond hair"})
+    plan = _plan(
+        character_profiles=[
+            {
+                "name": "Adult Gon",
+                "gender": "male",
+                "age_appearance": "mature man",
+                "profile": "long blond hair tied back, weathered skin, green cloak",
+            }
+        ]
+    )
     manifest = plan_to_manifest(
         plan,
         _planned_segments(plan),
@@ -636,7 +661,108 @@ def test_plan_to_manifest_slugifies_character_profile_keys() -> None:
     )
     assert "adult_gon" in manifest.character_profiles
     assert "Adult Gon" not in manifest.character_profiles
-    assert manifest.character_profiles["adult_gon"] == "mature man, long blond hair"
+    # The manifest contract stays a flat dict[str, str]: the structured plan
+    # is stamped into one rich string per character.
+    assert manifest.character_profiles["adult_gon"] == (
+        "mature man (male). long blond hair tied back, weathered skin, green cloak"
+    )
+
+
+def test_gemini_character_profile_enforces_richness() -> None:
+    """The empty {} cast was the gon_vs_pitou failure: a one-line profile is
+    not a casting sheet. Pin the per-profile contract."""
+    from studio.gemini_director import GeminiCharacterProfile
+
+    profile = GeminiCharacterProfile.model_validate(
+        {
+            "name": "Gon Freecss",
+            "gender": "male",
+            "age_appearance": "young man in his late teens",
+            "profile": "spiky blond hair, bright brown eyes, green hunter vest",
+        }
+    )
+    assert profile.name == "Gon Freecss"
+    # Too-short profile text is rejected.
+    with pytest.raises(ValidationError, match="profile"):
+        GeminiCharacterProfile.model_validate(
+            {
+                "name": "Gon Freecss",
+                "gender": "male",
+                "age_appearance": "young man",
+                "profile": "blond hair",
+            }
+        )
+    # Unknown gender values are rejected.
+    with pytest.raises(ValidationError, match="gender"):
+        GeminiCharacterProfile.model_validate(
+            {
+                "name": "Pitou",
+                "gender": "sparkle_fairy",
+                "age_appearance": "pale child",
+                "profile": "long white hair, red eyes, carapace armor plating",
+            }
+        )
+
+
+def test_plan_rejects_characters_without_profiles() -> None:
+    """A plan listing characters MUST ship a structured profile per name:
+    an empty profile list alongside a non-empty cast is the exact failure
+    that produced {} in the manifest and headless-torso casting."""
+    with pytest.raises(ValidationError, match="one structured profile per character"):
+        _plan(character_profiles=[])
+
+
+def test_plan_allows_environment_only_cast() -> None:
+    """No characters at all (pure environment reel): empty cast AND empty
+    profiles validate — the guard only fires on a mismatch."""
+    plan = _plan(characters=[], character_profiles=[])
+    assert plan.character_profiles == []
+
+
+def test_plan_json_schema_keeps_structured_profiles() -> None:
+    """``character_profiles`` must stay a LIST OF OBJECTS on the wire: the
+    old ``dict[str, str]`` lost additionalProperties in _sanitize_schema and
+    Gemini Structured Outputs answered ``{}``."""
+    schema = _plan_json_schema()
+    profiles = schema["properties"]["character_profiles"]
+    assert profiles["type"] == "array"
+    items = profiles["items"]
+    if "$ref" in items:  # nested models land in $defs on the wire
+        items = schema["$defs"][items["$ref"].split("/")[-1]]
+    assert items["type"] == "object"
+    assert set(items["properties"]) >= {"name", "gender", "age_appearance", "profile"}
+    assert set(items.get("required", [])) >= {"name", "gender", "age_appearance", "profile"}
+
+
+def test_plan_scene_camera_metadata_stamps_scenes() -> None:
+    """shot_type / has_clear_face / crop_anchor ride the plan into the
+    manifest so casting, cropping and QA can use them downstream."""
+    scenes = [_scene_payload(index) for index in range(1, 9)]
+    scenes[0]["shot_type"] = "face_portrait"
+    scenes[0]["has_clear_face"] = True
+    scenes[1]["shot_type"] = "silhouette"
+    scenes[1]["has_clear_face"] = False
+    scenes[2]["crop_anchor"] = "left"
+    plan = _plan(scenes=scenes)
+    manifest = plan_to_manifest(
+        plan,
+        _planned_segments(plan),
+        project_slug="x",
+        language="ja",
+        aspect_ratio="9:16",
+        style_mode="story",
+        subtitle_language=None,
+        source_video_path="00_source/source.mp4",
+    )
+    assert manifest.scenes[0].shot_type == "face_portrait"
+    assert manifest.scenes[0].has_clear_face is True
+    assert manifest.scenes[1].shot_type == "silhouette"
+    assert manifest.scenes[1].has_clear_face is False
+    assert manifest.scenes[2].crop_anchor == "left"
+    # Scenes without metadata keep the schema defaults.
+    assert manifest.scenes[3].shot_type is None
+    assert manifest.scenes[3].has_clear_face is None
+    assert manifest.scenes[3].crop_anchor == "center"
 
 
 def test_plan_to_manifest_rejects_scene_count_mismatch() -> None:
@@ -686,11 +812,12 @@ def _wire_extract(
     project_dir = tmp_path / "project"
     (project_dir / "00_source").mkdir(parents=True)
     (project_dir / "00_source" / "source.mp4").write_bytes(b"fake")
-    calls: dict[str, Any] = {"segments": [], "frames": []}
+    calls: dict[str, Any] = {"segments": [], "frames": [], "anchors": []}
     monkeypatch.setattr(v2v, "_probe_duration", lambda source: duration)
 
     def fake_export(source: Path, dest: Path, start: float, length: float, **kwargs: Any) -> None:
         calls["segments"].append((start, length, kwargs.get("aspect_ratio")))
+        calls["anchors"].append(kwargs.get("crop_anchor"))
         dest.write_bytes(b"seg")
 
     def fake_frame(video: Path, dest: Path, offsets: list[float]) -> None:
@@ -835,6 +962,20 @@ def test_extract_carries_visual_hint_and_requires_source(
     empty_dir.mkdir()
     with pytest.raises(FileNotFoundError, match="run fetch_source_video first"):
         v2v.extract_planned_segments(empty_dir, scenes)
+
+
+def test_extract_propagates_scene_crop_anchor(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Each planned scene's crop_anchor steers its segment export: the
+    center-crop of _crop_filter keeps the subject Gemini described instead
+    of blindly centering every cut."""
+    wired = _wire_extract(monkeypatch, tmp_path, duration=30.0)
+    scenes = _extract_scenes([(0.0, 3.0), (3.0, 6.0), (6.0, 9.0)])
+    scenes[0] = scenes[0].model_copy(update={"crop_anchor": "left"})
+    scenes[2] = scenes[2].model_copy(update={"crop_anchor": "right"})
+    v2v.extract_planned_segments(wired["project_dir"], scenes)
+    assert wired["calls"]["anchors"] == ["left", "center", "right"]
 
 
 # ---------------------------------------------------------------------------

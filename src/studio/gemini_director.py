@@ -26,7 +26,7 @@ import contextlib
 import re
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from google import genai
 from google.genai import types
@@ -156,6 +156,33 @@ class GeminiPlannedScene(BaseModel):
         min_length=3,
         description="Concrete, recordable sound design cue (MMAudio-compatible).",
     )
+    shot_type: Literal[
+        "face_portrait", "medium", "wide", "back_view", "silhouette",
+        "macro_detail", "environment",
+    ] | None = Field(
+        default=None,
+        description=(
+            "Shot framing observed in the source: face_portrait / medium / "
+            "wide / back_view / silhouette / macro_detail / environment. "
+            "Drives casting, cropping and auto-QA exemptions downstream."
+        ),
+    )
+    has_clear_face: bool | None = Field(
+        default=None,
+        description=(
+            "False when the shot shows NO clear human face (faceless shadow "
+            "specter, back of head, torso-only): auto-QA must not demand "
+            "realistic eyes on such frames. True for a frontal, clearly "
+            "visible face. None when the shot shows no person at all."
+        ),
+    )
+    crop_anchor: Literal["left", "center", "right"] = Field(
+        default="center",
+        description=(
+            "Horizontal anchor for the segment crop: where the subject sits "
+            "in the source frame (left edge / centered / right edge)."
+        ),
+    )
 
     @model_validator(mode="after")
     def _validate_window(self) -> GeminiPlannedScene:
@@ -163,6 +190,33 @@ class GeminiPlannedScene(BaseModel):
             msg = f"scene end_sec ({self.end_sec}) must be after start_sec ({self.start_sec})"
             raise ValueError(msg)
         return self
+
+
+class GeminiCharacterProfile(BaseModel):
+    """One character's non-negotiable live-action casting sheet.
+
+    A structured object (NOT a one-line string): the gon_vs_pitou run
+    answered ``{}`` for the whole cast because the flat ``dict[str, str]``
+    schema dropped its open-world contract under Gemini Structured Outputs.
+    A list of objects keeps the wire schema Developer-API-safe and forces
+    per-field richness.
+    """
+
+    name: str = Field(min_length=1, description="Character display name.")
+    gender: Literal["male", "female", "androgynous", "non_human"] = Field(
+        description="Apparent gender of the live-action performer to cast."
+    )
+    age_appearance: str = Field(
+        min_length=3,
+        description="Apparent age of the performer (e.g. 'young man in his late teens').",
+    )
+    profile: str = Field(
+        min_length=20,
+        description=(
+            "Exact hair color/style, eye color, marks/tattoos with colors and "
+            "iconic wardrobe — the full casting sheet, never a one-liner."
+        ),
+    )
 
 
 class GeminiVideoPlan(BaseModel):
@@ -190,9 +244,13 @@ class GeminiVideoPlan(BaseModel):
     cta_comment_question: str = Field(description="Final comment-driving question.")
     voice_instruct: str = Field(description="Manifest-level narration voice direction.")
     characters: list[str] = Field(description="Main character display names.")
-    character_profiles: dict[str, str] = Field(
-        default_factory=dict,
-        description="Fixed live-action visual sheet per character (name -> profile).",
+    character_profiles: list[GeminiCharacterProfile] = Field(
+        default_factory=list,
+        description=(
+            "One structured casting sheet per character (name, gender, "
+            "age_appearance, profile). A plan listing characters MUST ship "
+            "one profile per name."
+        ),
     )
     scenes: list[GeminiPlannedScene] = Field(
         description=f"{_MIN_PLAN_SCENES}..max_scenes planned shots."
@@ -216,6 +274,16 @@ class GeminiVideoPlan(BaseModel):
             msg = (
                 f"a Gemini plan needs at least {_MIN_PLAN_SCENES} scenes, "
                 f"got {len(self.scenes)}"
+            )
+            raise ValueError(msg)
+        if self.characters and not self.character_profiles:
+            # The empty-cast failure: characters listed but ZERO structured
+            # profiles -> manifest.character_profiles == {} -> casting from
+            # hand/headless-torso frames hallucinated faces.
+            msg = (
+                "a plan listing characters must ship one structured profile "
+                f"per character in character_profiles "
+                f"({len(self.characters)} characters, 0 profiles)"
             )
             raise ValueError(msg)
         return self
@@ -259,11 +327,21 @@ object.
   names in `characters` (e.g. "Kite", "Eren Yeager", "Levi Ackerman",
   "Colossal Titan", "Adult Gon") — never generic labels like "the man" or
   "main character".
-- `character_profiles` maps each name to its non-negotiable live-action
-  visual sheet: apparent ethnicity, exact hair color/style, exact eye color,
-  marks/tattoos with colors, iconic wardrobe.
+- `character_profiles` is a LIST of structured casting sheets — ONE object per
+  character in `characters`, never empty when characters are listed:
+  `name` (the canonical name), `gender` ("male" / "female" / "androgynous" /
+  "non_human"), `age_appearance` (e.g. "young man in his late teens") and
+  `profile` (the non-negotiable live-action visual sheet: apparent ethnicity,
+  exact hair color/style, exact eye color, marks/tattoos with colors, iconic
+  wardrobe — a full sheet, never a one-liner).
 - A shot's `character_refs` lists the NAMES of the main characters visible in
   it; background extras and empty/environment shots carry an EMPTY list.
+- Every shot declares its `shot_type` (face_portrait / medium / wide /
+  back_view / silhouette / macro_detail / environment), its `has_clear_face`
+  (false for faceless shadow specters, backs of heads, torso-only shots) and
+  the `crop_anchor` ("left" / "center" / "right") where the subject sits in
+  the source frame — the pipeline crops and casts from these, so they must
+  match what is literally visible.
 - Never invent characters that do not appear in the source.
 
 # AUDIO: LISTEN TO THE REAL DIALOGUE
@@ -770,6 +848,12 @@ def plan_to_manifest(
                 # ground truth, stamped from the segment (carried by
                 # extract_planned_segments) exactly like the local VLM hint.
                 "visual_hint": (segment.get("visual_hint") or "").strip() or None,
+                # Shot metadata the pipeline consumes downstream: casting
+                # (cast_characters), cropping (extract_planned_segments) and
+                # auto-QA (the faceless doll-eyes exemption).
+                "shot_type": scene.shot_type,
+                "has_clear_face": scene.has_clear_face,
+                "crop_anchor": scene.crop_anchor,
             }
         )
     # Same total-duration absorption as the local Director finalizer: the
@@ -800,9 +884,12 @@ def plan_to_manifest(
         "voice_instruct": plan.voice_instruct,
         "characters": plan.characters,
         # comfy.cast_characters looks profiles up BY SLUG: normalize the keys
-        # so "Adult Gon" still matches the "adult_gon" scene reference.
+        # so "Adult Gon" still matches the "adult_gon" scene reference. The
+        # structured plan is stamped into the manifest's flat dict[str, str]
+        # contract: "age (gender). full casting sheet".
         "character_profiles": {
-            slugify_name(k): v for k, v in plan.character_profiles.items()
+            slugify_name(p.name): f"{p.age_appearance} ({p.gender}). {p.profile}"
+            for p in plan.character_profiles
         },
         "v2v_mode": True,
         "target_duration_sec": round(sum(scene["duration_sec"] for scene in stamped), 1),

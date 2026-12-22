@@ -908,6 +908,52 @@ def test_audit_scene_context_reports_mechanical_facts() -> None:
     )
 
 
+def test_audit_scene_context_faceless_exemption_reads_hint_and_metadata() -> None:
+    """scene_08 sabotage chain: its image_prompt carried NO faceless marker
+    while its Bloque 8 visual_hint said "faceless", so the doll-eyes exemption
+    never fired and auto-QA rewrote the intended light flares. The exemption
+    must read the hint AND the shot metadata (has_clear_face / shot_type)."""
+    def scene(**overrides: Any) -> Scene:
+        base: dict[str, Any] = {
+            "scene_id": 1,
+            "duration_sec": 2.0,
+            "image_prompt": "Photorealistic 35mm live-action frame, dark fantasy film still",
+            "motion_prompt": "slow push-in over the composition",
+            "camera_movement": "static",
+            "sfx_cue": "wind",
+        }
+        base.update(overrides)
+        return Scene(**base)
+
+    # The visual_hint carries the marker even though image_prompt does not.
+    assert "faceless/dark-silhouette shot" in vision._audit_scene_context(
+        scene(
+            character_refs=["gon"],
+            visual_hint="1 person visible: faceless shadow specter, no visible face",
+        ),
+        ("faceless",),
+    )
+    # Explicit metadata: has_clear_face=False or a faceless shot_type.
+    assert "faceless/dark-silhouette shot" in vision._audit_scene_context(
+        scene(character_refs=["gon"], has_clear_face=False), ("faceless",)
+    )
+    for shot_type in ("silhouette", "back_view"):
+        assert "faceless/dark-silhouette shot" in vision._audit_scene_context(
+            scene(character_refs=["gon"], shot_type=shot_type), ("faceless",)
+        )
+    # A frontal face shot (or a face_portrait) keeps the exemption OFF.
+    frontal = vision._audit_scene_context(
+        scene(
+            character_refs=["gon"],
+            visual_hint="1 person visible: close-up of a young man's face with amber eyes",
+            shot_type="face_portrait",
+            has_clear_face=True,
+        ),
+        ("faceless",),
+    )
+    assert "faceless/dark-silhouette shot" not in frontal
+
+
 def test_audit_keyframes_marks_failures_and_persists(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1101,6 +1147,86 @@ def test_qa_retry_keyframes_applies_targeted_reinforcements(
         ", completely clean bottom frame edge with uninterrupted floor surface"
     )
     # The old seed (which reproduced the defect) is gone; statuses persisted.
+    assert all(scene.seed is None for scene in manifest.scenes)
+    assert all(scene.image_status == "rendered" for scene in manifest.scenes)
+    persisted = json.loads((project / "manifest.json").read_text())
+    assert all(item["image_status"] == "rendered" for item in persisted["scenes"])
+
+
+def test_qa_retry_keyframes_skips_doll_eyes_reinforcement_for_faceless_scenes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """scene_08: the inspector read the INTENDED white light flares of a
+    faceless shadow specter as doll_or_laser_eyes. Appending ", natural
+    normal-sized human eyes catching soft dim ambient light" to a faceless
+    shot destroys it — the reinforcement is skipped for faceless scenes
+    (hint marker or shot metadata), while the scene still gets a fresh seed
+    and one re-render. Clear-face scenes keep the reinforcement, and
+    face-agnostic defects (extra_person) still reinforce faceless scenes:
+    the guard is scoped to the eye reinforcement ONLY."""
+    project = tmp_path / "proj"
+    (project / "01_images").mkdir(parents=True)
+    manifest = _qa_manifest(
+        [
+            _qa_scene(
+                1,
+                character_refs=["specter"],
+                visual_hint="1 person visible: faceless shadow specter, white light flares",
+            ),
+            _qa_scene(
+                2,
+                character_refs=["gon"],
+                shot_type="silhouette",
+            ),
+            _qa_scene(3, character_refs=["gon"]),  # control: clear face
+            _qa_scene(  # faceless + face-agnostic defect: still reinforced
+                4,
+                character_refs=["gon"],
+                has_clear_face=False,
+            ),
+        ]
+    )
+    original_prompts = [scene.image_prompt for scene in manifest.scenes]
+    audit_results = [
+        {"scene_id": 1, "pass": False, "defect": "doll_or_laser_eyes", "reason": "flares"},
+        {"scene_id": 2, "pass": False, "defect": "doll_or_laser_eyes", "reason": "flares"},
+        {"scene_id": 3, "pass": False, "defect": "doll_or_laser_eyes", "reason": "lasers"},
+        {"scene_id": 4, "pass": False, "defect": "extra_person", "reason": "extra body"},
+    ]
+    rendered: list[int] = []
+
+    def fake_render(project_dir: Path, scene: Scene, settings: Any, client: Any,
+                    landscape: bool = False, v2v_mode: bool = False) -> tuple[Path, int]:
+        rendered.append(scene.scene_id)
+        dest = project_dir / "01_images" / comfy.scene_asset_filename(scene.scene_id, "png")
+        dest.write_bytes(b"png")
+        return dest, 4242
+
+    monkeypatch.setattr(comfy, "_render_one_image", fake_render)
+
+    results = comfy.qa_retry_keyframes(
+        project, manifest, audit_results=audit_results,
+        settings=make_settings(), client=object(),
+    )
+
+    assert rendered == [1, 2, 3, 4]  # every failed scene still re-renders once
+    assert [result.status for result in results] == ["rendered"] * 4
+    s1, s2, s3, s4 = manifest.scenes
+    # Faceless scenes (visual_hint marker / shot_type silhouette): eye
+    # reinforcement SKIPPED, prompt UNTOUCHED.
+    assert s1.image_prompt == original_prompts[0]
+    assert s2.image_prompt == original_prompts[1]
+    # Clear-face control: the eye reinforcement still applies.
+    assert s3.image_prompt == original_prompts[2] + (
+        ", natural normal-sized human eyes catching soft dim ambient light"
+    )
+    # Faceless + face-agnostic defect: the extra_person reinforcement STILL
+    # applies (the guard is scoped to doll_or_laser_eyes only).
+    assert s4.image_prompt == original_prompts[3] + (
+        ", single solo subject only, completely empty floor and background "
+        "around them"
+    )
+    # Fresh seed + persisted statuses, as in the normal retry path.
     assert all(scene.seed is None for scene in manifest.scenes)
     assert all(scene.image_status == "rendered" for scene in manifest.scenes)
     persisted = json.loads((project / "manifest.json").read_text())

@@ -444,13 +444,43 @@ AUDIT_PROMPT = (
     "the defects is visible, answer pass=true with defect 'none'."
 )
 
+#: Shot framings that by definition show NO clear human face: auto-QA must
+#: never demand realistic eyes on them (a silhouette or a back-of-head has no
+#: face to judge).
+_FACELESS_SHOT_TYPES = ("silhouette", "back_view")
+
+
+def scene_is_faceless(scene: Scene, faceless_markers: tuple[str, ...]) -> bool:
+    """True when the shot shows NO clear human face (any one signal suffices).
+
+    A faceless/dark-silhouette shot is declared by text markers in
+    ``image_prompt`` OR in the Bloque 8 ``visual_hint``, by explicit
+    ``has_clear_face=False`` metadata, or by a faceless ``shot_type``. Such a
+    shot has no normal human face to judge, so auto-QA must not flag
+    doll/laser eyes on it. The gon_vs_pitou scene_08 sabotage: its
+    ``visual_hint`` said "faceless" while its ``image_prompt`` carried no
+    marker, so the old image_prompt-only check missed it and the QA retry
+    rewrote the intended white light flares into doll eyes.
+    """
+    image_prompt = (scene.image_prompt or "").lower()
+    hint = (scene.visual_hint or "").lower()
+    if any(marker in image_prompt for marker in faceless_markers):
+        return True
+    if any(marker in hint for marker in faceless_markers):
+        return True
+    if scene.has_clear_face is False:
+        return True
+    return (scene.shot_type or "") in _FACELESS_SHOT_TYPES
+
 
 def _audit_scene_context(scene: Scene, faceless_markers: tuple[str, ...]) -> str:
     """Mechanical, manifest-derived facts the QC inspector needs per frame.
 
     The allowed headcount comes from ``character_refs`` (never from the VLM's
-    own guess), the faceless expectation from the scene prompt's markers, and
-    the Bloque 8 ground truth from ``visual_hint`` when present. With ZERO
+    own guess), the faceless expectation from every faceless signal (prompt /
+    ``visual_hint`` markers, ``has_clear_face`` metadata, ``shot_type`` — see
+    :func:`scene_is_faceless`), and the Bloque 8 ground truth from
+    ``visual_hint`` when present. With ZERO
     character refs the Bloque 8 hint decides between a truly empty shot
     (stray_person applies) and an anonymous-extras shot (the extras are
     expected; stray_person does NOT apply) — see :func:`v2v_scene_has_people`.
@@ -479,8 +509,7 @@ def _audit_scene_context(scene: Scene, faceless_markers: tuple[str, ...]) -> str
         lines.append("- EXACTLY ONE person is allowed in this frame.")
     else:
         lines.append(f"- {ref_count} people are allowed in this frame.")
-    image_prompt = (scene.image_prompt or "").lower()
-    if any(marker in image_prompt for marker in faceless_markers):
+    if scene_is_faceless(scene, faceless_markers):
         lines.append(
             "- This is a faceless/dark-silhouette shot: NO normal human face "
             "is expected, so doll_or_laser_eyes does not apply."

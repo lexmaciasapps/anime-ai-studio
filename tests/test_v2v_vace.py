@@ -987,10 +987,10 @@ def test_export_segment_is_silent_16fps(tmp_path: Path, monkeypatch: pytest.Monk
     assert command[command.index("-ss") + 1] == "1.500"
     assert command[command.index("-t") + 1] == "2.500"
     assert command[-1] == "dest.mp4"
-    # Native 9:16 crop by default: no stretching, center-crop to 720x1280.
+    # Native 9:16 crop by default: no stretching, anchor-aware crop to 720x1280.
     assert command[command.index("-vf") + 1] == (
         "scale=720:1280:force_original_aspect_ratio=increase,"
-        "crop=720:1280,setsar=1"
+        "crop=720:1280:(iw-ow)/2:0,setsar=1"
     )
 
 
@@ -1010,10 +1010,64 @@ def test_export_segment_crops_16_9_and_rejects_unknown_aspect(
     command = commands[0]
     assert command[command.index("-vf") + 1] == (
         "scale=1280:720:force_original_aspect_ratio=increase,"
-        "crop=1280:720,setsar=1"
+        "crop=1280:720:(iw-ow)/2:0,setsar=1"
     )
     with pytest.raises(ValueError, match="unsupported aspect_ratio"):
         v2v._crop_filter("1:1")
+
+
+@pytest.mark.parametrize(
+    ("aspect", "anchor", "x_expr"),
+    [
+        ("9:16", "left", "0"),
+        ("9:16", "center", "(iw-ow)/2"),
+        ("9:16", "right", "iw-ow"),
+        ("16:9", "left", "0"),
+        ("16:9", "center", "(iw-ow)/2"),
+        ("16:9", "right", "iw-ow"),
+    ],
+)
+def test_crop_filter_honors_anchor(aspect: str, anchor: str, x_expr: str) -> None:
+    """The horizontal crop offset is anchor-driven in BOTH aspect branches:
+    'left' pins the frame edge, 'right' the opposite edge, 'center' the
+    symmetric midpoint (the historical behavior)."""
+    width, height = ("720", "1280") if aspect == "9:16" else ("1280", "720")
+    assert v2v._crop_filter(aspect, anchor=anchor) == (
+        f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+        f"crop={width}:{height}:{x_expr}:0,setsar=1"
+    )
+
+
+def test_crop_filter_defaults_to_center_anchor() -> None:
+    """Backward compatibility: callers that pass no anchor (segment_source_video,
+    _measure_windows, old manifests) keep the symmetric center crop."""
+    assert v2v._crop_filter("9:16") == v2v._crop_filter("9:16", anchor="center")
+    assert v2v._crop_filter("16:9") == v2v._crop_filter("16:9", anchor="center")
+
+
+def test_crop_filter_rejects_unknown_anchor() -> None:
+    with pytest.raises(ValueError, match="unsupported crop_anchor"):
+        v2v._crop_filter("9:16", anchor="diagonal")
+
+
+def test_export_segment_passes_crop_anchor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commands: list[list[str]] = []
+
+    def fake_run(command: list[str], **kwargs: Any) -> Any:
+        commands.append(list(command))
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr(v2v, "subprocess", SimpleNamespace(run=fake_run))
+    v2v._export_segment(
+        Path("src.mp4"), Path("dest.mp4"), 0.0, 2.5, crop_anchor="left"
+    )
+    command = commands[0]
+    assert command[command.index("-vf") + 1] == (
+        "scale=720:1280:force_original_aspect_ratio=increase,"
+        "crop=720:1280:0:0,setsar=1"
+    )
 
 
 def test_transcribe_segment_deletes_temp_wav(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1272,19 +1326,22 @@ def test_resolve_vace_clip_size_aspect_and_hq() -> None:
 def test_v2v_keyframe_prompt_forces_realistic_human_anatomy() -> None:
     prompt = comfy._v2v_keyframe_prompt(landscape=False, portraits=0)
     # Copying the drawn anime eye proportions produced Pixar doll faces: the
-    # formula must force realistic HUMAN anatomy instead.
+    # formula must describe the desired realistic result 100% positively —
+    # the old "Strictly render realistic HUMAN anatomy ... (PROHIBITED:
+    # oversized cartoon/Pixar anime eyes ...)" negation-fed the very tokens
+    # it tried to ban.
     assert (
         "Translate the 2D anime frame in picture 1 into an ultra-photorealistic "
         "35mm live-action film still in vertical 9:16 framing" in prompt
     )
     assert (
-        "Strictly render realistic HUMAN anatomy with natural human-sized eyes, "
-        "natural facial proportions, and real bone structure" in prompt
+        "Single unified 35mm cinema film frame with natural realistic human "
+        "facial proportions, normal-sized human eyes, realistic skin texture, "
+        "and natural bone structure" in prompt
     )
-    assert (
-        "PROHIBITED: oversized cartoon/Pixar anime eyes, alien proportions, or "
-        "doll faces" in prompt
-    )
+    # The negation-fed anatomy formula is gone.
+    assert "Strictly render realistic HUMAN anatomy" not in prompt
+    assert "PROHIBITED: oversized cartoon/Pixar anime eyes" not in prompt
     # portraits=0: NO picture-2 clause — referencing a portrait that was
     # never uploaded made Qwen Edit hallucinate a second person.
     assert "picture 2" not in prompt.lower()
@@ -1307,17 +1364,38 @@ def test_v2v_keyframe_prompt_forces_realistic_human_anatomy() -> None:
 
 
 def test_v2v_keyframe_prompt_picture_clause_matches_uploaded_portraits() -> None:
-    # portraits=1: the verbatim picture-2 performer clause.
+    # portraits=1: face/identity ONLY from picture 2 — clothing, pose,
+    # expression and lighting stay pinned to picture 1 (the scene_06
+    # split-screen failure: matching "attire" too let Qwen Edit restyle the
+    # whole frame around the portrait).
     one = comfy._v2v_keyframe_prompt(landscape=False, portraits=1)
     assert (
-        "Match the live-action performer in picture 2 for facial identity, "
-        "hairstyle, and attire" in one
+        "Match ONLY the facial identity, apparent age, gender, and hair "
+        "color/texture of the performer in picture 2; strictly preserve the "
+        "exact clothing, pose, facial expression, and lighting from picture 1"
+        in one
     )
     # portraits=2: both performers are referenced (picture 2 AND picture 3).
     two = comfy._v2v_keyframe_prompt(landscape=False, portraits=2)
     assert (
-        "Match the live-action performers in picture 2 and picture 3 for "
-        "facial identity, hairstyle, and attire" in two
+        "Match ONLY the facial identity, apparent age, gender, and hair "
+        "color/texture of the performers in picture 2 and picture 3; "
+        "strictly preserve the exact clothing, pose, facial expression, and "
+        "lighting from picture 1" in two
+    )
+    # The old attire-matching clause is gone.
+    assert "hairstyle, and attire" not in one
+    assert "hairstyle, and attire" not in two
+
+
+def test_v2v_safe_negative_blocks_split_screen_and_doll_eyes() -> None:
+    """scene_06 came out a split-screen diptych with Pixar eyes: the v2v
+    negative prompt names those failure modes explicitly (it is the ONLY
+    negative the v2v route uses — the classic routes stay empty)."""
+    assert comfy.V2V_SAFE_NEGATIVE == (
+        "split screen, diptych, collage, two panels, anime eyes, "
+        "oversized eyes, doll face, 3d cgi, cartoon, cel shading, "
+        "subtitles, watermark, text"
     )
 
 
@@ -1348,8 +1426,8 @@ def test_v2v_keyframe_prompt_landscape_and_performer_anchor() -> None:
     # portraits > 0: the verbatim formula already pins picture 2 — the old
     # addendum must not duplicate it.
     assert (
-        "Match the live-action performer in picture 2 for facial identity, "
-        "hairstyle, and attire" in prompt
+        "Match ONLY the facial identity, apparent age, gender, and hair "
+        "color/texture of the performer in picture 2" in prompt
     )
     assert "Picture 2 shows the live-action performer" not in prompt
 
@@ -1759,11 +1837,13 @@ def test_cast_characters_v2v_hybrid_uses_web_ref_when_all_frames_score_zero(
     assert state["uploads"] == 1
 
 
-def test_cast_characters_v2v_hybrid_falls_back_to_frame_when_web_finds_nothing(
+def test_cast_characters_v2v_hybrid_skips_when_web_finds_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Web step returns without landing a reference -> the offline frame copy
-    still happens (offline mode never breaks)."""
+    """Every frame scores <= 0 and the web step lands nothing: casting from a
+    faceless/headless torso frame invents a human face (the gon_vs_pitou
+    women). The character is SKIPPED — scenes rely on source frame + text
+    profile instead of a hallucinated portrait."""
     project = _v2v_hint_project(
         tmp_path,
         ["1 person visible: faceless, from behind"] * 4,
@@ -1771,18 +1851,26 @@ def test_cast_characters_v2v_hybrid_falls_back_to_frame_when_web_finds_nothing(
     monkeypatch.setattr(
         comfy, "ensure_character_refs", lambda *a, **kw: []
     )
-    client, _state = make_comfy_mock(view_content=png_bytes())
+    client, state = make_comfy_mock(view_content=png_bytes())
     results = comfy.cast_characters(
         project, ["Kite"], settings=make_settings(), client=client
     )
-    assert [result.status for result in results] == ["cast"]
-    assert (project / "00_refs" / "kite.png").read_bytes() == png_bytes()
+    assert [result.status for result in results] == ["skipped"]
+    assert results[0].detail == (
+        "no clear facial reference available; "
+        "scenes will rely on source frame + text profile"
+    )
+    # No frame copy, no live-action portrait, no uploads.
+    assert not (project / "00_refs" / "kite.png").exists()
+    assert not (project / "00_refs" / "kite_real.png").exists()
+    assert state["uploads"] == 0
 
 
-def test_cast_characters_v2v_hybrid_survives_web_step_crash(
+def test_cast_characters_v2v_hybrid_skips_when_web_step_crashes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A crashing web step warns and still casts from the best frame."""
+    """A crashing web step warns (the warning survives) and the character is
+    still SKIPPED — no faceless-frame cast either way."""
     project = _v2v_hint_project(
         tmp_path,
         ["1 person visible: faceless, from behind"] * 4,
@@ -1792,13 +1880,18 @@ def test_cast_characters_v2v_hybrid_survives_web_step_crash(
         raise RuntimeError("network down")
 
     monkeypatch.setattr(comfy, "ensure_character_refs", boom)
-    client, _state = make_comfy_mock(view_content=png_bytes())
+    client, state = make_comfy_mock(view_content=png_bytes())
     with pytest.warns(UserWarning, match="web reference search failed"):
         results = comfy.cast_characters(
             project, ["Kite"], settings=make_settings(), client=client
         )
-    assert [result.status for result in results] == ["cast"]
-    assert (project / "00_refs" / "kite.png").read_bytes() == png_bytes()
+    assert [result.status for result in results] == ["skipped"]
+    assert results[0].detail == (
+        "no clear facial reference available; "
+        "scenes will rely on source frame + text profile"
+    )
+    assert not (project / "00_refs" / "kite.png").exists()
+    assert state["uploads"] == 0
 
 
 def test_render_images_v2v_no_refs_uploads_only_source_frame(
@@ -1842,7 +1935,7 @@ def test_render_images_v2v_no_refs_uploads_only_source_frame(
     positive, _ = comfy.qwen_text_encode_nodes(workflow)
     text = workflow[positive]["inputs"]["prompt"]
     assert "No cast portrait was uploaded" in text
-    assert "Match the live-action performer in picture 2" not in text
+    assert "Match ONLY the facial identity" not in text
 
 
 def test_render_images_v2v_uses_source_frame_and_portrait(tmp_path: Path) -> None:
@@ -1888,15 +1981,19 @@ def test_render_images_v2v_uses_source_frame_and_portrait(tmp_path: Path) -> Non
         "35mm live-action film still in vertical 9:16 framing" in text
     )
     assert "Replace every animated character" not in text
-    assert "Match the live-action performer in picture 2" in text
+    assert (
+        "Match ONLY the facial identity, apparent age, gender, and hair "
+        "color/texture of the performer in picture 2" in text
+    )
     # The scene's own image_prompt joins at the end as scene/character context.
     assert "Scene and character context: Pain Madara hovering over ruined Konoha at night" in text
     # Picture 2 is the cast portrait (the second upload), so picture 1 — the
     # primary LoadImage feeding FluxKontextImageScale — is the source frame.
     picture2 = workflow[positive]["inputs"]["image2"]
     assert workflow[picture2[0]]["inputs"]["image"] == "upload_2.png"
-    # Empty negative on the image-edit path (never erase cast details).
-    assert workflow[negative]["inputs"]["prompt"] == ""
+    # The v2v route pins split-screen/doll-eye failures through its safe
+    # negative (the classic routes keep the empty negative).
+    assert workflow[negative]["inputs"]["prompt"] == comfy.V2V_SAFE_NEGATIVE
     assert (project / "01_images" / "scene_01.png").is_file()
     persisted = json.loads((project / "manifest.json").read_text(encoding="utf-8"))
     assert persisted["scenes"][0]["image_status"] == "rendered"
@@ -3267,10 +3364,13 @@ def test_render_images_v2v_extras_scene_keeps_human_branch_without_portraits(
     positive, _ = comfy.qwen_text_encode_nodes(workflow)
     text = workflow[positive]["inputs"]["prompt"]
     # Human branch, NOT the environment branch, and no picture-2 clause.
-    assert "Strictly render realistic HUMAN anatomy" in text
+    assert (
+        "Single unified 35mm cinema film frame with natural realistic human "
+        "facial proportions" in text
+    )
     assert "No cast portrait was uploaded" in text
     assert "Pure uninhabited empty environment" not in text
-    assert "Match the live-action performer in picture 2" not in text
+    assert "Match ONLY the facial identity" not in text
 
 
 def test_render_images_v2v_empty_shot_takes_environment_branch(
@@ -3300,4 +3400,4 @@ def test_render_images_v2v_empty_shot_takes_environment_branch(
         positive, _ = comfy.qwen_text_encode_nodes(workflow)
         text = workflow[positive]["inputs"]["prompt"]
         assert "Pure uninhabited empty environment" in text
-        assert "Strictly render realistic HUMAN anatomy" not in text
+        assert "Single unified 35mm cinema film frame" not in text

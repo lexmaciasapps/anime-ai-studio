@@ -269,18 +269,40 @@ def _clean_boundaries(
     return cleaned
 
 
-def _crop_filter(aspect_ratio: str) -> str:
-    """Center-crop video filter landing on the project's exact aspect ratio.
+def _crop_filter(aspect_ratio: str, *, anchor: str = "center") -> str:
+    """Anchor-cropped video filter landing on the project's exact aspect ratio.
 
     ``force_original_aspect_ratio=increase`` scales the source up until it
-    covers the target frame, ``crop`` trims the overflow symmetrically and
-    ``setsar=1`` normalizes the pixel aspect: the segment is never stretched
-    or letterboxed, only cropped — vertical 9:16 TikTok-ready from any source.
+    covers the target frame, ``crop`` trims the overflow at the anchor-driven
+    horizontal offset and ``setsar=1`` normalizes the pixel aspect: the
+    segment is never stretched or letterboxed, only cropped — vertical 9:16
+    TikTok-ready from any source.
+
+    ``anchor`` picks WHERE the crop window sits horizontally: ``"left"`` pins
+    the frame edge, ``"right"`` the opposite edge, ``"center"`` the symmetric
+    midpoint (the historical behavior, kept as the default so every existing
+    caller — ``segment_source_video``, ``_measure_windows``, old manifests —
+    keeps cropping identically). The director declares the anchor per shot so
+    an off-center subject is not blindly centered away.
     """
+    if anchor == "left":
+        x_expr = "0"
+    elif anchor == "center":
+        x_expr = "(iw-ow)/2"
+    elif anchor == "right":
+        x_expr = "iw-ow"
+    else:
+        raise ValueError(f"unsupported crop_anchor for segment export: {anchor!r}")
     if aspect_ratio == "9:16":
-        return "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,setsar=1"
+        return (
+            "scale=720:1280:force_original_aspect_ratio=increase,"
+            f"crop=720:1280:{x_expr}:0,setsar=1"
+        )
     if aspect_ratio == "16:9":
-        return "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720,setsar=1"
+        return (
+            "scale=1280:720:force_original_aspect_ratio=increase,"
+            f"crop=1280:720:{x_expr}:0,setsar=1"
+        )
     raise ValueError(f"unsupported aspect_ratio for segment export: {aspect_ratio!r}")
 
 
@@ -291,11 +313,13 @@ def _export_segment(
     length: float,
     *,
     aspect_ratio: str = "9:16",
+    crop_anchor: str = "center",
 ) -> None:
     """Silent 16 fps re-encode of one source window (``-an``: no source audio).
 
     The ``-vf`` crop lands every segment (and therefore its representative
-    frame) on the project's exact 9:16 / 16:9 proportions without stretching.
+    frame) on the project's exact 9:16 / 16:9 proportions without stretching,
+    anchored horizontally by ``crop_anchor``.
     """
     command = [
         "ffmpeg",
@@ -308,7 +332,7 @@ def _export_segment(
         str(source),
         "-an",
         "-vf",
-        _crop_filter(aspect_ratio),
+        _crop_filter(aspect_ratio, anchor=crop_anchor),
         "-r",
         str(SEGMENT_FPS),
         "-c:v",
@@ -1119,7 +1143,14 @@ def extract_planned_segments(
         length = end - start
         seg_path = out_dir / f"seg_{index:02d}.mp4"
         frame_path = out_dir / f"frame_{index:02d}.png"
-        _export_segment(source, seg_path, start, length, aspect_ratio=aspect_ratio)
+        _export_segment(
+            source,
+            seg_path,
+            start,
+            length,
+            aspect_ratio=aspect_ratio,
+            crop_anchor=scene.crop_anchor,
+        )
         # best_frame_sec is video time; the segment export starts at 0, so
         # the frame candidates sit at the best instant relative to the
         # segment, ±0.25 s, clamped inside the segment and deduplicated.

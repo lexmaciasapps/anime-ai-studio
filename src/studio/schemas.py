@@ -174,6 +174,36 @@ class Scene(BaseModel):
             "None when vision was skipped or disabled."
         ),
     )
+    shot_type: Literal[
+        "face_portrait", "medium", "wide", "back_view", "silhouette",
+        "macro_detail", "environment",
+    ] | None = Field(
+        default=None,
+        description=(
+            "Director-declared shot framing: face_portrait / medium / wide / "
+            "back_view / silhouette / macro_detail / environment. Drives "
+            "casting, cropping and auto-QA exemptions (a silhouette or "
+            "back-view shot has no face to judge). None when the plan did "
+            "not declare one (backward compatible with old manifests)."
+        ),
+    )
+    has_clear_face: bool | None = Field(
+        default=None,
+        description=(
+            "False when the shot shows NO clear human face (faceless shadow "
+            "specter, back of head, torso-only): auto-QA must not demand "
+            "realistic eyes on such frames. None when unknown."
+        ),
+    )
+    crop_anchor: Literal["left", "center", "right"] = Field(
+        default="center",
+        description=(
+            "Horizontal anchor of the segment/frame crop: 'left' pins the "
+            "frame edge, 'right' the opposite edge, 'center' the symmetric "
+            "midpoint (the historical behavior). Keeps the subject the "
+            "director described instead of blindly centering every cut."
+        ),
+    )
 
     @field_validator("character_refs")
     @classmethod
