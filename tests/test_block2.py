@@ -1371,11 +1371,13 @@ def test_render_images_with_character_refs_end_to_end(tmp_path) -> None:
     assert state["prompts"] == 1
     assert (project / "01_images" / "scene_01.png").is_file()
     assert manifest.scenes[0].image_status == "rendered"
-    # The Qwen Edit path forces an empty negative prompt: a non-empty scene
-    # negative could push the model to erase tattoos or dyed anime hair.
+    # Live-Action Actor-First default: the classic Qwen Edit character route
+    # shares the v2v safe negative — keyframes must come out photorealistic
+    # 35mm, never 2D/anime/lineart (the old empty negative let 2D faces leak
+    # through onto the live-action cast).
     sent = state["workflows"][0]
     positive, negative = comfy.qwen_text_encode_nodes(sent)
-    assert sent[negative]["inputs"]["prompt"] == ""
+    assert sent[negative]["inputs"]["prompt"] == comfy.V2V_SAFE_NEGATIVE
     assert sent[positive]["inputs"]["prompt"] == manifest.scenes[0].image_prompt
     assert manifest.scenes[0].image_path == "01_images/scene_01.png"
     assert isinstance(manifest.scenes[0].seed, int)

@@ -178,6 +178,21 @@ _OVERLAY_ERASE_CLAUSE = (
     "watermarks at the bottom."
 )
 
+# Live-Action Actor-First casting prompt: when a NON-v2v project has NO anime
+# reference on disk but the Director wrote a ``character_profiles`` sheet,
+# Z-Image-Turbo casts the actor from TEXT ONLY — a clean studio headshot,
+# head and shoulders only (the identity reference for every keyframe). The
+# sheet describes face/apparent gender/apparent age/hair/eyes and the
+# UPPER-BODY garment only, so legwear never leaks into the face portrait.
+# ``{profile}`` is the Director sheet for that character.
+PROFILE_CASTING_PROMPT = (
+    "Ultra-photorealistic 35mm cinema casting headshot portrait, "
+    "head and shoulders only, facing forward, neutral dark studio "
+    "background, crisp soft studio key light, natural realistic human "
+    "proportions, natural-sized human eyes, realistic skin pores and "
+    "real hair strands. Character: {profile}"
+)
+
 
 @dataclass(frozen=True)
 class CastResult:
@@ -1405,6 +1420,51 @@ def cast_characters(
                     )
                 )
                 continue
+            # Live-Action Actor-First default: a NON-v2v project (the
+            # erase_overlays gate excludes --strict-v2v) whose Director wrote
+            # a character_profiles sheet and has NO anime reference on disk
+            # casts the actor from TEXT ONLY — Z-Image-Turbo renders a clean
+            # studio headshot (no upload, no web search, no source frame).
+            # The portrait becomes picture 1/2 of every keyframe that
+            # references the character (v2v_mode=False routes keyframes
+            # through the classic Qwen Edit character path).
+            profile = (character_profiles or {}).get(slug, "")
+            if not refs and profile and not erase_overlays:
+                try:
+                    workflow = patch_z_image_workflow(
+                        load_workflow(Z_IMAGE_WORKFLOW),
+                        prompt=PROFILE_CASTING_PROMPT.format(profile=profile),
+                        # Identity reference only: the safe negative guards
+                        # the photorealistic 35mm sheet (never 2D/anime).
+                        negative_prompt=V2V_SAFE_NEGATIVE,
+                        # Fixed portrait framing, never the reel aspect.
+                        width=Z_IMAGE_WIDTH,
+                        height=Z_IMAGE_HEIGHT,
+                        seed=_new_seed(),
+                    )
+                    prompt_id = queue_prompt(client, base_url, workflow, client_id)
+                    entry = wait_for_completion(
+                        client, base_url, prompt_id, client_id=client_id
+                    )
+                    items = extract_output_items(entry)
+                    if not items:
+                        raise RuntimeError(
+                            "ComfyUI returned no output for the casting prompt"
+                        )
+                    download_view(client, base_url, items[0], real_path)
+                except _RENDER_ERRORS as exc:
+                    results.append(CastResult(name, "failed", detail=str(exc)))
+                    continue
+                results.append(
+                    CastResult(
+                        name,
+                        "cast",
+                        path=real_path,
+                        detail="actor-first portrait generated from the "
+                        "Director character profile (Z-Image-Turbo)",
+                    )
+                )
+                continue
             if not refs:
                 # Bloque 7 hybrid auto-cast: score the character's source
                 # frames by visual_hint. A positively scored frame (face /
@@ -1634,11 +1694,14 @@ def _scene_uses_portrait_refs(scene: Scene) -> bool:
     lowered = f"{scene.image_prompt} {scene.visual_hint or ''}".lower()
     return not any(re.search(pattern, lowered) for pattern in _PORTRAIT_GATE_MARKERS)
 
-# The ONLY negative prompt the v2v image-edit route uses (classic routes keep
-# the empty negative). It names every known 2D->real translation failure mode:
-# the 2D art style itself (2d/anime/anime face/lineart/cel shading/flat color/
-# cartoon/illustration/drawing — the gon_vs_pitou_v5 keyframes kept 2D faces
-# pasted onto the translation), the split-screen diptych and the
+# The safe negative shared by the photorealistic KEYFRAME/CASTING routes:
+# v2v keyframes, the classic Qwen Edit character route and actor-first
+# Z-Image casting (classic casting from manual refs keeps it empty — any
+# negative token could push Qwen Edit to erase facial tattoos or "normalize"
+# dyed anime hair). It names every known 2D->real translation failure mode:
+# the 2D art style itself (2d/anime/anime face/lineart/cel shading/flat
+# color/cartoon/illustration/drawing — the gon_vs_pitou_v5 keyframes kept 2D
+# faces pasted onto the translation), the split-screen diptych and the
 # doll-face/oversized-eyes artifact (scene_06), and burned-in text.
 V2V_SAFE_NEGATIVE = (
     "2d, anime, anime face, lineart, cel shading, flat color, cartoon, "
@@ -1836,9 +1899,9 @@ def _render_one_image(
             ),
             # The v2v route names its known failure modes (2D-artifact
             # leftovers, split-screen diptych, Pixar doll eyes, burned-in
-            # subtitles) in a safe negative; the classic routes keep the
-            # empty negative because a scene negative could push Qwen Edit to
-            # erase tattoos or dye anime hair back to natural colors.
+            # subtitles) in a safe negative; the classic Qwen Edit routes
+            # (character keyframes below, Z-Image casting) share the same
+            # safe negative so every photorealistic frame stays 35mm.
             negative_prompt=V2V_SAFE_NEGATIVE,
             seed=seed,
         )
@@ -1856,10 +1919,12 @@ def _render_one_image(
             load_workflow(QWEN_WORKFLOW),
             uploaded_images=uploaded_images,
             prompt=scene.image_prompt,
-            # Empty negative on the character path: a scene negative could push
-            # Qwen Edit to erase tattoos or dye anime hair back to natural colors.
+            # Live-Action Actor-First default: the classic character route
+            # shares the v2v safe negative — keyframes must come out
+            # photorealistic 35mm, never 2D/anime/lineart (the old empty
+            # negative let 2D faces leak through onto the live-action cast).
             # (Z-Image-Turbo environment shots keep scene.negative_prompt.)
-            negative_prompt="",
+            negative_prompt=V2V_SAFE_NEGATIVE,
             seed=seed,
         )
     else:

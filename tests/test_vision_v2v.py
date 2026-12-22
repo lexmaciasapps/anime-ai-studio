@@ -1781,3 +1781,154 @@ def test_audit_scene_context_extras_vs_empty_shot() -> None:
 
     no_hint = vision._audit_scene_context(_extras_scene(), ("faceless",))
     assert "ZERO people are allowed" in no_hint
+
+
+# ---------------------------------------------------------------------------
+# Auto-QA false-positive hardening: manifest-derived exemptions override a
+# VLM verdict that contradicts the mechanical scene facts
+# ---------------------------------------------------------------------------
+
+
+def _audit_frame_verdict(
+    tmp_path: Path, scene: Scene, defect: str, *, reason: str = "inspector verdict"
+) -> dict[str, Any]:
+    """One ``_audit_one_frame`` call with a queued FAIL verdict from the VLM.
+
+    The inspector always answers ``pass=false`` with ``defect``; the filter
+    under test decides whether the manifest exempts that defect.
+    """
+    frame = tmp_path / "scene_01.png"
+    frame.write_bytes(png_bytes())
+    processor = _FakeProcessor(
+        json.dumps({"pass": False, "defect": defect, "reason": reason})
+    )
+    return vision._audit_one_frame(
+        _FakeModel(), processor, frame, scene, comfy._FACELESS_SHOT_MARKERS
+    )
+
+
+def test_audit_filter_suppresses_stray_person_when_the_manifest_has_people(
+    tmp_path: Path,
+) -> None:
+    """stray_person is only real on a shot the manifest says is EMPTY: cast
+    characters or Bloque 8 people in the hint mean the frame legitimately
+    contains people, so the verdict is a false positive and is suppressed."""
+    # Cast characters present: the brief allowed people.
+    cast = _extras_scene(character_refs=["gon", "pitou"])
+    verdict = _audit_frame_verdict(tmp_path, cast, "stray_person")
+    assert verdict["pass"] is True
+    assert verdict["defect"] == "none"
+    assert verdict["scene_id"] == 1
+    assert "suppressed" in verdict["reason"]
+    # Zero refs but the Bloque 8 hint shows people (anonymous extras): the
+    # source frame literally has people.
+    extras = _extras_scene(visual_hint="3 people visible: nameless soldiers")
+    verdict = _audit_frame_verdict(tmp_path, extras, "stray_person")
+    assert verdict["pass"] is True
+    assert verdict["defect"] == "none"
+
+
+def test_audit_filter_keeps_stray_person_on_truly_empty_shots(tmp_path: Path) -> None:
+    # Zero refs AND a zero-person hint: the shot really must be empty, so a
+    # stray_person verdict is a REAL defect and survives.
+    empty = _extras_scene(visual_hint="0 people visible: empty street")
+    verdict = _audit_frame_verdict(tmp_path, empty, "stray_person")
+    assert verdict["pass"] is False
+    assert verdict["defect"] == "stray_person"
+    # No hint at all: treated as a pure environment shot (unchanged).
+    no_hint = _extras_scene()
+    verdict = _audit_frame_verdict(tmp_path, no_hint, "stray_person")
+    assert verdict["pass"] is False
+    assert verdict["defect"] == "stray_person"
+
+
+def test_audit_filter_suppresses_extra_person_when_headcount_is_not_one(
+    tmp_path: Path,
+) -> None:
+    """extra_person is defined for exactly-one-person shots; on any other
+    headcount the verdict contradicts the mechanical brief and is dropped."""
+    # Two cast characters: the brief allows 2 people.
+    duo = _extras_scene(character_refs=["gon", "pitou"])
+    verdict = _audit_frame_verdict(tmp_path, duo, "extra_person")
+    assert verdict["pass"] is True
+    assert verdict["defect"] == "none"
+    # Anonymous extras (zero refs, people in the hint): same suppression.
+    extras = _extras_scene(visual_hint="4 people visible: a crowd")
+    verdict = _audit_frame_verdict(tmp_path, extras, "extra_person")
+    assert verdict["pass"] is True
+    assert verdict["defect"] == "none"
+
+
+def test_audit_filter_keeps_extra_person_on_single_character_shots(
+    tmp_path: Path,
+) -> None:
+    # Exactly one cast character: extra_person is the REAL defect -> survives.
+    solo = _extras_scene(character_refs=["gon"])
+    verdict = _audit_frame_verdict(tmp_path, solo, "extra_person")
+    assert verdict["pass"] is False
+    assert verdict["defect"] == "extra_person"
+
+
+def test_audit_filter_suppresses_doll_eyes_on_faceless_shots(tmp_path: Path) -> None:
+    """scene_08 sabotage: on a faceless/silhouette shot the eyes are the
+    INTENDED light flares — doll_or_laser_eyes is suppressed by every
+    faceless signal (prompt marker, hint marker, has_clear_face metadata)."""
+    faceless_prompt = _extras_scene(
+        image_prompt=(
+            "Faceless shadow specter of pure darkness, no visible human face, "
+            "piercing blinding white light flares in deep shadow"
+        ),
+        character_refs=["kite"],
+    )
+    verdict = _audit_frame_verdict(tmp_path, faceless_prompt, "doll_or_laser_eyes")
+    assert verdict["pass"] is True
+    assert verdict["defect"] == "none"
+    # The hint carries the marker even though image_prompt does not.
+    faceless_hint = _extras_scene(
+        character_refs=["kite"],
+        visual_hint="1 person visible: faceless shadow specter, no visible face",
+    )
+    verdict = _audit_frame_verdict(tmp_path, faceless_hint, "doll_or_laser_eyes")
+    assert verdict["pass"] is True
+    assert verdict["defect"] == "none"
+    # Explicit metadata: has_clear_face=False.
+    meta = _extras_scene(character_refs=["kite"], has_clear_face=False)
+    verdict = _audit_frame_verdict(tmp_path, meta, "doll_or_laser_eyes")
+    assert verdict["pass"] is True
+    assert verdict["defect"] == "none"
+
+
+def test_audit_filter_keeps_real_defects_untouched(tmp_path: Path) -> None:
+    # A frontal clear-face shot with doll eyes: REAL defect -> survives.
+    frontal = _extras_scene(
+        character_refs=["gon"],
+        shot_type="face_portrait",
+        has_clear_face=True,
+        visual_hint="1 person visible: close-up of a young man's face",
+    )
+    verdict = _audit_frame_verdict(tmp_path, frontal, "doll_or_laser_eyes")
+    assert verdict["pass"] is False
+    assert verdict["defect"] == "doll_or_laser_eyes"
+    # burned_text has no manifest exemption: survives everywhere.
+    burned = _extras_scene(character_refs=["gon"])
+    verdict = _audit_frame_verdict(tmp_path, burned, "burned_text")
+    assert verdict["pass"] is False
+    assert verdict["defect"] == "burned_text"
+
+
+def test_audit_filter_never_touches_a_passing_verdict(tmp_path: Path) -> None:
+    frame = tmp_path / "scene_01.png"
+    frame.write_bytes(png_bytes())
+    processor = _FakeProcessor(
+        json.dumps({"pass": True, "defect": "none", "reason": "clean frame"})
+    )
+    verdict = vision._audit_one_frame(
+        _FakeModel(),
+        processor,
+        frame,
+        _extras_scene(character_refs=["gon"]),
+        comfy._FACELESS_SHOT_MARKERS,
+    )
+    assert verdict["pass"] is True
+    assert verdict["defect"] == "none"
+    assert verdict["reason"] == "clean frame"

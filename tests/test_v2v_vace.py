@@ -1794,6 +1794,87 @@ def test_cast_characters_outside_v2v_mode_still_fails_without_refs(
     assert not (project / "00_refs" / "gon_freecss.png").exists()
 
 
+def test_cast_characters_actor_first_generates_z_image_portrait_from_profile(
+    tmp_path: Path,
+) -> None:
+    """Live-Action Actor-First default: a NON-v2v project whose Director wrote
+    a character_profiles sheet casts the actor from TEXT ONLY — Z-Image-Turbo
+    generates a clean studio headshot (no anime reference, no source frame).
+    The portrait becomes picture 1/2 of every keyframe that references the
+    character (v2v_mode=False routes keyframes through the classic Qwen Edit
+    character path)."""
+    project = _v2v_cast_project(tmp_path, v2v_mode=False)
+    (project / "00_refs").mkdir()
+    # Z-Image-Turbo saves through node "9" (the Qwen Edit cast uses "195").
+    client, state = make_comfy_mock(view_content=png_bytes(), save_node="9")
+    results = comfy.cast_characters(
+        project,
+        ["Nefer Pitou"],
+        settings=make_settings(),
+        client=client,
+        character_profiles={
+            "nefer_pitou": (
+                "12-year-old girl. Pale skin, white hair in a high ponytail, "
+                "red eyes"
+            )
+        },
+    )
+    assert [result.status for result in results] == ["cast"]
+    real = project / "00_refs" / "nefer_pitou_real.png"
+    assert real.read_bytes() == png_bytes()
+    # TEXT-ONLY cast: no reference upload, exactly one Z-Image prompt.
+    assert state["uploads"] == 0
+    assert state["prompts"] == 1
+    workflow = state["workflows"][0]
+    assert comfy.find_nodes_by_class(workflow, "EmptySD3LatentImage")
+    positive, negative = comfy.z_image_text_encode_nodes(workflow)
+    text = workflow[positive]["inputs"]["text"]
+    assert text.startswith(
+        "Ultra-photorealistic 35mm cinema casting headshot portrait, "
+        "head and shoulders only, facing forward"
+    )
+    assert "12-year-old girl" in text
+    assert "white hair in a high ponytail" in text
+    # The safe negative guards the photorealistic actor sheet.
+    assert workflow[negative]["inputs"]["text"] == comfy.V2V_SAFE_NEGATIVE
+    # Identity references only: fixed 720x1280 studio framing, never the
+    # reel aspect ratio.
+    latent = comfy.find_nodes_by_class(workflow, "EmptySD3LatentImage")[0]
+    assert workflow[latent]["inputs"]["width"] == comfy.Z_IMAGE_WIDTH
+    assert workflow[latent]["inputs"]["height"] == comfy.Z_IMAGE_HEIGHT
+
+
+def test_cast_characters_strict_v2v_profile_does_not_trigger_z_image_cast(
+    tmp_path: Path,
+) -> None:
+    """--strict-v2v (v2v_mode=True) keeps the Bloque 7 frame-first chain even
+    when the plan carries character_profiles: the source frames cast the
+    actor and Z-Image-Turbo never fires (the fidelity rule wins)."""
+    project = _v2v_cast_project(tmp_path)  # v2v_mode=True, frames on disk
+    (project / "00_refs").mkdir()
+    client, state = make_comfy_mock(view_content=png_bytes())
+    results = comfy.cast_characters(
+        project,
+        ["Gon Freecss"],
+        settings=make_settings(vision_enabled=False),
+        client=client,
+        character_profiles={"gon_freecss": "Young man, spiky black hair, amber eyes"},
+    )
+    assert [result.status for result in results] == ["cast"]
+    # The frame copy landed and the Qwen Edit cast ran (save node "195").
+    assert (project / "00_refs" / "gon_freecss.png").is_file()
+    assert (project / "00_refs" / "gon_freecss_real.png").is_file()
+    assert state["uploads"] == 1
+    assert state["prompts"] == 1
+    workflow = state["workflows"][0]
+    assert comfy.find_nodes_by_class(workflow, "EmptySD3LatentImage") == []
+    positive, _negative = comfy.qwen_text_encode_nodes(workflow)
+    # Fidelity rule: the text profile NEVER joins a v2v frame-cast prompt.
+    assert workflow[positive]["inputs"]["prompt"] == (
+        comfy.CASTING_PROMPT + comfy._OVERLAY_ERASE_CLAUSE
+    )
+
+
 def test_cast_characters_v2v_fallback_requires_character_in_scene_refs(
     tmp_path: Path,
 ) -> None:
@@ -3281,6 +3362,69 @@ def test_cli_render_non_v2v_keeps_refs_and_cast_preflight(
     )
     assert result.exit_code == 0, result.output
     # Non-v2v projects keep the classic refs -> cast -> images preflight.
+    assert calls == {"refs": 1, "cast": 1, "images": 1}
+
+
+def test_cli_render_actor_first_skips_anime_refs_for_profiled_characters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Live-Action Actor-First default: a non-v2v project whose ENTIRE cast
+    carries a Director profile never downloads anime references — every actor
+    is cast from its text sheet (Z-Image-Turbo portrait). Cast still runs."""
+    from typer.testing import CliRunner
+
+    projects = tmp_path / "projects"
+    project = projects / "actor_first"
+    project.mkdir(parents=True)
+    data = make_manifest(
+        characters=["Nefer Pitou"],
+        character_profiles={
+            "nefer_pitou": "12-year-old girl. Pale skin, white hair in a "
+            "high ponytail, red eyes"
+        },
+    )
+    (project / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+    calls = {"refs": 0, "cast": 0, "images": 0}
+    _render_cli_mocks(monkeypatch, projects, calls)
+    result = CliRunner().invoke(
+        cli.app, ["render", str(project), "--stage", "images", "--no-unload"]
+    )
+    assert result.exit_code == 0, result.output
+    assert calls == {"refs": 0, "cast": 1, "images": 1}
+
+
+def test_cli_render_actor_first_mixed_cast_refs_only_profileless(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mixed cast: the anime-refs download runs ONLY for characters without a
+    profile sheet; profiled actors never touch the web reference search."""
+    from typer.testing import CliRunner
+
+    projects = tmp_path / "projects"
+    project = projects / "mixed_cast"
+    project.mkdir(parents=True)
+    data = make_manifest(
+        characters=["Ryomen Sukuna", "Nefer Pitou"],
+        character_profiles={
+            "nefer_pitou": "12-year-old girl. Pale skin, white hair, red eyes"
+        },
+    )
+    (project / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+    calls = {"refs": 0, "cast": 0, "images": 0}
+    _render_cli_mocks(monkeypatch, projects, calls)
+    seen: list[list[str]] = []
+
+    def fake_refs(characters: list[str], *args: Any, **kwargs: Any) -> list[Any]:
+        seen.append(list(characters))
+        calls["refs"] += 1
+        return []
+
+    monkeypatch.setattr(cli, "ensure_character_refs", fake_refs)
+    result = CliRunner().invoke(
+        cli.app, ["render", str(project), "--stage", "images", "--no-unload"]
+    )
+    assert result.exit_code == 0, result.output
+    assert seen == [["Ryomen Sukuna"]]
     assert calls == {"refs": 1, "cast": 1, "images": 1}
 
 

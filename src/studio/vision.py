@@ -567,6 +567,51 @@ def _parse_audit_response(text: str) -> dict[str, Any]:
     }
 
 
+def _apply_audit_exemptions(
+    verdict: dict[str, Any], scene: Scene, faceless_markers: tuple[str, ...]
+) -> dict[str, Any]:
+    """Manifest-derived exemptions over a FAILING VLM verdict (false-positive
+    hardening).
+
+    The inspector sometimes contradicts the mechanical scene facts the audit
+    brief already carries (:func:`_audit_scene_context`): a ``stray_person``
+    on a shot the manifest says has cast characters or Bloque 8 extras, an
+    ``extra_person`` on a shot whose headcount is not exactly 1, or
+    ``doll_or_laser_eyes`` on a faceless shot where the eye lights are the
+    INTENDED flares (the scene_08 sabotage). Those verdicts are false
+    positives: suppress them (``pass=True``, ``defect="none"``, the
+    suppression noted in ``reason``) so auto-QA never burns a smart retry on
+    a frame that matches the brief. Real defects on matching shots are never
+    touched.
+    """
+    if verdict["pass"]:
+        return verdict
+    defect = verdict["defect"]
+    suppressed_by = ""
+    if defect == "stray_person" and (
+        len(scene.character_refs) > 0 or v2v_scene_has_people(scene)
+    ):
+        suppressed_by = (
+            "the manifest allows people in this shot (cast characters "
+            "or Bloque 8 extras)"
+        )
+    elif defect == "extra_person" and len(scene.character_refs) != 1:
+        suppressed_by = (
+            "the manifest headcount for this shot is "
+            f"{len(scene.character_refs)}, not 1"
+        )
+    elif defect == "doll_or_laser_eyes" and scene_is_faceless(scene, faceless_markers):
+        suppressed_by = "the shot is faceless: the eye lights are the intended flares"
+    if not suppressed_by:
+        return verdict
+    return {
+        **verdict,
+        "pass": True,
+        "defect": "none",
+        "reason": f"{verdict['reason']} (suppressed: {suppressed_by})",
+    }
+
+
 def _audit_one_frame(
     model: Any,
     processor: Any,
@@ -577,7 +622,10 @@ def _audit_one_frame(
     """One keyframe -> one QC verdict dict (``scene_id``/``pass``/``defect``/``reason``)."""
     context = _audit_scene_context(scene, faceless_markers)
     text = _generate_for_image(model, processor, frame_path, f"{context}\n\n{AUDIT_PROMPT}")
-    return {"scene_id": scene.scene_id, **_parse_audit_response(text)}
+    parsed = _apply_audit_exemptions(
+        _parse_audit_response(text), scene, faceless_markers
+    )
+    return {"scene_id": scene.scene_id, **parsed}
 
 
 def audit_keyframes(

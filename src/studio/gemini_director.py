@@ -335,11 +335,25 @@ object.
   character in `characters`, never empty when characters are listed:
   `name` (the canonical name), `gender` ("male" / "female" / "androgynous" /
   "non_human"), `age_appearance` (e.g. "young man in his late teens") and
-  `profile` (the non-negotiable live-action visual sheet: apparent ethnicity,
-  exact hair color/style, exact eye color, marks/tattoos with colors, iconic
-  wardrobe — a full sheet, never a one-liner).
+  `profile` (the non-negotiable live-action ACTOR sheet: apparent ethnicity,
+  exact face shape and features, exact hair color/style, exact eye color,
+  marks/tattoos with colors, and the UPPER-BODY garment only — a full sheet,
+  never a one-liner).
+- Every profile sheet is UPPER-BODY ONLY: describe the face, the apparent
+  gender, the apparent age, the hair, the eyes and the upper-body garment
+  (jacket / shirt / armor top). NEVER shorts, legs, pants, boots or socks —
+  the portrait is a head-and-shoulders casting shot and legwear would leak
+  into the face.
+- `gender` must state the character's TRUE apparent gender: NEVER use
+  "androgynous" for a feminine character — a young girl with a delicate face
+  is "female", never "androgynous" (the blur once cast Pitou as a man).
 - A shot's `character_refs` lists the NAMES of the main characters visible in
   it; background extras and empty/environment shots carry an EMPTY list.
+  Every `image_prompt` of a shot WITH `character_refs` must address the cast
+  live-action actors IN THAT ORDER as the input pictures of ONE exact
+  35mm shot: "picture 1" is the first listed character's cast portrait,
+  "picture 2" the second and "picture 3" the third — then describe the
+  scene, framing and action around those actors (never invent extra faces).
 - Every shot declares its `shot_type` (face_portrait / medium / wide /
   back_view / silhouette / macro_detail / environment), its `has_clear_face`
   (false for faceless shadow specters, backs of heads, torso-only shots) and
@@ -981,6 +995,7 @@ def plan_to_manifest(
     style_mode: str,
     subtitle_language: str | None,
     source_video_path: str,
+    v2v_mode: bool = False,
 ) -> ProjectManifest:
     """Stamp the real on-disk segment data onto the Gemini plan and validate.
 
@@ -992,6 +1007,12 @@ def plan_to_manifest(
     drift from the cuts on disk. ``anime_series`` is persisted so the web
     reference search (refs.py) and the v2v casting context (comfy.py) query
     the exact series name.
+
+    ``v2v_mode`` defaults to False — the Live-Action Actor-First route:
+    keyframes render through the classic Qwen Edit character path with the
+    cast ``*_real.png`` portraits as picture 1/2/3 (the source segments stay
+    stamped for traceability but do not drive the keyframes). ``--strict-
+    v2v`` passes True to pin the Bloque 7 frame-first chain.
     """
     if len(plan.scenes) != len(segments):
         raise ValueError(
@@ -1062,7 +1083,10 @@ def plan_to_manifest(
             slugify_name(p.name): f"{p.age_appearance} ({p.gender}). {p.profile}"
             for p in plan.character_profiles
         },
-        "v2v_mode": True,
+        # Live-Action Actor-First default (False): keyframes route through the
+        # classic Qwen Edit character path with the cast portraits. True is
+        # the --strict-v2v opt-in for the Bloque 7 frame-first chain.
+        "v2v_mode": v2v_mode,
         "target_duration_sec": round(sum(scene["duration_sec"] for scene in stamped), 1),
         "source_video_path": source_video_path,
         # The plan is ephemeral: persist the exact source window Gemini

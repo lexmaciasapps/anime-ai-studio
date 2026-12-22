@@ -557,6 +557,52 @@ def test_mcp_render_episode_skips_refs_cast_when_v2v_frames_ready(
     assert summary["casting"][0]["status"] == "skipped"
 
 
+def test_mcp_render_episode_skips_refs_for_profiled_characters(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Live-Action Actor-First (MCP parity): a non-v2v project whose ENTIRE
+    cast carries a Director profile never triggers the anime-refs download —
+    Z-Image-Turbo casts each actor from its text sheet. Cast still runs."""
+    from studio import comfy, mcp_server, vram
+
+    projects = tmp_path / "projects"
+    project = projects / "ep1"
+    project.mkdir(parents=True)
+    data = _manifest_dict()
+    data["characters"] = ["Nefer Pitou"]
+    data["character_profiles"] = {
+        "nefer_pitou": "12-year-old girl. Pale skin, white hair, red eyes"
+    }
+    (project / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+    monkeypatch.setattr(
+        mcp_server, "get_settings", lambda: Settings(_env_file=None, projects_dir=projects)
+    )
+    monkeypatch.setattr(vram, "check_comfyui_health", lambda **kw: None)
+    monkeypatch.setattr(vram, "unload_strata", lambda **kw: None)
+    monkeypatch.setattr(vram, "free_comfyui", lambda **kw: None)
+    monkeypatch.setattr(
+        comfy, "default_client", lambda: SimpleNamespace(close=lambda: None)
+    )
+    seen: list[list[str]] = []
+    monkeypatch.setattr(
+        mcp_server,
+        "ensure_character_refs",
+        lambda chars, *a, **kw: seen.append(list(chars)) or [],
+    )
+    calls: list[str] = []
+    monkeypatch.setattr(
+        comfy, "cast_characters", lambda *a, **kw: calls.append("cast") or []
+    )
+    monkeypatch.setattr(
+        comfy, "render_images", lambda *a, **kw: calls.append("images") or []
+    )
+
+    mcp_server.render_episode("ep1", stage="images")
+    # No anime refs for a fully profiled cast; the Z-Image cast still runs.
+    assert seen == []
+    assert calls == ["cast", "images"]
+
+
 # ---------------------------------------------------------------------------
 # VRAM handshake: unload_strata settle pause (Strata/ComfyUI OOM race)
 # ---------------------------------------------------------------------------

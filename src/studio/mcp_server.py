@@ -150,6 +150,7 @@ def create_from_video(
     aspect: str = "9:16",
     style: str = "story",
     no_vision: bool = False,
+    strict_v2v: bool = False,
     max_scenes: int = 18,
     script: str | None = None,
     use_gemini: bool | None = None,
@@ -167,6 +168,10 @@ def create_from_video(
     ``subtitle_lang``: "en" or "es" subtitle language for "ja" reels.
     ``aspect``: "9:16" or "16:9". ``style``: "story" or "trailer".
     ``no_vision``: skip the Bloque 8 VLM frame analysis (local route only).
+    ``strict_v2v``: True pins the Bloque 7 frame-first chain (v2v_mode=True);
+    False (default) is the Live-Action Actor-First route — the Director casts
+    live-action actors from the character_profiles sheets and every keyframe
+    uses those portraits as picture 1/2/3.
     ``max_scenes``: maximum number of scenes/segments to cut (default 18).
     ``script``: optional exact narration lines (one per line, in scene
     order); the Director uses ONLY these lines instead of inventing dialogue.
@@ -315,6 +320,9 @@ def create_from_video(
             style_mode=style,
             subtitle_language=subtitle_lang,
             source_video_path=f"{SOURCE_SUBDIR}/source.mp4",
+            # Live-Action Actor-First default; strict_v2v opts into the
+            # Bloque 7 frame-first chain.
+            v2v_mode=strict_v2v,
         )
     else:
         fetch_source_video(project_dir, source, start=start, end=end)
@@ -464,9 +472,20 @@ def render_episode(
             for scene in manifest.scenes
         )
         if manifest.characters and not v2v_frames_ready:
-            summary["references"] = _asset_rows(
-                ensure_character_refs(manifest.characters, project_dir)
-            )
+            # Live-Action Actor-First default (mirrors the CLI guard):
+            # characters WITH a Director profile sheet are cast from TEXT
+            # ONLY — cast_characters renders their Z-Image-Turbo studio
+            # headshot — so the anime-reference web search targets the
+            # profileless characters only.
+            profileless = [
+                name
+                for name in manifest.characters
+                if not manifest.character_profiles.get(slugify_name(name))
+            ]
+            if profileless:
+                summary["references"] = _asset_rows(
+                    ensure_character_refs(profileless, project_dir)
+                )
             summary["casting"] = _asset_rows(
                 comfy.cast_characters(
                     project_dir,

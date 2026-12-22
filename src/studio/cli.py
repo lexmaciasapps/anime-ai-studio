@@ -325,6 +325,19 @@ def from_video(
             ),
         ),
     ] = False,
+    strict_v2v: Annotated[
+        bool,
+        typer.Option(
+            "--strict-v2v",
+            help=(
+                "Pin the Bloque 7 frame-first chain (v2v_mode=True): keyframes "
+                "transform the source frames directly. Default is the "
+                "Live-Action Actor-First route: the Director casts live-action "
+                "actors from the character_profiles sheets and every keyframe "
+                "uses those portraits as picture 1/2/3."
+            ),
+        ),
+    ] = False,
     max_scenes: Annotated[
         int,
         typer.Option(
@@ -569,6 +582,9 @@ def from_video(
                 style_mode=style,
                 subtitle_language=subtitle_lang,
                 source_video_path=f"{SOURCE_SUBDIR}/source.mp4",
+                # Live-Action Actor-First default; --strict-v2v opts into the
+                # Bloque 7 frame-first chain.
+                v2v_mode=strict_v2v,
             )
         except ValueError as exc:  # pydantic ValidationError is a ValueError
             console.print(
@@ -978,9 +994,20 @@ def render(
                         "casting", _result_rows(cast_results, lambda r: r.name)
                     )
             else:
-                console.print("Ensuring anime references in 00_refs/ ...")
-                ref_results = ensure_character_refs(manifest.characters, project_dir)
-                failures += _print_results("references", _result_rows(ref_results, lambda r: r.name))
+                # Live-Action Actor-First default: characters whose Director
+                # sheet (character_profiles) exists are cast from TEXT ONLY —
+                # cast_characters renders their studio headshot with
+                # Z-Image-Turbo, so the anime-reference web search is for the
+                # profileless characters only.
+                profileless = [
+                    name
+                    for name in manifest.characters
+                    if not manifest.character_profiles.get(slugify_name(name))
+                ]
+                if profileless:
+                    console.print("Ensuring anime references in 00_refs/ ...")
+                    ref_results = ensure_character_refs(profileless, project_dir)
+                    failures += _print_results("references", _result_rows(ref_results, lambda r: r.name))
                 console.print("Casting characters missing a live-action portrait ...")
                 cast_results = comfy.cast_characters(
                     project_dir,

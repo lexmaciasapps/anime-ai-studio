@@ -697,7 +697,9 @@ def test_plan_to_manifest_stamps_mechanical_fields() -> None:
     assert manifest.project_id == "gon_vs_pitou_final"
     assert manifest.anime_series == "Hunter x Hunter 2011"
     assert manifest.title == plan.title
-    assert manifest.v2v_mode is True
+    # Live-Action Actor-First default: the Gemini from-video route stamps
+    # v2v_mode=False unless --strict-v2v opts into the frame-first chain.
+    assert manifest.v2v_mode is False
     assert manifest.language == "ja"
     assert manifest.subtitle_language == "es"
     assert manifest.style_mode == "trailer"
@@ -722,6 +724,50 @@ def test_plan_to_manifest_stamps_mechanical_fields() -> None:
     assert manifest.characters == ["Gon Freecss", "Pitou"]
     # The schema normalizes hashtags (adds '#' when missing) on stamping.
     assert manifest.hashtags == ["#hxh", "#gon", "#anime"]
+
+
+def test_plan_to_manifest_v2v_mode_defaults_off_and_strict_opt_in() -> None:
+    """--strict-v2v pins the Bloque 7 frame-first chain; the default is the
+    Live-Action Actor-First route (v2v_mode=False: keyframes go through the
+    classic Qwen Edit character path with the cast *_real.png portraits as
+    picture 1/2/3, while the source segments stay stamped for traceability)."""
+    plan = _plan()
+    segments = _planned_segments(plan)
+    kwargs: dict[str, Any] = {
+        "project_slug": "gon_vs_pitou_final",
+        "language": "ja",
+        "aspect_ratio": "9:16",
+        "style_mode": "trailer",
+        "subtitle_language": "es",
+        "source_video_path": "00_source/source.mp4",
+    }
+    default = plan_to_manifest(plan, segments, **kwargs)
+    assert default.v2v_mode is False
+    strict = plan_to_manifest(plan, segments, v2v_mode=True, **kwargs)
+    assert strict.v2v_mode is True
+
+
+def test_gemini_system_prompt_enforces_actor_first_casting() -> None:
+    """The Director prompt must produce ACTOR-First casting sheets: profiles
+    describe the live-action actor (face, apparent gender, apparent age,
+    hair, eyes and the UPPER-BODY garment only), feminine characters are
+    never blurred into "androgynous" (the gon_vs_pitou_v5 Pitou-as-a-man
+    sabotage), and scenes with character_refs address the cast portraits in
+    order as picture 1/2/3 of the exact 35mm shot."""
+    prompt = GEMINI_SYSTEM_PROMPT
+    lowered = prompt.lower()
+    # Profile = upper-body-only casting sheet (head-and-shoulders portrait:
+    # legwear would leak into the face).
+    assert "upper-body garment" in lowered
+    assert "never shorts" in lowered
+    assert "apparent gender" in lowered
+    # Gender steering: "androgynous" must not blur feminine designs.
+    assert "feminine" in lowered
+    # Scenes with characters address the cast portraits in order.
+    assert "picture 1" in prompt
+    assert "picture 2" in prompt
+    assert "picture 3" in prompt
+    assert "35mm shot" in lowered
 
 
 def test_plan_to_manifest_persists_source_section_window() -> None:
@@ -1185,10 +1231,34 @@ def test_cli_from_video_gemini_youtube_downloads_only_planned_section(
         (projects / "gon_ep" / "manifest.json").read_text(encoding="utf-8")
     )
     assert manifest["project_id"] == "gon_ep"
-    assert manifest["v2v_mode"] is True
+    # Actor-First default: no --strict-v2v -> v2v_mode=False.
+    assert manifest["v2v_mode"] is False
     assert manifest["anime_series"] == "Hunter x Hunter 2011"
     assert len(manifest["scenes"]) == 8
     assert manifest["scenes"][0]["duration_sec"] == 3.0
+
+
+def test_cli_from_video_strict_v2v_pins_frame_first_chain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--strict-v2v keeps the Bloque 7 frame-first behavior: the manifest
+    stamps v2v_mode=True so keyframes route through the v2v source-frame
+    chain instead of the actor-first classic path."""
+    from typer.testing import CliRunner
+
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    plan = _plan()
+    _wire_cli_gemini(monkeypatch, projects, plan)
+    result = CliRunner().invoke(
+        cli.app,
+        ["from-video", "https://youtu.be/abc", "--strict-v2v"],
+    )
+    assert result.exit_code == 0, result.output
+    manifest = json.loads(
+        (projects / "gon_vs_pitou" / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest["v2v_mode"] is True
 
 
 def test_cli_from_video_gemini_without_idea_uses_plan_slug(
@@ -1476,7 +1546,8 @@ def test_mcp_create_from_video_auto_gemini_when_key_set(
     result = mcp_server.create_from_video("https://youtu.be/abc")
     assert result["director"] == "gemini"
     assert result["project_id"] == "gon_vs_pitou"
-    assert result["v2v_mode"] is True
+    # Actor-First default: no strict_v2v -> v2v_mode=False.
+    assert result["v2v_mode"] is False
     assert result["segment_count"] == 8
     assert result["scene_count"] == 8
     # No idea given: Gemini inferred everything; the plan proposed the slug.
@@ -1487,6 +1558,19 @@ def test_mcp_create_from_video_auto_gemini_when_key_set(
         (projects / "gon_vs_pitou" / "manifest.json").read_text(encoding="utf-8")
     )
     assert manifest["anime_series"] == "Hunter x Hunter 2011"
+
+
+def test_mcp_create_from_video_strict_v2v_pins_frame_first_chain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MCP parity with --strict-v2v: strict_v2v=True stamps v2v_mode=True."""
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    plan = _plan()
+    _wire_mcp_gemini(monkeypatch, projects, plan)
+    result = mcp_server.create_from_video("https://youtu.be/abc", strict_v2v=True)
+    assert result["director"] == "gemini"
+    assert result["v2v_mode"] is True
 
 
 def test_mcp_create_from_video_use_gemini_false_forces_local(
@@ -1792,7 +1876,8 @@ def test_cli_from_video_plan_json_skips_gemini_and_idea(
         (projects / "gon_vs_pitou" / "manifest.json").read_text(encoding="utf-8")
     )
     assert manifest["project_id"] == "gon_vs_pitou"
-    assert manifest["v2v_mode"] is True
+    # Actor-First default: the plan-json route stamps v2v_mode=False too.
+    assert manifest["v2v_mode"] is False
 
 
 def test_cli_from_video_plan_json_invalid_file_exits_cleanly(
@@ -1862,7 +1947,8 @@ def test_mcp_create_from_video_plan_json_route(
     )
     assert result["director"] == "plan_json"
     assert result["project_id"] == "gon_vs_pitou"
-    assert result["v2v_mode"] is True
+    # Actor-First default: the plan-json route stamps v2v_mode=False too.
+    assert result["v2v_mode"] is False
     assert result["scene_count"] == 8
     assert captured["plan_calls"] == []  # Gemini never ran
     assert captured["fetch"]
