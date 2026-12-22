@@ -1014,15 +1014,47 @@ def _export_frame_at_offsets(video: Path, dest: Path, offsets: list[float]) -> N
     Gemini director knows each shot's sharpest instant (``best_frame_sec``),
     so the caller samples ``±0.25 s`` around it and the winner is kept.
     """
+    # Clamp offsets against the ACTUAL segment duration (leaving ~0.1 s
+    # before EOF): the planned window length can exceed the real file when
+    # the encoder quantises to whole 16 fps frames or the source ends early,
+    # and seeking past EOF makes ffmpeg exit 0 without writing a frame.
+    actual_duration = _probe_duration(video)
+    max_offset = max(0.0, actual_duration - 0.1)
+    clamped: list[float] = []
+    for o in offsets:
+        value = min(max(0.0, o), max_offset)
+        if not clamped or abs(value - clamped[-1]) > 1e-3:
+            clamped.append(value)
+    if not clamped:
+        clamped = [0.0]
+
     with tempfile.TemporaryDirectory(prefix="studio_frame_") as temp_dir:
         scored: list[tuple[Path, tuple[float, float] | None]] = []
-        for index, offset in enumerate(offsets):
+        for index, offset in enumerate(clamped):
             candidate = Path(temp_dir) / f"candidate_{index}.png"
             command = [
                 "ffmpeg",
                 "-y",
                 "-ss",
-                f"{max(0.0, offset):.3f}",
+                f"{offset:.3f}",
+                "-i",
+                str(video),
+                "-frames:v",
+                "1",
+                str(candidate),
+            ]
+            _run_tool(command, "ffmpeg frame export")
+            if candidate.is_file():
+                scored.append((candidate, _score_frame(candidate)))
+        # Fallback: if every candidate missed (e.g. unreadable segment),
+        # retry at the very first frame — always seekable in a valid file.
+        if not scored:
+            candidate = Path(temp_dir) / "fallback_000.png"
+            command = [
+                "ffmpeg",
+                "-y",
+                "-ss",
+                "0.000",
                 "-i",
                 str(video),
                 "-frames:v",

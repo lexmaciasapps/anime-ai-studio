@@ -4526,3 +4526,61 @@ def test_render_images_v2v_empty_shot_takes_environment_branch(
         # wording, no facial vocabulary.
         assert "Strictly preserve picture 1's exact composition" not in text
         assert "facial expression" not in text
+
+
+def test_export_frame_at_offsets_clamps_past_eof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Offsets are clamped against the ACTUAL segment duration (leaving ~0.1 s
+    # before EOF): the planned window can exceed the real file when the
+    # encoder quantises to whole 16 fps frames, and seeking past EOF makes
+    # ffmpeg exit 0 without writing a frame (gon_vs_pitou_v6: seg_13 was
+    # 1.6875 s but planned-window offsets reached past it).
+    monkeypatch.setattr(v2v, "_probe_duration", lambda p: 1.7)
+    commands: list[list[str]] = []
+
+    def fake_run_tool(command: list[str], what: str) -> str:
+        commands.append(command)
+        # Simulate ffmpeg: only write a frame when the seek lands in the file.
+        seek = float(command[command.index("-ss") + 1])
+        if seek <= 1.7:
+            Path(command[-1]).write_bytes(b"frame")
+        return ""
+
+    monkeypatch.setattr(v2v, "_run_tool", fake_run_tool)
+    monkeypatch.setattr(v2v, "_score_frame", lambda p: (50.0, 128.0))
+
+    dest = tmp_path / "frame_13.png"
+    # Offsets computed from a planned 2.5 s window that overflows the real file.
+    v2v._export_frame_at_offsets(tmp_path / "seg_13.mp4", dest, [1.5, 1.8, 2.1])
+
+    assert dest.exists()
+    # All seeks must be clamped to duration - 0.1 = 1.6.
+    assert commands, "ffmpeg was never invoked"
+    for cmd in commands:
+        seek = float(cmd[cmd.index("-ss") + 1])
+        assert seek <= 1.6 + 1e-9
+
+
+def test_export_frame_at_offsets_falls_back_to_first_frame(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # When every candidate misses (e.g. unreadable segment), the function
+    # retries at -ss 0.0 — the first frame is always seekable in a valid file.
+    monkeypatch.setattr(v2v, "_probe_duration", lambda p: 2.0)
+
+    def fake_run_tool(command: list[str], what: str) -> str:
+        out = Path(command[-1])
+        # Only the fallback candidate produces a file.
+        if out.name == "fallback_000.png":
+            out.write_bytes(b"fallback")
+        return ""
+
+    monkeypatch.setattr(v2v, "_run_tool", fake_run_tool)
+    monkeypatch.setattr(v2v, "_score_frame", lambda p: (50.0, 128.0))
+
+    dest = tmp_path / "frame_01.png"
+    v2v._export_frame_at_offsets(tmp_path / "seg_01.mp4", dest, [0.5, 0.75, 1.0])
+
+    assert dest.exists()
+    assert dest.read_bytes() == b"fallback"
