@@ -16,6 +16,7 @@ clip-relative/absolute timestamp conversion, duration clamping and the
 
 from __future__ import annotations
 
+import inspect
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -34,9 +35,11 @@ from studio.gemini_director import (
     _build_user_prompt,
     _plan_json_schema,
     build_manual_plan_prompt,
+    is_gemini_quota_or_capacity_error,
     load_plan_from_json,
     plan_from_video_gemini,
     plan_to_manifest,
+    save_fallback_plan_prompt,
     timestamp_to_sec,
 )
 from studio.schemas import ProjectManifest
@@ -301,7 +304,7 @@ def test_scene_rejects_inverted_window() -> None:
 
 def test_system_prompt_pins_hard_rules_and_section_selection() -> None:
     for needle in (
-        "60-88 seconds",
+        "65-88 seconds",
         "ANTI-WORD-TRAP",
         "completely motionless dead body, zero body movement",
         "NO LASER HUMAN EYES",
@@ -311,6 +314,130 @@ def test_system_prompt_pins_hard_rules_and_section_selection() -> None:
         "Never invent characters that do not appear in the source",
     ):
         assert needle in GEMINI_SYSTEM_PROMPT, needle
+
+
+def test_system_prompt_pins_monetization_scene_rules() -> None:
+    """TikTok only monetizes reels > 60 s: the no-window route must pick a
+    65-88 s section and plan enough shots to clear the 62 s floor."""
+    assert "longer than 65 seconds" in GEMINI_SYSTEM_PROMPT
+    assert "65 seconds or shorter" in GEMINI_SYSTEM_PROMPT
+    assert "between 14 and max_scenes shots" in GEMINI_SYSTEM_PROMPT
+    assert "62 seconds" in GEMINI_SYSTEM_PROMPT
+
+
+def test_user_prompt_no_window_branch_matches_monetization_rule() -> None:
+    """The per-run prompt mirrors the system prompt: 65 s threshold, 65-88 s
+    section, >62 s total for the TikTok monetization window."""
+    prompt = _build_user_prompt(
+        idea="x",
+        language="ja",
+        subtitle_language="es",
+        style_mode="trailer",
+        aspect_ratio="9:16",
+        max_scenes=18,
+        start=None,
+        end=None,
+        script=None,
+        is_url=True,
+    )
+    assert "longer than 65 seconds" in prompt
+    assert "65-88 second section" in prompt
+    assert "62 seconds" in prompt
+    assert "65 seconds or shorter" in prompt
+
+
+# ---------------------------------------------------------------------------
+# Gemini quota/capacity fallback: classifier + pending prompt + defaults
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("code", [429, 503])
+def test_quota_classifier_detects_status_codes(code: int) -> None:
+    assert is_gemini_quota_or_capacity_error(_FakeAPIError(code, "whatever"))
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "429 RESOURCE_EXHAUSTED: quota exceeded",
+        "You exceeded your current quota, please check your plan",
+        "503 UNAVAILABLE: the model is overloaded",
+        "The model is under HIGH DEMAND right now",
+    ],
+)
+def test_quota_classifier_detects_text_markers(message: str) -> None:
+    assert is_gemini_quota_or_capacity_error(GeminiDirectorError(message))
+
+
+def test_quota_classifier_detects_wrapped_cause() -> None:
+    """_generate_plan re-raises as GeminiDirectorError(...) from exc: the
+    original .code lives on the __cause__ and must still be seen."""
+    try:
+        try:
+            raise _FakeAPIError(503, "overloaded")
+        except Exception as inner:  # mirrors _generate_plan
+            raise GeminiDirectorError(
+                "Gemini video analysis failed: overloaded"
+            ) from inner
+    except GeminiDirectorError as exc:
+        assert is_gemini_quota_or_capacity_error(exc)
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        _FakeAPIError(401, "API key not valid"),
+        _FakeAPIError(400, "INVALID_ARGUMENT"),
+        FileNotFoundError("source video not found: /videos/x.mp4"),
+        GeminiDirectorError("Gemini plan failed validation: 3 errors"),
+        GeminiDirectorError("GEMINI_API_KEY is not set"),
+    ],
+)
+def test_quota_classifier_rejects_non_quota_errors(exc: BaseException) -> None:
+    assert not is_gemini_quota_or_capacity_error(exc)
+
+
+def test_save_fallback_plan_prompt_writes_the_pending_prompt(tmp_path: Path) -> None:
+    projects = tmp_path / "projects"  # does not exist yet: mkdir parents
+    path = save_fallback_plan_prompt(
+        projects,
+        "mi_ep",
+        idea="Gon vs Pitou",
+        language="ja",
+        subtitle_language="es",
+        style_mode="trailer",
+        aspect_ratio="9:16",
+        max_scenes=18,
+        start=None,
+        end=None,
+        script=None,
+        is_url=True,
+    )
+    assert path == projects / "_pending_prompts" / "mi_ep_prompt.txt"
+    assert path.is_file()
+    content = path.read_text(encoding="utf-8")
+    assert GEMINI_SYSTEM_PROMPT in content
+    assert "# STRICT OUTPUT JSON SCHEMA" in content
+    assert "Creative brief from the user: Gon vs Pitou" in content
+
+
+def test_max_scenes_defaults_are_18_everywhere() -> None:
+    """TikTok monetization needs >60 s reels: every plan entry point plans
+    up to 18 scenes by default (was 12/14)."""
+    assert (
+        inspect.signature(plan_from_video_gemini).parameters["max_scenes"].default
+        == 18
+    )
+    assert (
+        inspect.signature(build_manual_plan_prompt).parameters["max_scenes"].default
+        == 18
+    )
+    assert inspect.signature(cli.from_video).parameters["max_scenes"].default == 18
+    assert inspect.signature(cli.plan_prompt).parameters["max_scenes"].default == 18
+    assert (
+        inspect.signature(mcp_server.create_from_video).parameters["max_scenes"].default
+        == 18
+    )
 
 
 def test_system_prompt_pins_audience_metadata_language_rule() -> None:
@@ -1166,7 +1293,9 @@ def test_cli_from_video_gemini_error_exits_cleanly(
     )
 
     def broken_plan(*args: Any, **kwargs: Any) -> GeminiVideoPlan:
-        msg = "Gemini video analysis failed: 429 quota"
+        # A NON-quota failure (auth): the clean exit-1 path, not the BYOP
+        # fallback (that one is quota-specific and tested below).
+        msg = "Gemini video analysis failed: 401 API key not valid"
         raise GeminiDirectorError(msg)
 
     monkeypatch.setattr(cli, "plan_from_video_gemini", broken_plan)
@@ -1175,6 +1304,107 @@ def test_cli_from_video_gemini_error_exits_cleanly(
     )
     assert result.exit_code == 1
     assert "Gemini director failed" in result.output
+    # No pending prompt was written on a non-quota failure.
+    assert not (projects / "_pending_prompts").exists()
+
+
+def _quota_director_error() -> GeminiDirectorError:
+    """A GeminiDirectorError wrapping a 429, exactly like _generate_plan
+    raises it after a failed (non-transient) call."""
+    try:
+        try:
+            raise _FakeAPIError(429, "RESOURCE_EXHAUSTED: quota exceeded")
+        except Exception as inner:  # mirrors _generate_plan
+            raise GeminiDirectorError(
+                "Gemini video analysis failed: 429 RESOURCE_EXHAUSTED"
+            ) from inner
+    except GeminiDirectorError as exc:
+        return exc
+
+
+def test_cli_from_video_gemini_quota_falls_back_to_manual_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """429/quota: NO project folder is created, a BYOP prompt lands in
+    projects/_pending_prompts/<slug>_prompt.txt and the CLI exits 2 with the
+    AI Studio link + the exact --plan-json command."""
+    from typer.testing import CliRunner
+
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    monkeypatch.setattr(
+        cli,
+        "get_settings",
+        lambda: make_settings(projects_dir=projects, gemini_api_key="k"),
+    )
+    monkeypatch.setattr(
+        cli,
+        "plan_from_video_gemini",
+        lambda *args, **kwargs: (_ for _ in ()).throw(_quota_director_error()),
+    )
+    result = CliRunner().invoke(
+        cli.app, ["from-video", "https://youtu.be/abc", "--slug", "mi_ep"]
+    )
+    assert result.exit_code == 2, result.output
+    prompt = projects / "_pending_prompts" / "mi_ep_prompt.txt"
+    assert prompt.is_file()
+    assert GEMINI_SYSTEM_PROMPT in prompt.read_text(encoding="utf-8")
+    # The quota route must NOT leave a half-created project behind.
+    assert not (projects / "mi_ep").exists()
+    assert "aistudio.google.com" in result.output
+    assert "prompts/new_chat" in result.output
+    assert "--plan-json" in result.output
+    assert "mi_ep_prompt.txt" in result.output
+
+
+def test_cli_from_video_quota_fallback_slug_from_idea(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    monkeypatch.setattr(
+        cli,
+        "get_settings",
+        lambda: make_settings(projects_dir=projects, gemini_api_key="k"),
+    )
+    monkeypatch.setattr(
+        cli,
+        "plan_from_video_gemini",
+        lambda *args, **kwargs: (_ for _ in ()).throw(_quota_director_error()),
+    )
+    result = CliRunner().invoke(
+        cli.app,
+        ["from-video", "https://youtu.be/abc", "--idea", "Pain destroys Konoha again"],
+    )
+    assert result.exit_code == 2, result.output
+    assert (projects / "_pending_prompts" / "pain_destroys_konoha_again_prompt.txt").is_file()
+    assert not (projects / "pain_destroys_konoha_again").exists()
+
+
+def test_cli_from_video_quota_fallback_manual_plan_default_slug(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No --slug and no --idea: the pending prompt falls back to the
+    'manual_plan' slug (Gemini inferred everything, so nothing is known)."""
+    from typer.testing import CliRunner
+
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    monkeypatch.setattr(
+        cli,
+        "get_settings",
+        lambda: make_settings(projects_dir=projects, gemini_api_key="k"),
+    )
+    monkeypatch.setattr(
+        cli,
+        "plan_from_video_gemini",
+        lambda *args, **kwargs: (_ for _ in ()).throw(_quota_director_error()),
+    )
+    result = CliRunner().invoke(cli.app, ["from-video", "/videos/source.mp4"])
+    assert result.exit_code == 2, result.output
+    assert (projects / "_pending_prompts" / "manual_plan_prompt.txt").is_file()
 
 
 def test_cli_from_video_gemini_rejects_existing_project_before_planning(
@@ -1321,6 +1551,64 @@ def test_mcp_create_from_video_use_gemini_true_without_key_errors(
     )
     with pytest.raises(GeminiDirectorError):
         mcp_server.create_from_video("/videos/source.mp4", "idea", use_gemini=True)
+
+
+def test_mcp_create_from_video_quota_returns_needs_manual_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """429/quota on the MCP route: a STRUCTURED needs_manual_plan dict (no
+    exception), the BYOP prompt on disk, and NO partial project folder."""
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    monkeypatch.setattr(
+        mcp_server,
+        "get_settings",
+        lambda: make_settings(projects_dir=projects, gemini_api_key="k"),
+    )
+    monkeypatch.setattr(
+        mcp_server,
+        "plan_from_video_gemini",
+        lambda *args, **kwargs: (_ for _ in ()).throw(_quota_director_error()),
+    )
+    result = mcp_server.create_from_video("https://youtu.be/abc", use_gemini=True)
+    assert result["status"] == "needs_manual_plan"
+    assert result["reason"] == "gemini_quota_or_capacity"
+    assert "429" in result["error"]
+    assert result["suggested_slug"] == "manual_plan"
+    prompt_file = Path(result["prompt_file"])
+    assert prompt_file == projects / "_pending_prompts" / "manual_plan_prompt.txt"
+    assert prompt_file.is_file()
+    assert result["ai_studio_url"] == "https://aistudio.google.com/prompts/new_chat"
+    assert len(result["next_steps"]) == 3
+    assert "https://youtu.be/abc" in result["next_steps"][0]
+    assert str(prompt_file) in result["next_steps"][1]
+    assert "plan_json" in result["next_steps"][2]
+    # No partial project: only the pending-prompt folder was created.
+    assert not (projects / "manual_plan").exists()
+    assert [p.name for p in projects.iterdir()] == ["_pending_prompts"]
+
+
+def test_mcp_create_from_video_quota_fallback_uses_slug_or_idea(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    monkeypatch.setattr(
+        mcp_server,
+        "get_settings",
+        lambda: make_settings(projects_dir=projects, gemini_api_key="k"),
+    )
+    monkeypatch.setattr(
+        mcp_server,
+        "plan_from_video_gemini",
+        lambda *args, **kwargs: (_ for _ in ()).throw(_quota_director_error()),
+    )
+    result = mcp_server.create_from_video(
+        "/videos/source.mp4", "Pain returns to Konoha", use_gemini=True
+    )
+    assert result["suggested_slug"] == "pain_returns_to_konoha"
+    assert Path(result["prompt_file"]).name == "pain_returns_to_konoha_prompt.txt"
+    assert Path(result["prompt_file"]).is_file()
 
 
 # ---------------------------------------------------------------------------

@@ -505,13 +505,17 @@ def test_mcp_render_episode_frees_vram_on_failure(
 def test_mcp_render_episode_skips_refs_cast_when_v2v_frames_ready(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # Bloque 7 guard (mirrors the CLI): a v2v project whose source frames are
-    # on disk must never auto-download anime refs or auto-cast portraits.
+    # Bloque 7 guard (mirrors the CLI): a v2v project whose source frames AND
+    # cast portraits are on disk must never auto-download anime refs or
+    # re-cast portraits (an EMPTY 00_refs/ now auto-casts from source frames
+    # — covered in tests/test_v2v_vace.py).
     from studio import comfy, mcp_server, vram
 
     projects = tmp_path / "projects"
     project = projects / "ep1"
     (project / "00_source").mkdir(parents=True)
+    (project / "00_refs").mkdir()
+    (project / "00_refs" / "gon_freecss_real.png").write_bytes(b"\x89PNG\r\n\x1a\n")
     data = _manifest_dict()
     data["v2v_mode"] = True
     data["characters"] = ["Gon Freecss"]

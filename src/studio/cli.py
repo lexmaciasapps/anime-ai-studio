@@ -24,11 +24,14 @@ from studio.director import (
     scaffold_project_dir,
 )
 from studio.gemini_director import (
+    AI_STUDIO_PROMPT_URL,
     GeminiDirectorError,
     build_manual_plan_prompt,
+    is_gemini_quota_or_capacity_error,
     load_plan_from_json,
     plan_from_video_gemini,
     plan_to_manifest,
+    save_fallback_plan_prompt,
     timestamp_to_sec,
 )
 from studio.refs import ensure_character_refs
@@ -326,9 +329,9 @@ def from_video(
         int,
         typer.Option(
             "--max-scenes",
-            help="Maximum number of scenes/segments to cut from the source (default 14).",
+            help="Maximum number of scenes/segments to cut from the source (default 18).",
         ),
-    ] = 14,
+    ] = 18,
     script: Annotated[
         str | None,
         typer.Option(
@@ -370,7 +373,7 @@ def from_video(
 
     With ``GEMINI_API_KEY`` set (the default route), the multimodal Gemini
     director watches the FULL video (image + audio): it infers the most epic
-    55-90s section when no ``--start``/``--end`` is given, picks the iconic
+    65-88s section when no ``--start``/``--end`` is given, picks the iconic
     scenes and their sharpest frames, listens to the real dialogue and writes
     the whole plan; only that section is then downloaded with yt-dlp and cut
     locally. Pass ``--local-director`` (or leave the key empty) for the local
@@ -457,8 +460,51 @@ def from_video(
                     script=script,
                 )
         except GeminiDirectorError as exc:
-            console.print(f"[red]Gemini director failed:[/red] {escape(str(exc))}")
-            raise typer.Exit(code=1) from exc
+            if not is_gemini_quota_or_capacity_error(exc):
+                console.print(
+                    f"[red]Gemini director failed:[/red] {escape(str(exc))}"
+                )
+                raise typer.Exit(code=1) from exc
+            # Quota/capacity (429/503): fall back to Bring-Your-Own-Plan.
+            # NOTHING was created yet (the project folder is made below), so
+            # write the full manual prompt and exit 2 without a trace.
+            # slug_from_idea("") returns "from_video", so gate on the idea:
+            # no slug AND no idea means nothing is known -> "manual_plan".
+            fallback_slug = (
+                slug or (slug_from_idea(idea) if idea.strip() else "") or "manual_plan"
+            )
+            source_is_url = source.strip().lower().startswith(("http://", "https://"))
+            prompt_path = save_fallback_plan_prompt(
+                settings.projects_dir,
+                fallback_slug,
+                idea=idea,
+                language=lang,
+                subtitle_language=subtitle_lang,
+                style_mode=style,
+                aspect_ratio=aspect,
+                max_scenes=max_scenes,
+                start=start,
+                end=end,
+                script=script,
+                is_url=source_is_url,
+            )
+            console.print(
+                Panel(
+                    f"[yellow]Gemini hit its quota/capacity limit — switching to the "
+                    f"bring-your-own-plan (BYOP) route.[/yellow]\n\n"
+                    f"A ready-to-paste director prompt was written to:\n"
+                    f"  [bold]{prompt_path}[/bold]\n\n"
+                    f"1. Open {AI_STUDIO_PROMPT_URL} and attach the source video.\n"
+                    f"2. Paste the prompt file contents and send.\n"
+                    f"3. Save the returned JSON as "
+                    f"[bold]{escape(fallback_slug)}_plan.json[/bold] and run:\n"
+                    f"  [bold]uv run studio from-video {escape(source)} "
+                    f"--plan-json {escape(fallback_slug)}_plan.json[/bold]",
+                    title="Gemini quota — manual plan fallback",
+                    expand=False,
+                )
+            )
+            raise typer.Exit(code=2) from exc
 
     # The plan may propose the slug (no --slug and no --idea): folder slug
     # wins over the LLM suggestion, same as every other route.
@@ -581,7 +627,7 @@ def plan_prompt(
     max_scenes: Annotated[
         int,
         typer.Option("--max-scenes", help="Maximum number of scenes to plan."),
-    ] = 12,
+    ] = 18,
     start: Annotated[
         str | None,
         typer.Option("--start", help="Optional source window start (video time)."),
@@ -902,14 +948,35 @@ def render(
                 for scene in manifest.scenes
             )
             if v2v_frames_ready:
-                # Bloque 7: a healthy v2v project is driven entirely by the
-                # source video — never auto-download anime refs or auto-cast
-                # portraits behind the user's back. Portraits that already
-                # exist in 00_refs/ still join v2v keyframes as picture 2/3.
-                console.print(
-                    "[green]v2v project: source frames on disk - "
-                    "skipping refs/cast preflight.[/green]"
-                )
+                # Bloque 7: a healthy v2v project is driven by the source
+                # video — never auto-download anime refs behind the user's
+                # back. Existing portraits in 00_refs/ join keyframes as
+                # picture 2/3; an EMPTY 00_refs/ no longer skips casting:
+                # the v2v cast route crops each character from its own source
+                # frames, so keyframes get real portraits instead of
+                # hallucinated faces (--no-refs still opts out entirely).
+                refs_dir = project_dir / "00_refs"
+                refs_present = refs_dir.is_dir() and any(refs_dir.iterdir())
+                if refs_present or no_refs:
+                    console.print(
+                        "[green]v2v project: source frames on disk - "
+                        "skipping refs/cast preflight.[/green]"
+                    )
+                else:
+                    console.print(
+                        "[green]v2v project with empty 00_refs/: "
+                        "auto-casting from source frames ...[/green]"
+                    )
+                    cast_results = comfy.cast_characters(
+                        project_dir,
+                        manifest.characters,
+                        settings=settings,
+                        client=client,
+                        character_profiles=manifest.character_profiles,
+                    )
+                    failures += _print_results(
+                        "casting", _result_rows(cast_results, lambda r: r.name)
+                    )
             else:
                 console.print("Ensuring anime references in 00_refs/ ...")
                 ref_results = ensure_character_refs(manifest.characters, project_dir)

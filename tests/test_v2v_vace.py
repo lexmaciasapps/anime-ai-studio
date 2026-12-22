@@ -3186,7 +3186,7 @@ def _render_cli_mocks(
     monkeypatch.setattr(cli.comfy, "render_images", _count("images"))
 
 
-def test_cli_render_v2v_with_frames_skips_refs_and_cast_preflight(
+def test_cli_render_v2v_with_frames_and_refs_skips_refs_and_cast_preflight(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from typer.testing import CliRunner
@@ -3196,6 +3196,8 @@ def test_cli_render_v2v_with_frames_skips_refs_and_cast_preflight(
     (project / "00_source").mkdir(parents=True)
     for index in range(1, 5):
         (project / "00_source" / f"frame_{index:02d}.png").write_bytes(png_bytes())
+    (project / "00_refs").mkdir()
+    (project / "00_refs" / "gon_real.png").write_bytes(png_bytes())
     data = make_manifest(
         v2v_mode=True,
         characters=["gon"],
@@ -3216,9 +3218,49 @@ def test_cli_render_v2v_with_frames_skips_refs_and_cast_preflight(
         cli.app, ["render", str(project), "--stage", "images", "--no-unload"]
     )
     assert result.exit_code == 0, result.output
-    # A healthy v2v project (source frames on disk) must NOT trigger the
-    # anime-refs download or the cast preflight: the source video is the only
-    # input the user authorized for the episode.
+    # A healthy v2v project (source frames + cast portraits on disk) must NOT
+    # trigger the anime-refs download or the cast preflight: the source video
+    # is the only input the user authorized for the episode.
+    assert calls == {"refs": 0, "cast": 0, "images": 1}
+
+
+def test_cli_render_v2v_empty_refs_auto_casts_from_source_frames(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Zero-cast v2v (00_refs/ missing or empty): render auto-casts each
+    character from its source frames instead of skipping the preflight — the
+    keyframes get picture 2/3 portraits instead of hallucinated faces."""
+    from typer.testing import CliRunner
+
+    projects = tmp_path / "projects"
+    project = _v2v_cli_project(projects)  # frames on disk, NO 00_refs/ at all
+    calls = {"refs": 0, "cast": 0, "images": 0}
+    _render_cli_mocks(monkeypatch, projects, calls)
+    result = CliRunner().invoke(
+        cli.app, ["render", str(project), "--stage", "images", "--no-unload"]
+    )
+    assert result.exit_code == 0, result.output
+    # Auto-cast WITHOUT the anime-refs download: cast runs, refs never does.
+    assert calls == {"refs": 0, "cast": 1, "images": 1}
+    assert "auto-casting" in result.output
+
+
+def test_cli_render_v2v_no_refs_flag_skips_auto_cast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--no-refs opts out of cast portraits entirely: the empty-refs auto-cast
+    must respect the flag like every other refs path."""
+    from typer.testing import CliRunner
+
+    projects = tmp_path / "projects"
+    project = _v2v_cli_project(projects)
+    calls = {"refs": 0, "cast": 0, "images": 0}
+    _render_cli_mocks(monkeypatch, projects, calls)
+    result = CliRunner().invoke(
+        cli.app,
+        ["render", str(project), "--stage", "images", "--no-unload", "--no-refs"],
+    )
+    assert result.exit_code == 0, result.output
     assert calls == {"refs": 0, "cast": 0, "images": 1}
 
 
@@ -4029,20 +4071,180 @@ def test_v2v_hard_rules_reach_director_prompt() -> None:
 
 
 def test_mcp_render_episode_parity_with_cli() -> None:
-    """MCP render_episode exposes the CLI knobs (scene/hq/use_vace) with the
-    CLI defaults, and create_from_video the new max_scenes/script params."""
+    """MCP render_episode exposes the CLI knobs (scene/hq/use_vace/no_refs)
+    with the CLI defaults, and create_from_video the new max_scenes/script
+    params."""
     from studio import mcp_server
 
     sig = inspect.signature(mcp_server.render_episode)
     assert sig.parameters["scene"].default is None
     assert sig.parameters["hq"].default is True
     assert sig.parameters["use_vace"].default is False
+    assert sig.parameters["no_refs"].default is False
     with pytest.raises(ValueError, match="scene must be >= 1"):
         mcp_server.render_episode("some_project", scene=0)
 
     create_sig = inspect.signature(mcp_server.create_from_video)
-    assert create_sig.parameters["max_scenes"].default == 14
+    assert create_sig.parameters["max_scenes"].default == 18
     assert create_sig.parameters["script"].default is None
+
+
+# ---------------------------------------------------------------------------
+# Zero-cast v2v auto-cast (MCP) + cast_episode tool
+# ---------------------------------------------------------------------------
+
+
+def _mcp_v2v_render_project(projects: Path) -> Path:
+    """Minimal healthy v2v project (frames on disk) for MCP render tests."""
+    project = projects / "gon_vs_pitou"
+    (project / "00_source").mkdir(parents=True)
+    for index in range(1, 5):
+        (project / "00_source" / f"frame_{index:02d}.png").write_bytes(png_bytes())
+    data = make_manifest(
+        v2v_mode=True,
+        characters=["gon"],
+        scenes=[
+            make_scene(
+                scene_id=index,
+                duration_sec=4.0,
+                character_refs=["gon"],
+                source_frame_path=f"00_source/frame_{index:02d}.png",
+            )
+            for index in range(1, 5)
+        ],
+    )
+    (project / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+    return project
+
+
+def _wire_mcp_render(monkeypatch: pytest.MonkeyPatch, projects: Path) -> dict[str, Any]:
+    """Wire mcp_server.render_episode/cast_episode so no ComfyUI/VRAM call
+    happens; returns the call counters."""
+    from studio import comfy, mcp_server
+
+    calls: dict[str, Any] = {"cast": [], "unload": 0, "free": 0}
+    monkeypatch.setattr(
+        mcp_server, "get_settings", lambda: make_settings(projects_dir=projects)
+    )
+    monkeypatch.setattr(mcp_server.vram, "check_comfyui_health", lambda **kwargs: None)
+    monkeypatch.setattr(
+        mcp_server.vram,
+        "unload_strata",
+        lambda **kwargs: calls.__setitem__("unload", calls["unload"] + 1),
+    )
+    monkeypatch.setattr(
+        mcp_server.vram,
+        "free_comfyui",
+        lambda **kwargs: calls.__setitem__("free", calls["free"] + 1),
+    )
+    monkeypatch.setattr(
+        comfy, "default_client", lambda: SimpleNamespace(close=lambda: None)
+    )
+
+    def fake_cast(project_dir: Path, characters: list[str], **kwargs: Any) -> list[Any]:
+        calls["cast"].append((characters, kwargs))
+        return [SimpleNamespace(name=characters[0], status="rendered", detail="ok")]
+
+    monkeypatch.setattr(comfy, "cast_characters", fake_cast)
+    monkeypatch.setattr(comfy, "render_images", lambda *args, **kwargs: [])
+    monkeypatch.setattr(comfy, "render_clips", lambda *args, **kwargs: [])
+    return calls
+
+
+def test_mcp_render_episode_v2v_empty_refs_auto_casts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MCP parity with the CLI: a zero-cast v2v project auto-casts from the
+    source frames (no anime-refs download) and reports it in summary."""
+    from studio import mcp_server
+
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    _mcp_v2v_render_project(projects)
+    calls = _wire_mcp_render(monkeypatch, projects)
+    summary = mcp_server.render_episode("gon_vs_pitou", stage="images", no_unload=True)
+    assert [characters for characters, _ in calls["cast"]] == [["gon"]]
+    assert summary["casting"] == [
+        {"label": "gon", "status": "rendered", "detail": "ok"}
+    ]
+    assert calls["free"] == 1
+
+
+def test_mcp_render_episode_v2v_existing_refs_skip_cast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from studio import mcp_server
+
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    project = _mcp_v2v_render_project(projects)
+    (project / "00_refs").mkdir()
+    (project / "00_refs" / "gon_real.png").write_bytes(png_bytes())
+    calls = _wire_mcp_render(monkeypatch, projects)
+    summary = mcp_server.render_episode("gon_vs_pitou", stage="images", no_unload=True)
+    assert calls["cast"] == []
+    assert summary["casting"] == [
+        {
+            "label": "v2v",
+            "status": "skipped",
+            "detail": "source frames on disk - refs/cast preflight skipped",
+        }
+    ]
+
+
+def test_mcp_render_episode_v2v_no_refs_flag_skips_auto_cast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from studio import mcp_server
+
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    _mcp_v2v_render_project(projects)
+    calls = _wire_mcp_render(monkeypatch, projects)
+    summary = mcp_server.render_episode(
+        "gon_vs_pitou", stage="images", no_unload=True, no_refs=True
+    )
+    assert calls["cast"] == []
+    assert summary["casting"][0]["status"] == "skipped"
+
+
+def test_mcp_cast_episode_tool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """cast_episode: resolves the project, runs the VRAM handshake, casts the
+    manifest cast (or one character) and frees ComfyUI in finally."""
+    from studio import mcp_server
+
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    project = projects / "gon_ep"
+    project.mkdir()
+    data = make_manifest(
+        v2v_mode=True,
+        characters=["gon", "pitou"],
+        scenes=[make_scene(scene_id=index, duration_sec=4.0) for index in range(1, 5)],
+    )
+    (project / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+    calls = _wire_mcp_render(monkeypatch, projects)
+
+    result = mcp_server.cast_episode("gon_ep")
+    assert result["project_id"] == "test_reel"
+    assert result["casting"] == [{"label": "gon", "status": "rendered", "detail": "ok"}]
+    assert calls["cast"][0][0] == ["gon", "pitou"]  # manifest cast by default
+    assert calls["unload"] == 1  # Strata freed before casting
+    assert calls["free"] == 1  # ComfyUI freed afterwards
+
+    # Single-character re-cast with force, skipping the Strata unload.
+    mcp_server.cast_episode("gon_ep", character="pitou", force=True, no_unload=True)
+    assert calls["cast"][1][0] == ["pitou"]
+    assert calls["cast"][1][1]["force"] is True
+    assert calls["unload"] == 1
+
+
+def test_mcp_registers_cast_episode() -> None:
+    from studio import mcp_server
+
+    tools = asyncio.run(mcp_server.server.list_tools())
+    names = {tool.name for tool in tools}
+    assert "cast_episode" in names
 
 # ---------------------------------------------------------------------------
 # Points 4+5: key-character detection + anonymous-extras handling

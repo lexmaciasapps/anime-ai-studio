@@ -4,7 +4,7 @@ When ``GEMINI_API_KEY`` is set, ``studio from-video`` can route the source
 through Google Gemini's native video understanding (image + audio) instead of
 the local ffmpeg/whisper/VLM/Qwen4 pipeline: Gemini watches the FULL video
 (YouTube URL via ``types.Part.from_uri``, local ``.mp4`` via the Files API),
-infers the most epic continuous 55-90s section, picks the iconic scenes and
+infers the most epic continuous 65-88s section, picks the iconic scenes and
 the sharpest representative frame of each one, listens to the real dialogue
 and writes the whole creative plan (:class:`GeminiVideoPlan`). Only the chosen
 section is then downloaded with ``yt-dlp`` and cut locally
@@ -305,12 +305,12 @@ object.
   narration/subtitles/image/motion/camera/sfx prompts.
 
 # SECTION SELECTION
-- If the user gave no window and the video is longer than 90 seconds: choose
-  the SINGLE most epic continuous section (60-88 seconds) — the stretch with
+- If the user gave no window and the video is longer than 65 seconds: choose
+  the SINGLE most epic continuous section (65-88 seconds) — the stretch with
   the highest dramatic payoff (transformations, clashes, deaths, reveals) —
   and report it as section_start/section_end in video time ("MM:SS" or
   "HH:MM:SS").
-- If the video is 90 seconds or shorter, or the user gave a window: cover
+- If the video is 65 seconds or shorter, or the user gave a window: cover
   exactly that window.
 - The window must be continuous: one uninterrupted stretch of the source.
 
@@ -318,6 +318,9 @@ object.
 - Every shot is a clear, iconic, well-lit moment: NO black flashes, NO blurry
   transitions, NO dead static holds.
 - Each shot lasts 2.5-5.0 seconds: start_sec/end_sec are video-time seconds.
+- For a >65 s source with no window: plan between 14 and max_scenes shots so
+  the TOTAL section duration exceeds 62 seconds (TikTok only monetizes reels
+  longer than 60 s) — never ship a short 8-shot reel for a long source.
 - best_frame_sec is the SHARPEST instant inside the shot (the moment with the
   clearest face/action and the best exposure) — it is the keyframe the whole
   live-action transformation is built from.
@@ -481,9 +484,11 @@ def _build_user_prompt(
         )
     else:
         lines.append(
-            "No window was given: if the video is longer than 90 seconds, "
-            "select the single most epic continuous 60-88 second section "
-            "yourself; if it is 90 seconds or shorter, cover the entire video."
+            "No window was given: if the video is longer than 65 seconds, "
+            "select the single most epic continuous 65-88 second section "
+            "yourself and plan 14..max_scenes scenes so the total exceeds "
+            "62 seconds (TikTok only monetizes reels longer than 60 s); if "
+            "it is 65 seconds or shorter, cover the entire video."
         )
     if is_url:
         lines.append(
@@ -758,7 +763,7 @@ def build_manual_plan_prompt(
     subtitle_language: str | None = "es",
     style_mode: str = "trailer",
     aspect_ratio: str = "9:16",
-    max_scenes: int = 12,
+    max_scenes: int = 18,
     start: str | None = None,
     end: str | None = None,
     script: str | None = None,
@@ -796,6 +801,63 @@ def build_manual_plan_prompt(
     )
 
 
+#: Google AI Studio web chat — where the BYOP fallback prompt is pasted.
+AI_STUDIO_PROMPT_URL = "https://aistudio.google.com/prompts/new_chat"
+
+#: Gemini status codes that mean "no capacity right now" (quota / overload).
+_QUOTA_CODES = frozenset({429, 503})
+#: Message fragments (uppercased) that mark a quota/capacity failure.
+_QUOTA_TEXT_MARKERS = (
+    "429",
+    "RESOURCE_EXHAUSTED",
+    "QUOTA",
+    "503",
+    "HIGH DEMAND",
+    "UNAVAILABLE",
+)
+
+
+def is_gemini_quota_or_capacity_error(exc: BaseException) -> bool:
+    """True when ``exc`` (or its ``__cause__``) is a Gemini quota/capacity
+    failure — 429 RESOURCE_EXHAUSTED, 503 UNAVAILABLE, "HIGH DEMAND" — as
+    opposed to a real error (401/403 auth, missing file, invalid JSON,
+    validation). Quota failures deserve the BYOP fallback route; everything
+    else is a genuine failure the user must fix.
+
+    ``_generate_plan`` re-raises SDK errors as
+    ``GeminiDirectorError(...) from exc``, so BOTH the wrapper's message and
+    the wrapped ``.code`` are inspected.
+    """
+    for candidate in (exc, getattr(exc, "__cause__", None)):
+        if candidate is None:
+            continue
+        code = getattr(candidate, "code", None)
+        if isinstance(code, int) and code in _QUOTA_CODES:
+            return True
+        text = str(candidate).upper()
+        if any(marker in text for marker in _QUOTA_TEXT_MARKERS):
+            return True
+    return False
+
+
+def save_fallback_plan_prompt(
+    projects_dir: Path, slug: str, **prompt_kwargs: Any
+) -> Path:
+    """Write the BYOP prompt to ``projects_dir/_pending_prompts/<slug>_prompt.txt``.
+
+    Used by the quota/capacity fallback (CLI ``from-video`` and MCP
+    ``create_from_video``): the Gemini API refused the call, so the user
+    pastes this prompt plus the source video into Google AI Studio web and
+    feeds the returned JSON back through ``--plan-json`` / ``plan_json``.
+    ``prompt_kwargs`` are forwarded verbatim to :func:`build_manual_plan_prompt`.
+    """
+    pending_dir = projects_dir / "_pending_prompts"
+    pending_dir.mkdir(parents=True, exist_ok=True)
+    path = pending_dir / f"{slug}_prompt.txt"
+    path.write_text(build_manual_plan_prompt(**prompt_kwargs), encoding="utf-8")
+    return path
+
+
 def plan_from_video_gemini(
     source: str,
     *,
@@ -804,7 +866,7 @@ def plan_from_video_gemini(
     subtitle_language: str | None = "es",
     style_mode: str = "trailer",
     aspect_ratio: str = "9:16",
-    max_scenes: int = 12,
+    max_scenes: int = 18,
     start: str | None = None,
     end: str | None = None,
     script: str | None = None,
@@ -821,7 +883,7 @@ def plan_from_video_gemini(
     iconic shots with their sharpest frames, canonical character names and
     the whole creative manifest content. When ``start``/``end`` are given the
     plan covers exactly that window; otherwise Gemini selects the section
-    itself for videos longer than 90 s. ``script`` is a SCRIPT LOCK: the exact
+    itself for videos longer than 65 s. ``script`` is a SCRIPT LOCK: the exact
     narration lines (one per scene) Gemini must use verbatim.
 
     Transient 400 INVALID_ARGUMENT / 503 / 504 failures (~3-5% of video

@@ -27,9 +27,13 @@ from studio.director import (
     scaffold_project_dir,
 )
 from studio.gemini_director import (
+    AI_STUDIO_PROMPT_URL,
+    GeminiDirectorError,
+    is_gemini_quota_or_capacity_error,
     load_plan_from_json,
     plan_from_video_gemini,
     plan_to_manifest,
+    save_fallback_plan_prompt,
     timestamp_to_sec,
 )
 from studio.refs import ensure_character_refs
@@ -146,7 +150,7 @@ def create_from_video(
     aspect: str = "9:16",
     style: str = "story",
     no_vision: bool = False,
-    max_scenes: int = 14,
+    max_scenes: int = 18,
     script: str | None = None,
     use_gemini: bool | None = None,
     plan_json: str | None = None,
@@ -163,7 +167,7 @@ def create_from_video(
     ``subtitle_lang``: "en" or "es" subtitle language for "ja" reels.
     ``aspect``: "9:16" or "16:9". ``style``: "story" or "trailer".
     ``no_vision``: skip the Bloque 8 VLM frame analysis (local route only).
-    ``max_scenes``: maximum number of scenes/segments to cut (default 14).
+    ``max_scenes``: maximum number of scenes/segments to cut (default 18).
     ``script``: optional exact narration lines (one per line, in scene
     order); the Director uses ONLY these lines instead of inventing dialogue.
     ``use_gemini``: True forces the multimodal Gemini director, False forces
@@ -176,7 +180,7 @@ def create_from_video(
     required.
 
     Gemini route: Gemini watches the FULL video (image + audio), infers the
-    most epic 55-90s section when no window is given, picks the iconic scenes
+    most epic 65-88s section when no window is given, picks the iconic scenes
     and their sharpest frames and writes the whole plan; only that section is
     downloaded with yt-dlp and cut locally (:func:`extract_planned_segments`).
     Local route: fetches the source into ``00_source/``, segments it into
@@ -220,18 +224,58 @@ def create_from_video(
             raise ValueError(msg)
 
     if use_gemini:
-        plan = plan_from_video_gemini(
-            source,
-            idea=idea,
-            language=lang,
-            subtitle_language=subtitle_lang,
-            style_mode=style,
-            aspect_ratio=aspect,
-            max_scenes=max_scenes,
-            start=start,
-            end=end,
-            script=script,
-        )
+        try:
+            plan = plan_from_video_gemini(
+                source,
+                idea=idea,
+                language=lang,
+                subtitle_language=subtitle_lang,
+                style_mode=style,
+                aspect_ratio=aspect,
+                max_scenes=max_scenes,
+                start=start,
+                end=end,
+                script=script,
+            )
+        except GeminiDirectorError as exc:
+            if not is_gemini_quota_or_capacity_error(exc):
+                raise
+            # Quota/capacity (429/503): structured BYOP fallback instead of
+            # an exception. Nothing was created yet (the project folder is
+            # made below), so no partial project is left behind.
+            # slug_from_idea("") returns "from_video", so gate on the idea:
+            # no slug AND no idea means nothing is known -> "manual_plan".
+            fallback_slug = (
+                slug or (slug_from_idea(idea) if idea.strip() else "") or "manual_plan"
+            )
+            source_is_url = source.strip().lower().startswith(("http://", "https://"))
+            prompt_path = save_fallback_plan_prompt(
+                settings.projects_dir,
+                fallback_slug,
+                idea=idea,
+                language=lang,
+                subtitle_language=subtitle_lang,
+                style_mode=style,
+                aspect_ratio=aspect,
+                max_scenes=max_scenes,
+                start=start,
+                end=end,
+                script=script,
+                is_url=source_is_url,
+            )
+            return {
+                "status": "needs_manual_plan",
+                "reason": "gemini_quota_or_capacity",
+                "error": str(exc),
+                "suggested_slug": fallback_slug,
+                "prompt_file": str(prompt_path),
+                "ai_studio_url": AI_STUDIO_PROMPT_URL,
+                "next_steps": [
+                    f"Open {AI_STUDIO_PROMPT_URL} and attach the source video ({source}).",
+                    f"Paste the contents of {prompt_path} into the chat and send.",
+                    "Paste the returned JSON back into create_from_video(..., plan_json=<json>).",
+                ],
+            }
     # The plan may propose the slug (no slug and no idea): the folder slug
     # wins over the LLM suggestion, same as every other route.
     project_slug = (
@@ -376,6 +420,7 @@ def render_episode(
     hq: bool = True,
     use_vace: bool = False,
     auto_qa: bool = True,
+    no_refs: bool = False,
 ) -> dict:
     """Render keyframes and clips through ComfyUI (stage: all|images|clips).
 
@@ -388,8 +433,11 @@ def render_episode(
     ``auto_qa`` (default True) runs the VLM keyframe audit after the images
     stage and smart-retries each failed keyframe once (targeted positive
     reinforcement + fresh seed) before any clip renders; single-``scene``
-    runs skip it. The summary gains ``qa_audit`` (per-keyframe verdicts)
-    and ``qa_retry`` (re-render outcomes) keys when it runs.
+    runs skip it. ``no_refs`` renders keyframes from picture 1 (the source
+    frame) only: no 00_refs/*_real.png portraits are uploaded and a v2v
+    project with empty 00_refs/ skips the auto-cast preflight.
+    The summary gains ``qa_audit`` (per-keyframe verdicts) and ``qa_retry``
+    (re-render outcomes) keys when the audit runs.
     """
     if stage not in _RENDER_STAGES:
         msg = "stage must be one of: all, images, clips"
@@ -406,9 +454,10 @@ def render_episode(
     client = comfy.default_client()
     try:
         # Bloque 7 (mirrors the CLI guard): a healthy v2v project is driven
-        # entirely by the source video — never auto-download anime refs or
-        # auto-cast portraits behind the user's back. Portraits that already
-        # exist in 00_refs/ still join v2v keyframes as picture 2/3.
+        # by the source video — never auto-download anime refs behind the
+        # user's back. Existing portraits in 00_refs/ join keyframes as
+        # picture 2/3; an EMPTY 00_refs/ auto-casts each character from its
+        # own source frames (no_refs opts out entirely).
         v2v_frames_ready = manifest.v2v_mode and all(
             scene.source_frame_path
             and (project_dir / scene.source_frame_path).is_file()
@@ -429,13 +478,26 @@ def render_episode(
             )
         elif v2v_frames_ready:
             summary["references"] = []
-            summary["casting"] = [
-                {
-                    "label": "v2v",
-                    "status": "skipped",
-                    "detail": "source frames on disk - refs/cast preflight skipped",
-                }
-            ]
+            refs_dir = project_dir / "00_refs"
+            refs_present = refs_dir.is_dir() and any(refs_dir.iterdir())
+            if refs_present or no_refs:
+                summary["casting"] = [
+                    {
+                        "label": "v2v",
+                        "status": "skipped",
+                        "detail": "source frames on disk - refs/cast preflight skipped",
+                    }
+                ]
+            else:
+                summary["casting"] = _asset_rows(
+                    comfy.cast_characters(
+                        project_dir,
+                        manifest.characters,
+                        settings=settings,
+                        client=client,
+                        character_profiles=manifest.character_profiles,
+                    )
+                )
         if stage in ("all", "images"):
             summary["images"] = _asset_rows(
                 comfy.render_images(
@@ -445,6 +507,7 @@ def render_episode(
                     client=client,
                     scene=scene,
                     force=force,
+                    use_refs=not no_refs,
                 )
             )
             # Auto-QA (mirrors the CLI): audit every keyframe with one VLM
@@ -486,6 +549,52 @@ def render_episode(
         # (previously an exception skipped free_comfyui and stranded VRAM).
         vram.free_comfyui(settings=settings)
     return summary
+
+
+@server.tool()
+def cast_episode(
+    project: str,
+    force: bool = False,
+    character: str | None = None,
+    no_unload: bool = False,
+) -> dict:
+    """Turn the project's 00_refs/ references into live-action portraits.
+
+    Mirrors ``studio cast``: for every character in the manifest cast (or the
+    single ``character`` when given), the references in ``00_refs/`` — settei
+    sheet, numbered multi-angle photos or a plain portrait — are cast into an
+    ultra-photorealistic ``00_refs/<slug>_real.png`` via Qwen Edit. In v2v
+    projects with an empty ``00_refs/`` the casting route crops each character
+    from its own source frames, so keyframes get real portraits instead of
+    hallucinated faces. ``force`` re-casts even when a portrait already
+    exists. Requires ComfyUI to be running; frees Strata from VRAM first
+    unless ``no_unload`` is set and frees ComfyUI afterwards.
+    """
+    project_dir = _resolve_project_dir(project)
+    manifest = load_manifest(project_dir)
+    settings = get_settings()
+    vram.check_comfyui_health(settings=settings)
+    if not no_unload:
+        vram.unload_strata(settings=settings)
+    client = comfy.default_client()
+    try:
+        results = comfy.cast_characters(
+            project_dir,
+            [character] if character else manifest.characters,
+            settings=settings,
+            client=client,
+            force=force,
+            character_profiles=manifest.character_profiles,
+        )
+    finally:
+        client.close()
+        # Same rule as render_episode/generate_foley: VRAM is freed even on
+        # halfway failure.
+        vram.free_comfyui(settings=settings)
+    return {
+        "project_id": manifest.project_id,
+        "casting": _asset_rows(results),
+    }
 
 
 @server.tool()
