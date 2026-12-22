@@ -1112,10 +1112,14 @@ def test_qa_retry_keyframes_applies_targeted_reinforcements(
         {"scene_id": 4, "pass": False, "defect": "burned_text", "reason": "burned text"},
     ]
     rendered: list[int] = []
+    use_refs_by_scene: dict[int, bool] = {}
 
     def fake_render(project_dir: Path, scene: Scene, settings: Any, client: Any,
-                    landscape: bool = False, v2v_mode: bool = False) -> tuple[Path, int]:
+                    landscape: bool = False, v2v_mode: bool = False,
+                    use_refs: bool = True,
+                    character_profiles: dict[str, str] | None = None) -> tuple[Path, int]:
         rendered.append(scene.scene_id)
+        use_refs_by_scene[scene.scene_id] = use_refs
         dest = project_dir / "01_images" / comfy.scene_asset_filename(scene.scene_id, "png")
         dest.write_bytes(b"png")
         return dest, 4242
@@ -1128,6 +1132,10 @@ def test_qa_retry_keyframes_applies_targeted_reinforcements(
     )
 
     assert rendered == [1, 2, 3, 4]  # each failed scene re-rendered exactly once
+    # Fix 6b: extra_person (scene 3) re-renders WITHOUT portrait injection
+    # (use_refs=False cuts the picture-2/3 bodies); every other defect keeps
+    # the refs (stray_person's fix is the mechanical cast clear, not the refs).
+    assert use_refs_by_scene == {1: True, 2: True, 3: False, 4: True}
     assert [result.status for result in results] == ["rendered"] * 4
     s1, s2, s3, s4 = manifest.scenes
     # doll_or_laser_eyes: positive eye reinforcement, cast untouched.
@@ -1196,7 +1204,9 @@ def test_qa_retry_keyframes_skips_doll_eyes_reinforcement_for_faceless_scenes(
     rendered: list[int] = []
 
     def fake_render(project_dir: Path, scene: Scene, settings: Any, client: Any,
-                    landscape: bool = False, v2v_mode: bool = False) -> tuple[Path, int]:
+                    landscape: bool = False, v2v_mode: bool = False,
+                    use_refs: bool = True,
+                    character_profiles: dict[str, str] | None = None) -> tuple[Path, int]:
         rendered.append(scene.scene_id)
         dest = project_dir / "01_images" / comfy.scene_asset_filename(scene.scene_id, "png")
         dest.write_bytes(b"png")
@@ -1261,7 +1271,9 @@ def test_qa_retry_keyframes_render_failure_is_reported(
     manifest = _qa_manifest([_qa_scene(i) for i in range(1, 5)])
 
     def fake_render(project_dir: Path, scene: Scene, settings: Any, client: Any,
-                    landscape: bool = False, v2v_mode: bool = False) -> tuple[Path, int]:
+                    landscape: bool = False, v2v_mode: bool = False,
+                    use_refs: bool = True,
+                    character_profiles: dict[str, str] | None = None) -> tuple[Path, int]:
         raise RuntimeError("ComfyUI exploded")
 
     monkeypatch.setattr(comfy, "_render_one_image", fake_render)

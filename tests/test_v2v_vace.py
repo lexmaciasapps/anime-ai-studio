@@ -16,6 +16,7 @@ import asyncio
 import inspect
 import io
 import json
+import re
 import shutil as real_shutil
 from pathlib import Path
 from types import SimpleNamespace
@@ -1582,6 +1583,73 @@ def test_v2v_keyframe_prompt_pure_environment_wins_over_faceless_marker() -> Non
     assert "Strictly preserve the exact silhouettes" not in prompt
 
 
+def test_v2v_keyframe_prompt_is_faceless_metadata_triggers_faceless_branch() -> None:
+    """Fix 5b: ``is_faceless=True`` (metadata-driven: has_clear_face=False /
+    faceless shot_type via scene_is_faceless) enters the silhouette-preserving
+    branch even when the scene_prompt carries NO marker text."""
+    prompt = comfy._v2v_keyframe_prompt(
+        landscape=False,
+        portraits=0,
+        scene_prompt="Pain Madara hovering over ruined Konoha at night",
+        has_characters=True,
+        is_faceless=True,
+    )
+    assert "Strictly preserve the exact silhouettes" in prompt
+    assert "natural realistic human facial proportions" not in prompt
+
+
+def test_v2v_keyframe_prompt_profile_anchor_appended_without_portraits() -> None:
+    # Fix 5b: with NO portrait uploaded the text profile is the only identity
+    # anchor — it joins BEFORE the scene context.
+    prompt = comfy._v2v_keyframe_prompt(
+        landscape=False,
+        portraits=0,
+        scene_prompt="Pain Madara hovering over ruined Konoha at night",
+        has_characters=True,
+        profile_anchor="Six red rings of rinnegan, gray spiky hair",
+    )
+    assert (
+        "Character appearance anchor: Six red rings of rinnegan, gray spiky hair."
+        in prompt
+    )
+    assert prompt.index("Character appearance anchor:") < prompt.index(
+        "Scene and character context:"
+    )
+
+
+def test_v2v_keyframe_prompt_profile_anchor_ignored_when_portraits_uploaded() -> None:
+    # A cast portrait already pins the identity: no text anchor needed.
+    prompt = comfy._v2v_keyframe_prompt(
+        landscape=False,
+        portraits=1,
+        scene_prompt="Pain Madara hovering over ruined Konoha at night",
+        has_characters=True,
+        profile_anchor="Six red rings of rinnegan, gray spiky hair",
+    )
+    assert "Character appearance anchor:" not in prompt
+
+
+def test_v2v_keyframe_prompt_profile_anchor_ignored_without_characters() -> None:
+    # The people-free environment branch never carries an anchor.
+    prompt = comfy._v2v_keyframe_prompt(
+        landscape=False,
+        portraits=0,
+        scene_prompt="vast dark cavernous concrete hall",
+        has_characters=False,
+        profile_anchor="Six red rings of rinnegan",
+    )
+    assert "Character appearance anchor:" not in prompt
+
+
+def test_v2v_keyframe_prompt_backward_compatible_defaults() -> None:
+    # Old call shapes (no is_faceless / profile_anchor) are untouched.
+    prompt = comfy._v2v_keyframe_prompt(
+        landscape=False, portraits=0, scene_prompt="medium shot of the face"
+    )
+    assert "Character appearance anchor:" not in prompt
+    assert "Translate the 2D anime frame" in prompt
+
+
 # ---------------------------------------------------------------------------
 # Bloque 7: v2v auto-cast fallback (offline casting from source frames)
 # ---------------------------------------------------------------------------
@@ -1628,10 +1696,15 @@ def test_cast_characters_v2v_fallback_copies_first_available_scene_frame(
 ) -> None:
     project = _v2v_cast_project(tmp_path)
     # 00_refs/ does not exist at all: no anime references, no internet.
+    # vision disabled: this test pins the frame-copy route, not the VLM gate
+    # (the gate has its own tests below).
 
     client, state = make_comfy_mock(view_content=png_bytes())
     results = comfy.cast_characters(
-        project, ["Gon Freecss"], settings=make_settings(), client=client
+        project,
+        ["Gon Freecss"],
+        settings=make_settings(vision_enabled=False),
+        client=client,
     )
 
     assert [result.status for result in results] == ["cast"]
@@ -1663,7 +1736,7 @@ def test_cast_characters_v2v_fallback_appends_profile_anchor(tmp_path: Path) -> 
     results = comfy.cast_characters(
         project,
         ["Gon Freecss"],
-        settings=make_settings(),
+        settings=make_settings(vision_enabled=False),
         client=client,
         character_profiles={"gon_freecss": "Spiky black hair, amber eyes"},
     )
@@ -1714,14 +1787,23 @@ def test_cast_characters_v2v_fallback_requires_character_in_scene_refs(
 
 
 def _v2v_hint_project(
-    tmp_path: Path, hints: list[str | None], *, v2v_mode: bool = True
+    tmp_path: Path,
+    hints: list[str | None],
+    *,
+    v2v_mode: bool = True,
+    scene_meta: list[dict[str, Any]] | None = None,
 ) -> Path:
-    """v2v project with one ``visual_hint`` per scene (4 scenes x 4.0s)."""
+    """v2v project with one ``visual_hint`` per scene (4 scenes x 4.0s).
+
+    ``scene_meta`` optionally carries per-scene field overrides (shot_type /
+    has_clear_face) applied on top of the hint.
+    """
     project = tmp_path / "proj"
     (project / "00_source").mkdir(parents=True)
     scenes = []
     for index, hint in enumerate(hints, start=1):
         (project / "00_source" / f"frame_{index:02d}.png").write_bytes(png_bytes())
+        meta = (scene_meta[index - 1] if scene_meta else {})
         scenes.append(
             make_scene(
                 scene_id=index,
@@ -1729,6 +1811,7 @@ def _v2v_hint_project(
                 character_refs=["kite"],
                 source_frame_path=f"00_source/frame_{index:02d}.png",
                 visual_hint=hint,
+                **meta,
             )
         )
     data = make_manifest(
@@ -1800,6 +1883,63 @@ def test_v2v_fallback_ref_scored_none_without_frames_or_v2v(tmp_path: Path) -> N
     assert comfy._v2v_fallback_ref_scored(empty, "kite") == (None, 0.0)
 
 
+@pytest.mark.parametrize(
+    "meta",
+    [
+        {"has_clear_face": False},
+        {"shot_type": "back_view"},
+        {"shot_type": "silhouette"},
+        {"shot_type": "macro_detail"},
+        {"shot_type": "environment"},
+    ],
+)
+def test_v2v_fallback_ref_scored_uncastable_metadata_forces_negative(
+    tmp_path: Path, meta: dict[str, Any]
+) -> None:
+    """Fix 1b: Director-declared metadata overrides the hint wording — a shot
+    the plan KNOWS has no clear face (back view / silhouette / macro / pure
+    environment, or has_clear_face=False) can never win the frame-copy branch,
+    whatever its visual_hint says."""
+    # The hint alone would score +2.0 (face + close-up bonuses).
+    project = _v2v_hint_project(
+        tmp_path,
+        ["close-up of a face with long white hair"] * 4,
+        scene_meta=[meta] * 4,
+    )
+    frame, score = comfy._v2v_fallback_ref_scored(project, "kite")
+    assert score == -5.0
+    # Non-positive: the caller falls through to the web-reference branch and
+    # the FIRST frame is kept for that route.
+    assert frame == project / "00_source" / "frame_01.png"
+
+
+def test_v2v_fallback_ref_scored_clear_face_metadata_boosts_hint(tmp_path: Path) -> None:
+    # Fix 1b: a confirmed clear face adds +2.0 on top of the hint bonuses
+    # (face + close-up = +2.0 -> +4.0) when the hint carried no penalty.
+    project = _v2v_hint_project(
+        tmp_path,
+        ["close-up of a face with long white hair"] * 4,
+        scene_meta=[{"has_clear_face": True}] * 4,
+    )
+    frame, score = comfy._v2v_fallback_ref_scored(project, "kite")
+    assert score == 4.0
+    assert frame == project / "00_source" / "frame_01.png"
+
+
+def test_v2v_fallback_ref_scored_clear_face_does_not_boost_penalized_hint(
+    tmp_path: Path,
+) -> None:
+    # The +2.0 boost requires a penalty-free hint: "back of the head" keeps
+    # its -5.0 penalty even though the metadata claims a clear face.
+    project = _v2v_hint_project(
+        tmp_path,
+        ["back of the head"] * 4,
+        scene_meta=[{"has_clear_face": True}] * 4,
+    )
+    _frame, score = comfy._v2v_fallback_ref_scored(project, "kite")
+    assert score == -5.0
+
+
 def test_cast_characters_v2v_hybrid_uses_web_ref_when_all_frames_score_zero(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1825,8 +1965,10 @@ def test_cast_characters_v2v_hybrid_uses_web_ref_when_all_frames_score_zero(
 
     monkeypatch.setattr(comfy, "ensure_character_refs", fake_ensure)
     client, state = make_comfy_mock(view_content=png_bytes())
+    # vision disabled: this test pins the web-search wiring, not the VLM gate
+    # (the gate has its own tests below).
     results = comfy.cast_characters(
-        project, ["Kite"], settings=make_settings(), client=client
+        project, ["Kite"], settings=make_settings(vision_enabled=False), client=client
     )
     assert [result.status for result in results] == ["cast"]
     # The series context comes from the manifest title.
@@ -1892,6 +2034,143 @@ def test_cast_characters_v2v_hybrid_skips_when_web_step_crashes(
     )
     assert not (project / "00_refs" / "kite.png").exists()
     assert state["uploads"] == 0
+
+
+def test_cast_characters_v2v_frame_rejected_by_vlm_falls_back_to_web_ref(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix 4b: the auto-obtained source-frame copy gets a VLM gate. When the
+    VLM reads NO clear face in it, the copy is deleted and the web image
+    search gets a chance; a clean web reference casts instead."""
+    project = _v2v_cast_project(tmp_path)
+    validate_calls: list[tuple[Path, str, str]] = []
+
+    def fake_validate(
+        image_path: Path,
+        character_name: str,
+        profile: str,
+        *,
+        settings: Any = None,
+        **kwargs: Any,
+    ) -> tuple[bool, str]:
+        validate_calls.append((image_path, character_name, profile))
+        # First candidate: the copied source frame (rejected — face down).
+        # Second candidate: the web image (accepted).
+        if len(validate_calls) == 1:
+            return False, "man lying face down, no clear face"
+        return True, "clear frontal face"
+
+    monkeypatch.setattr("studio.vision.validate_character_ref", fake_validate)
+
+    def fake_ensure(
+        names: list[str], project_dir: Path, *, context: str = ""
+    ) -> list[Any]:
+        (project_dir / "00_refs").mkdir(parents=True, exist_ok=True)
+        (project_dir / "00_refs" / "gon_freecss.jpg").write_bytes(png_bytes())
+        return []
+
+    monkeypatch.setattr(comfy, "ensure_character_refs", fake_ensure)
+    client, state = make_comfy_mock(view_content=png_bytes())
+    results = comfy.cast_characters(
+        project,
+        ["Gon Freecss"],
+        settings=make_settings(),
+        client=client,
+        character_profiles={"gon_freecss": "Spiky black hair, amber eyes"},
+    )
+    assert [result.status for result in results] == ["cast"]
+    # The rejected frame copy is gone; the web reference cast the portrait.
+    assert not (project / "00_refs" / "gon_freecss.png").exists()
+    assert (project / "00_refs" / "gon_freecss_real.png").is_file()
+    assert state["uploads"] == 1
+    # The VLM gate saw the frame candidate first — with the text profile —
+    # then the web image.
+    assert validate_calls[0] == (
+        project / "00_refs" / "gon_freecss.png",
+        "Gon Freecss",
+        "Spiky black hair, amber eyes",
+    )
+    assert validate_calls[1][0].name == "gon_freecss.jpg"
+
+
+def test_cast_characters_v2v_frame_and_web_both_rejected_skips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix 4b: frame rejected AND web image rejected -> SKIPPED with the exact
+    no-clear-face detail; no cast, no uploads, both candidates deleted."""
+    project = _v2v_cast_project(tmp_path)
+    monkeypatch.setattr(
+        "studio.vision.validate_character_ref",
+        lambda *a, **kw: (False, "no clear face"),
+    )
+
+    def fake_ensure(
+        names: list[str], project_dir: Path, *, context: str = ""
+    ) -> list[Any]:
+        (project_dir / "00_refs").mkdir(parents=True, exist_ok=True)
+        (project_dir / "00_refs" / "gon_freecss.jpg").write_bytes(png_bytes())
+        return []
+
+    monkeypatch.setattr(comfy, "ensure_character_refs", fake_ensure)
+    client, state = make_comfy_mock(view_content=png_bytes())
+    results = comfy.cast_characters(
+        project, ["Gon Freecss"], settings=make_settings(), client=client
+    )
+    assert [result.status for result in results] == ["skipped"]
+    assert results[0].detail == (
+        "no clear facial reference available; "
+        "scenes will rely on source frame + text profile"
+    )
+    assert not (project / "00_refs" / "gon_freecss.png").exists()
+    assert not (project / "00_refs" / "gon_freecss.jpg").exists()
+    assert not (project / "00_refs" / "gon_freecss_real.png").exists()
+    assert state["uploads"] == 0
+
+
+def test_cast_characters_v2v_frame_rejected_web_finds_nothing_skips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix 4b: frame rejected and the web search lands nothing -> SKIPPED."""
+    project = _v2v_cast_project(tmp_path)
+    monkeypatch.setattr(
+        "studio.vision.validate_character_ref",
+        lambda *a, **kw: (False, "no clear face"),
+    )
+    monkeypatch.setattr(comfy, "ensure_character_refs", lambda *a, **kw: [])
+    client, state = make_comfy_mock(view_content=png_bytes())
+    results = comfy.cast_characters(
+        project, ["Gon Freecss"], settings=make_settings(), client=client
+    )
+    assert [result.status for result in results] == ["skipped"]
+    assert results[0].detail == (
+        "no clear facial reference available; "
+        "scenes will rely on source frame + text profile"
+    )
+    assert not (project / "00_refs" / "gon_freecss_real.png").exists()
+    assert state["uploads"] == 0
+
+
+def test_cast_characters_v2v_vision_disabled_skips_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix 4b: ``VISION_ENABLED=false`` never touches the VLM — the frame
+    copy casts exactly as before (the gate helper would explode if called)."""
+    project = _v2v_cast_project(tmp_path)
+
+    def boom(*args: Any, **kwargs: Any) -> tuple[bool, str]:
+        raise AssertionError("validate_character_ref must not run with vision off")
+
+    monkeypatch.setattr("studio.vision.validate_character_ref", boom)
+    client, state = make_comfy_mock(view_content=png_bytes())
+    results = comfy.cast_characters(
+        project,
+        ["Gon Freecss"],
+        settings=make_settings(vision_enabled=False),
+        client=client,
+    )
+    assert [result.status for result in results] == ["cast"]
+    assert (project / "00_refs" / "gon_freecss.png").is_file()
+    assert state["uploads"] == 1
 
 
 def test_render_images_v2v_no_refs_uploads_only_source_frame(
@@ -2033,6 +2312,242 @@ def test_render_images_ignores_source_frame_outside_v2v_mode(tmp_path: Path) -> 
     assert [result.status for result in results] == ["failed"]
     assert state["uploads"] == 0
     assert "no reference image" in results[0].detail
+
+
+def _portrait_gate_scene(**overrides: Any) -> Scene:
+    """One validated Scene for unit-testing ``_scene_uses_portrait_refs``."""
+    data = make_manifest(
+        scenes=[
+            make_scene(scene_id=1, duration_sec=4.0, **overrides),
+            make_scene(scene_id=2, duration_sec=4.0),
+            make_scene(scene_id=3, duration_sec=4.0),
+            make_scene(scene_id=4, duration_sec=3.0),
+        ]
+    )
+    return ProjectManifest.model_validate(data).scenes[0]
+
+
+@pytest.mark.parametrize(
+    "shot_type", ["macro_detail", "silhouette", "back_view", "environment"]
+)
+def test_scene_uses_portrait_refs_blocks_shot_types(shot_type: str) -> None:
+    # Fix 5a: these framings show no castable face — a portrait as picture
+    # 2/3 would inject a second face/body into the shot.
+    assert comfy._scene_uses_portrait_refs(_portrait_gate_scene(shot_type=shot_type)) is False
+
+
+def test_scene_uses_portrait_refs_blocks_no_clear_face() -> None:
+    assert comfy._scene_uses_portrait_refs(_portrait_gate_scene(has_clear_face=False)) is False
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "extreme close-up of a massive muscular hand",
+        "torso-only shot in the dark",
+        "a faceless shadow specter",
+        "the man lying face down on cold stone",
+        "seen from behind, walking away",
+        "macro lens detail of the rune",
+        "back view of the corridor",
+    ],
+)
+def test_scene_uses_portrait_refs_blocks_prompt_wording(prompt: str) -> None:
+    assert comfy._scene_uses_portrait_refs(_portrait_gate_scene(image_prompt=prompt)) is False
+
+
+def test_scene_uses_portrait_refs_blocks_visual_hint_wording() -> None:
+    scene = _portrait_gate_scene(
+        visual_hint="1 person visible: faceless silhouette from behind"
+    )
+    assert comfy._scene_uses_portrait_refs(scene) is False
+
+
+def test_scene_uses_portrait_refs_allows_clear_face_shot() -> None:
+    scene = _portrait_gate_scene(
+        image_prompt="Pain Madara hovering over ruined Konoha at night",
+        shot_type="medium",
+        has_clear_face=True,
+    )
+    assert comfy._scene_uses_portrait_refs(scene) is True
+
+
+def test_scene_uses_portrait_refs_word_boundaries_no_false_positives() -> None:
+    # "hands" (plural) and ordinary framing words must not trip the gate.
+    scene = _portrait_gate_scene(
+        image_prompt="the band's hands clasped together, medium shot of the face"
+    )
+    assert comfy._scene_uses_portrait_refs(scene) is True
+
+
+def test_render_images_v2v_faceless_scene_skips_portrait_upload(tmp_path: Path) -> None:
+    """Fix 5a integration: has_clear_face=False -> the cast portrait is NOT
+    uploaded as picture 2/3; the keyframe renders from the source frame alone
+    (the portrait injection was dragging a second body into faceless shots)."""
+    project = tmp_path / "proj"
+    (project / "00_source").mkdir(parents=True)
+    (project / "00_source" / "frame_01.png").write_bytes(png_bytes())
+    (project / "00_refs").mkdir()
+    (project / "00_refs" / "gon_real.png").write_bytes(png_bytes())
+    data = make_manifest(
+        v2v_mode=True,
+        scenes=[
+            make_scene(
+                scene_id=1,
+                duration_sec=4.0,
+                character_refs=["gon"],
+                source_frame_path="00_source/frame_01.png",
+                has_clear_face=False,
+            ),
+            make_scene(scene_id=2, duration_sec=4.0),
+            make_scene(scene_id=3, duration_sec=4.0),
+            make_scene(scene_id=4, duration_sec=3.0),
+        ],
+    )
+    manifest = ProjectManifest.model_validate(data)
+    client, state = make_comfy_mock(view_content=png_bytes())
+    results = comfy.render_images(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+    )
+    assert [result.status for result in results] == ["rendered"]
+    # One upload only: the source frame. gon_real.png was NOT uploaded.
+    assert state["uploads"] == 1
+    workflow = state["workflows"][0]
+    positive, _ = comfy.qwen_text_encode_nodes(workflow)
+    text = workflow[positive]["inputs"]["prompt"]
+    # The metadata-driven faceless branch is preserved and the picture-2
+    # performer clause (the portrait injection) never joins the shot.
+    assert "Strictly preserve the exact silhouettes" in text
+    assert "picture 2" not in text
+
+
+def test_render_images_v2v_macro_scene_skips_portrait_upload(tmp_path: Path) -> None:
+    # Fix 5a: a macro/hand body-part shot never takes portraits either.
+    project = tmp_path / "proj"
+    (project / "00_source").mkdir(parents=True)
+    (project / "00_source" / "frame_01.png").write_bytes(png_bytes())
+    (project / "00_refs").mkdir()
+    (project / "00_refs" / "gon_real.png").write_bytes(png_bytes())
+    data = make_manifest(
+        v2v_mode=True,
+        scenes=[
+            make_scene(
+                scene_id=1,
+                duration_sec=4.0,
+                character_refs=["gon"],
+                source_frame_path="00_source/frame_01.png",
+                image_prompt="extreme close-up of a massive muscular hand",
+            ),
+            make_scene(scene_id=2, duration_sec=4.0),
+            make_scene(scene_id=3, duration_sec=4.0),
+            make_scene(scene_id=4, duration_sec=3.0),
+        ],
+    )
+    manifest = ProjectManifest.model_validate(data)
+    client, state = make_comfy_mock(view_content=png_bytes())
+    results = comfy.render_images(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+    )
+    assert [result.status for result in results] == ["rendered"]
+    assert state["uploads"] == 1
+
+
+def test_render_images_v2v_threads_profile_anchor_and_faceless_flag(
+    tmp_path: Path,
+) -> None:
+    """Fix 5b threading: render_images passes manifest.character_profiles to
+    _render_one_image; with NO portrait uploaded (here blocked by
+    has_clear_face=False) the text profile becomes the identity anchor and
+    the metadata-driven faceless flag selects the silhouette branch."""
+    project = tmp_path / "proj"
+    (project / "00_source").mkdir(parents=True)
+    (project / "00_source" / "frame_01.png").write_bytes(png_bytes())
+    (project / "00_refs").mkdir()
+    data = make_manifest(
+        v2v_mode=True,
+        character_profiles={"gon": "Spiky black hair, amber eyes"},
+        scenes=[
+            make_scene(
+                scene_id=1,
+                duration_sec=4.0,
+                character_refs=["gon"],
+                source_frame_path="00_source/frame_01.png",
+                has_clear_face=False,
+            ),
+            make_scene(scene_id=2, duration_sec=4.0),
+            make_scene(scene_id=3, duration_sec=4.0),
+            make_scene(scene_id=4, duration_sec=3.0),
+        ],
+    )
+    manifest = ProjectManifest.model_validate(data)
+    client, state = make_comfy_mock(view_content=png_bytes())
+    results = comfy.render_images(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+    )
+    assert [result.status for result in results] == ["rendered"]
+    workflow = state["workflows"][0]
+    positive, _ = comfy.qwen_text_encode_nodes(workflow)
+    text = workflow[positive]["inputs"]["prompt"]
+    assert state["uploads"] == 1  # has_clear_face=False blocks the portrait
+    # Metadata-driven faceless branch (no marker text in the prompt).
+    assert "Strictly preserve the exact silhouettes" in text
+    # The text profile anchor carries the identity with no portrait uploaded.
+    assert "Character appearance anchor: Spiky black hair, amber eyes." in text
+
+
+def test_render_images_v2v_anchor_from_profiles_when_no_portrait_on_disk(
+    tmp_path: Path,
+) -> None:
+    # Fix 5b: character_refs set but the portrait was never cast -> the
+    # normal branch keeps the text anchor as the only identity source.
+    project = tmp_path / "proj"
+    (project / "00_source").mkdir(parents=True)
+    (project / "00_source" / "frame_01.png").write_bytes(png_bytes())
+    (project / "00_refs").mkdir()  # NO gon_real.png on disk
+    data = make_manifest(
+        v2v_mode=True,
+        character_profiles={"gon": "Spiky black hair, amber eyes"},
+        scenes=[
+            make_scene(
+                scene_id=1,
+                duration_sec=4.0,
+                character_refs=["gon"],
+                source_frame_path="00_source/frame_01.png",
+                image_prompt="Pain Madara hovering over ruined Konoha at night",
+            ),
+            make_scene(scene_id=2, duration_sec=4.0),
+            make_scene(scene_id=3, duration_sec=4.0),
+            make_scene(scene_id=4, duration_sec=3.0),
+        ],
+    )
+    manifest = ProjectManifest.model_validate(data)
+    client, state = make_comfy_mock(view_content=png_bytes())
+    results = comfy.render_images(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+    )
+    assert [result.status for result in results] == ["rendered"]
+    assert state["uploads"] == 1  # source frame only: no portrait on disk
+    workflow = state["workflows"][0]
+    positive, _ = comfy.qwen_text_encode_nodes(workflow)
+    text = workflow[positive]["inputs"]["prompt"]
+    assert "Translate the 2D anime frame" in text  # normal branch
+    assert "Character appearance anchor: Spiky black hair, amber eyes." in text
 
 
 # ---------------------------------------------------------------------------
@@ -2986,16 +3501,61 @@ def _scored_cast_project(tmp_path: Path, hints: list[str]) -> Path:
 
 
 def test_v2v_cast_score_markers() -> None:
-    # Frontal face shot: +1 per bonus marker (face, close-up, eyes).
+    # Frontal face shot: +1 per bonus (face, close-up, eyes — all conditional
+    # bonuses fire because no penalty matched).
     assert comfy._v2v_cast_score("clear close-up of the face, eyes visible") == 3.0
-    # Penalty markers dominate the bonus.
-    assert comfy._v2v_cast_score("seen from behind, blurry motion smear") == -6.0
-    # "faceless" trips the "face" bonus (+1) but three penalties (-9).
-    assert comfy._v2v_cast_score("faceless shadow silhouette, no face, from behind") == -8.0
+    # Penalty markers dominate the bonus: -5.0 each (Fix 4a).
+    assert comfy._v2v_cast_score("seen from behind, blurry motion smear") == -10.0
+    # "faceless" no longer trips the "face" bonus: four penalties (-20).
+    assert comfy._v2v_cast_score("faceless shadow silhouette, no face, from behind") == -20.0
     # A face shot outscores a from-behind shot.
     assert comfy._v2v_cast_score("frontal portrait, face and eyes clear") > (
         comfy._v2v_cast_score("back of the head, from behind")
     )
+
+
+def test_v2v_cast_score_word_boundary_penalties_block_body_part_frames() -> None:
+    """Fix 4a: word-boundary regexes, not substrings. The two real gon_vs_pitou
+    failures — a prone body and a hand macro — must never score positively."""
+    # "lying face down on cold stone floor": the old substring scan gave the
+    # "face" bonus (+1) and cast the frame as picture 2.
+    assert (
+        comfy._v2v_cast_score(
+            "1 person visible; pale lifeless long-haired man lying face down "
+            "on cold stone floor."
+        )
+        <= 0
+    )
+    # "extreme close-up of a massive muscular hand": the old scan gave the
+    # "close-up" bonus (+1) despite the body-part content.
+    assert (
+        comfy._v2v_cast_score(
+            "1 person visible; extreme close-up of a massive muscular hand "
+            "engulfed in blazing white light"
+        )
+        <= 0
+    )
+    # Word boundaries: "hands" (plural) is NOT penalized, "hand" is.
+    assert comfy._v2v_cast_score("two hands clasped together") == 0.0
+    assert comfy._v2v_cast_score("a single hand reaches out") == -5.0
+    # "eyes" never trips the singular "eye" penalty (word boundary).
+    assert comfy._v2v_cast_score("wide expressive eyes") == 1.0
+
+
+def test_v2v_cast_score_conditional_bonuses() -> None:
+    """Fix 4a: "eyes" only without a macro/extreme-close-up/eye penalty,
+    "face" only without a face-down/no-face/faceless penalty, "close-up"
+    only when NO penalty fired at all; portrait/facial/medium are unconditional."""
+    # Unconditional bonuses.
+    assert comfy._v2v_cast_score("medium portrait, facial features clear") == 3.0
+    # "eyes" bonus suppressed by a body-part penalty (macro).
+    assert comfy._v2v_cast_score("macro shot, eyes barely visible") == -5.0
+    # "face" bonus suppressed by the face-down penalty.
+    assert comfy._v2v_cast_score("lying face down, face on the floor") == -5.0
+    # "close-up" bonus suppressed when any penalty fired (blurry).
+    assert comfy._v2v_cast_score("blurry close-up of a face") == -4.0
+    # Clean close-up: all three conditional bonuses fire.
+    assert comfy._v2v_cast_score("close-up of a face with long white hair") == 2.0
 
 
 def test_v2v_cast_score_no_visible_marker_narrowed() -> None:
@@ -3010,11 +3570,17 @@ def test_v2v_cast_score_no_visible_marker_narrowed() -> None:
         "and sweat droplets, and her eyes are wide and expressive."
     )
     assert comfy._v2v_cast_score(hint) == 3.0
-    # The bare "no visible" marker is gone; the narrowed ones remain.
-    assert "no visible" not in comfy._V2V_CAST_PENALTY_MARKERS
-    assert "no visible face" in comfy._V2V_CAST_PENALTY_MARKERS
-    assert "no visible person" in comfy._V2V_CAST_PENALTY_MARKERS
-    assert "no visible human" in comfy._V2V_CAST_PENALTY_MARKERS
+    # The bare "no visible" marker is gone; the narrowed occlusion regexes
+    # remain (Fix 4a: word-boundary patterns, not substrings).
+    assert not any(
+        re.search(pattern, "no visible")
+        for pattern in comfy._V2V_CAST_PENALTY_PATTERNS
+    )
+    for variant in ("no visible face", "no visible person", "no visible human"):
+        assert any(
+            re.search(pattern, variant)
+            for pattern in comfy._V2V_CAST_PENALTY_PATTERNS
+        )
 
 
 @pytest.mark.parametrize(

@@ -29,6 +29,7 @@ import asyncio
 import copy
 import json
 import random
+import re
 import shutil
 import subprocess
 import time
@@ -1110,39 +1111,84 @@ def _find_character_image(project_dir: Path, slug: str) -> Path | None:
 #: ``visual_hint`` carries a bonus marker (a face or a frontal/medium
 #: framing) are good casting references; shots carrying a penalty marker
 #: (hidden, turned-away, degraded or un-castable content) are avoided.
-#: "no face" also matches the "face" bonus, but the penalty dominates.
-#: The occlusion penalty is NARROWED to "no visible face/person/human": the
-#: broad "no visible" false-positived on VLM hints like "no visible
-#: non-human traits" (missing feline ears, not an occluded face), zeroing
-#: otherwise castable frames.
-_V2V_CAST_BONUS_MARKERS = ("face", "close-up", "eyes", "medium", "portrait")
-_V2V_CAST_PENALTY_MARKERS = (
-    "no face",
-    "no visible face",
-    "no visible person",
-    "no visible human",
-    "faceless",
-    "from behind",
-    "back of",
-    "lower body",
-    "legs",
-    "face-down",
-    "blurry",
-    "abstract",
+#: Fix 4a: WORD-BOUNDARY REGEXES, not substrings. The gon_vs_pitou failures
+#: were hints like "lying face down on cold stone floor" and "extreme
+#: close-up of a massive muscular hand": the old substring scan handed the
+#: "face" bonus to "face down" and the "close-up" bonus to "extreme
+#: close-up", so un-castable body-part frames still entered picture 2.
+#: The occlusion penalty stays NARROWED to "no visible face/person/human":
+#: the broad "no visible" false-positived on VLM hints like "no visible
+#: non-human traits" (missing feline ears, not an occluded face).
+_V2V_CAST_PENALTY_PATTERNS = (
+    r"\bface[\s-]down\b",
+    r"\bno\s+face\b",
+    r"\bno\s+visible\s+(?:face|person|human)\b",
+    r"\bfaceless\b",
+    r"\bfrom\s+behind\b",
+    r"\bback\s+of\b",
+    r"\bback\s+view\b",
+    r"\blower\s+body\b",
+    r"\blegs\b",
+    r"\bhand\b",
+    r"\bfist\b",
+    r"\btorso\b",
+    r"\bsilhouette\b",
+    r"\bmacro\b",
+    r"\bextreme\s+close[\s-]up\b",
+    r"\bmonochrome\b",
+    r"\bblack\s+and\s+white\b",
+    r"\bblurry\b",
+    r"\babstract\b",
+    r"\beye\b",
 )
+
+_V2V_CAST_PENALTY = -5.0
+_V2V_CAST_BONUS = 1.0
 
 
 def _v2v_cast_score(visual_hint: str) -> float:
-    """Score one frame's ``visual_hint`` as a casting reference (higher = better)."""
+    """Score one frame's ``visual_hint`` as a casting reference (higher = better).
+
+    Fix 4a: every marker is a word-boundary regex (no substring false
+    positives like "hands" tripping ``hand`` or "eyes" tripping ``eye``),
+    each penalty costs -5.0, each bonus adds +1.0. The conditional bonuses
+    mirror the penalties they must never survive: "eyes" only without a
+    macro/extreme-close-up/eye penalty, "face" only without a
+    face-down/no-face/faceless penalty, and "close-up" only when NO penalty
+    fired at all — so a prone body or a hand macro can never score positive.
+    """
     hint = visual_hint.lower()
-    score = 0.0
-    for marker in _V2V_CAST_BONUS_MARKERS:
-        if marker in hint:
-            score += 1.0
-    for marker in _V2V_CAST_PENALTY_MARKERS:
-        if marker in hint:
-            score -= 3.0
+    penalty_hits = [
+        pattern
+        for pattern in _V2V_CAST_PENALTY_PATTERNS
+        if re.search(pattern, hint)
+    ]
+    score = _V2V_CAST_PENALTY * len(penalty_hits)
+    # Unconditional bonuses.
+    for pattern in (r"\bportrait\b", r"\bfacial\b", r"\bmedium\b"):
+        if re.search(pattern, hint):
+            score += _V2V_CAST_BONUS
+    # Conditional bonuses (Fix 4a): suppressed by the penalties they
+    # contradict, so body-part/occluded frames stay <= 0.
+    if re.search(r"\beyes\b", hint) and not any(
+        re.search(pattern, hint)
+        for pattern in (r"\bmacro\b", r"\bextreme\s+close[\s-]up\b", r"\beye\b")
+    ):
+        score += _V2V_CAST_BONUS
+    if re.search(r"\bface\b", hint) and not any(
+        re.search(pattern, hint)
+        for pattern in (r"\bface[\s-]down\b", r"\bno\s+face\b", r"\bfaceless\b")
+    ):
+        score += _V2V_CAST_BONUS
+    if re.search(r"\bclose[\s-]up\b", hint) and not penalty_hits:
+        score += _V2V_CAST_BONUS
     return score
+
+
+#: Shot framings that by definition show NO castable face (Fix 1b): a frame
+#: from any of these can never win the offline frame-copy casting branch,
+#: whatever its visual_hint wording claims.
+_V2V_UNCASTABLE_SHOT_TYPES = ("back_view", "silhouette", "macro_detail", "environment")
 
 
 def _v2v_fallback_ref_scored(
@@ -1154,7 +1200,10 @@ def _v2v_fallback_ref_scored(
     never depend on internet anime references: every scene frame where the
     character appears is scored by its ``visual_hint`` (bonus for face and
     frontal-framing markers, strong penalty for faceless / turned-away /
-    degraded shots). Returns ``(frame, best_score)``:
+    degraded shots), then OVERRIDDEN by the Director's shot metadata (Fix
+    1b): ``has_clear_face=False`` or an un-castable ``shot_type`` forces a
+    negative score, ``has_clear_face=True`` boosts a penalty-free hint.
+    Returns ``(frame, best_score)``:
 
     * ``best_score > 0``: the BEST on-disk frame (ties go to the earliest
       scene) — a faithful, offline casting reference.
@@ -1185,6 +1234,15 @@ def _v2v_fallback_ref_scored(
         if first is None:
             first = frame
         score = _v2v_cast_score(scene.visual_hint or "")
+        # Fix 1b: the Director's shot metadata OVERRIDES the hint wording.
+        # A shot the plan KNOWS has no castable face (back view / silhouette
+        # / macro / pure environment framing, or has_clear_face=False) can
+        # never win the frame-copy branch, whatever its visual_hint says;
+        # a confirmed clear face boosts a penalty-free hint by +2.0.
+        if scene.has_clear_face is False or scene.shot_type in _V2V_UNCASTABLE_SHOT_TYPES:
+            score = -5.0
+        elif scene.has_clear_face is True and score >= 0:
+            score += 2.0
         # Strict > keeps the earliest scene on ties (deterministic).
         if best is None or score > best[0]:
             best = (score, frame)
@@ -1238,6 +1296,43 @@ def _project_v2v_mode(project_dir: Path) -> bool:
         return False
 
 
+def _v2v_auto_ref_has_clear_face(
+    candidate: Path, name: str, profile: str, settings: Settings
+) -> bool:
+    """Fix 4b: VLM face gate for an AUTO-OBTAINED v2v casting reference.
+
+    Returns True when ``candidate`` may cast. ``VISION_ENABLED=false``
+    accepts unvalidated (the gate is a pure add-on: the pre-gate behavior).
+    Otherwise the local VLM reads the candidate against the Director's text
+    ``profile`` and reports whether it clearly shows a single person's face
+    (lazy import: VLM domain, no import cycle).
+    """
+    if not settings.vision_enabled:
+        return True
+    from studio.vision import validate_character_ref  # lazy: no import cycle
+
+    usable, _reason = validate_character_ref(
+        candidate, name, profile, settings=settings
+    )
+    return usable
+
+
+def _no_clear_face_skip(name: str) -> CastResult:
+    """The exact skip result for a character with no clear facial reference.
+
+    Shared by every no-face exit of the v2v hybrid auto-cast so the detail
+    string never drifts between routes.
+    """
+    return CastResult(
+        name,
+        "skipped",
+        detail=(
+            "no clear facial reference available; "
+            "scenes will rely on source frame + text profile"
+        ),
+    )
+
+
 def cast_characters(
     project_dir: Path,
     characters: list[str],
@@ -1273,7 +1368,12 @@ def cast_characters(
     search (series-title context). When that lands nothing either, the
     character is SKIPPED: casting from a faceless/headless-torso frame
     invents a human face, so the scenes rely on the source frame + text
-    profile instead of a hallucinated portrait.
+    profile instead of a hallucinated portrait. Fix 4b: every AUTO-OBTAINED
+    candidate (frame copy or web image) additionally passes the VLM face
+    gate (:func:`studio.vision.validate_character_ref`, skipped when
+    ``VISION_ENABLED=false``); a rejected frame copy is deleted and the web
+    search gets a chance, and when no candidate survives the gate the
+    character is SKIPPED with the no-clear-face detail.
     """
     settings = settings or get_settings()
     base_url = settings.comfyui_url
@@ -1316,12 +1416,45 @@ def cast_characters(
                 # character is SKIPPED: casting from a faceless/headless-torso
                 # frame invents a human face (the gon_vs_pitou women), so the
                 # scenes rely on the source frame + text profile instead.
+                # Fix 4b: EVERY auto-obtained candidate (the frame copy or
+                # the web image) passes the VLM face gate before it may cast
+                # — a frame the VLM reads as face-down/body-part is deleted
+                # and the web search gets a chance; when no candidate
+                # survives the gate, the character is SKIPPED.
                 fallback, best_score = _v2v_fallback_ref_scored(project_dir, slug)
                 if fallback is not None and best_score > 0:
                     refs_dir = project_dir / "00_refs"
                     refs_dir.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(fallback, refs_dir / f"{slug}.png")
-                    refs = find_character_refs(refs_dir, slug)
+                    frame_copy = refs_dir / f"{slug}.png"
+                    shutil.copyfile(fallback, frame_copy)
+                    if _v2v_auto_ref_has_clear_face(
+                        frame_copy, name, (character_profiles or {}).get(slug, ""), settings
+                    ):
+                        refs = find_character_refs(refs_dir, slug)
+                    else:
+                        # The VLM reads NO clear face in the frame: delete
+                        # the copy and give the web image search a chance.
+                        frame_copy.unlink(missing_ok=True)
+                        try:
+                            ensure_character_refs(
+                                [name],
+                                project_dir,
+                                context=_v2v_series_context(project_dir),
+                            )
+                        except Exception as exc:  # noqa: BLE001 -- best-effort web step
+                            warnings.warn(
+                                f"web reference search failed for '{name}': {exc}",
+                                stacklevel=2,
+                            )
+                        refs = find_character_refs(project_dir / "00_refs", slug)
+                        if refs and not _v2v_auto_ref_has_clear_face(
+                            refs[0], name, (character_profiles or {}).get(slug, ""), settings
+                        ):
+                            refs[0].unlink(missing_ok=True)
+                            refs = []
+                        if not refs:
+                            results.append(_no_clear_face_skip(name))
+                            continue
                 elif fallback is not None:
                     try:
                         ensure_character_refs(
@@ -1335,21 +1468,18 @@ def cast_characters(
                             stacklevel=2,
                         )
                     refs = find_character_refs(project_dir / "00_refs", slug)
+                    if refs and not _v2v_auto_ref_has_clear_face(
+                        refs[0], name, (character_profiles or {}).get(slug, ""), settings
+                    ):
+                        # The web image also fails the face gate: delete it
+                        # and skip rather than cast an unvalidated face.
+                        refs[0].unlink(missing_ok=True)
+                        refs = []
                     if not refs:
                         # No clear facial reference exists anywhere: skip this
                         # character rather than hallucinate a face from a
                         # faceless frame. No copy, no portrait, no upload.
-                        results.append(
-                            CastResult(
-                                name,
-                                "skipped",
-                                detail=(
-                                    "no clear facial reference available; "
-                                    "scenes will rely on source frame + text "
-                                    "profile"
-                                ),
-                            )
-                        )
+                        results.append(_no_clear_face_skip(name))
                         continue
             if not refs:
                 results.append(
@@ -1454,6 +1584,45 @@ _FACELESS_SHOT_MARKERS = (
     "no head",
 )
 
+#: Fix 5a: framings/wordings in which a cast portrait must NOT join the v2v
+#: keyframe as picture 2/3. These shots show no castable face (macro body
+#: parts, silhouettes, back views, faceless/aura specters, pure
+#: environments), and the portrait injection was dragging a second face or
+#: body into the frame (the gon_vs_pitou extra_person scenes). Word-boundary
+#: regexes, matched against ``image_prompt`` + ``visual_hint`` together.
+_PORTRAIT_GATE_SHOT_TYPES = ("macro_detail", "silhouette", "back_view", "environment")
+_PORTRAIT_GATE_MARKERS = (
+    r"\bmacro\b",
+    r"\bextreme\s+close[\s-]up\b",
+    r"\bhand\b",
+    r"\bfist\b",
+    r"\btorso[\s-]only\b",
+    r"\bsilhouette\b",
+    r"\bfaceless\b",
+    r"\bface[\s-]down\b",
+    r"\bfrom\s+behind\b",
+    r"\bback\s+view\b",
+    r"\bno\s+face\b",
+    r"\bno\s+head\b",
+)
+
+
+def _scene_uses_portrait_refs(scene: Scene) -> bool:
+    """True when a v2v scene may take cast portraits as picture 2/3 (Fix 5a).
+
+    False for shots that cannot show a cast face: an un-castable ``shot_type``
+    (macro/silhouette/back_view/environment), ``has_clear_face=False``
+    metadata, or faceless/body-part framing wording in ``image_prompt`` or
+    the Bloque 8 ``visual_hint``. The portrait would inject a second face or
+    body into exactly those shots.
+    """
+    if scene.shot_type in _PORTRAIT_GATE_SHOT_TYPES:
+        return False
+    if scene.has_clear_face is False:
+        return False
+    lowered = f"{scene.image_prompt} {scene.visual_hint or ''}".lower()
+    return not any(re.search(pattern, lowered) for pattern in _PORTRAIT_GATE_MARKERS)
+
 # The ONLY negative prompt the v2v image-edit route uses (classic routes keep
 # the empty negative). scene_06 came out a split-screen diptych with Pixar
 # doll eyes: naming those exact failure modes here steers Qwen Edit away from
@@ -1470,6 +1639,8 @@ def _v2v_keyframe_prompt(
     scene_prompt: str = "",
     *,
     has_characters: bool = True,
+    is_faceless: bool = False,
+    profile_anchor: str = "",
 ) -> str:
     """Qwen Edit prompt for the v2v keyframe route (Bloque 7).
 
@@ -1493,12 +1664,20 @@ def _v2v_keyframe_prompt(
     "preserve every exact visual detail ... exact eye color and shape"
     formula is PROHIBITED. The FACING LOCK clause keeps the direction the
     character faces in picture 1 (a back-facing or prone character is never
-    turned toward the camera). Faceless/aura/torso-only shots (when
-    ``scene_prompt`` explicitly says so via ``_FACELESS_SHOT_MARKERS``)
-    instead preserve silhouettes, darkness and glowing aura highlights
+    turned toward the camera). Faceless/aura/torso-only shots enter the
+    silhouette-preserving branch when ``scene_prompt`` explicitly says so
+    via ``_FACELESS_SHOT_MARKERS`` OR when the caller passes ``is_faceless``
+    (Fix 5b: the metadata-driven flag from
+    :func:`studio.vision.scene_is_faceless` — ``has_clear_face=False`` /
+    faceless ``shot_type`` — catches shots whose prompt carries no marker
+    text); they preserve silhouettes, darkness and glowing aura highlights
     WITHOUT any facial formula, so no extra human head is invented (a cast
     portrait joining a faceless shot keeps the picture-2 performer
-    addendum). Pure environment / aura / energy shots
+    addendum). With NO portrait uploaded (``portraits == 0``) and
+    characters present, ``profile_anchor`` (the Director's text profile for
+    the scene's ``character_refs``, Fix 5b) joins as the "Character
+    appearance anchor" — the only identity source left when the portrait
+    gate or the cast skipped the face. Pure environment / aura / energy shots
     (``scene.character_refs == []``, passed as ``has_characters=False``)
     take a DEDICATED people-free branch: the human-anatomy and performer
     vocabulary made Qwen Edit hallucinate strangers (a child, a doll, a
@@ -1552,7 +1731,11 @@ def _v2v_keyframe_prompt(
             f"Render realistic volumetric smoke, dark energy, concrete "
             f"texture, lighting, and 35mm film grain."
         )
-    elif any(marker in lowered for marker in _FACELESS_SHOT_MARKERS):
+    elif is_faceless or any(marker in lowered for marker in _FACELESS_SHOT_MARKERS):
+        # Fix 5b: the faceless branch is driven by BOTH the prompt markers
+        # and the metadata flag (scene_is_faceless: has_clear_face=False /
+        # faceless shot_type), so a faceless shot whose image_prompt carries
+        # no marker text still gets the silhouette-preserving wording.
         prompt = (
             "Convert the 2D anime frame in picture 1 into an "
             "ultra-photorealistic 35mm dark fantasy live-action film still in "
@@ -1605,6 +1788,10 @@ def _v2v_keyframe_prompt(
             "natural fabric texture, shot on 35mm lens."
         )
         prompt += preservation
+    if has_characters and portraits == 0 and profile_anchor.strip():
+        # Fix 5b: with NO portrait uploaded the Director's text profile is
+        # the only identity anchor — it joins BEFORE the scene context.
+        prompt += f" Character appearance anchor: {profile_anchor.strip()}."
     if scene_prompt.strip():
         prompt += f" Scene and character context: {scene_prompt.strip()}"
     return prompt
@@ -1618,6 +1805,7 @@ def _render_one_image(
     landscape: bool = False,
     v2v_mode: bool = False,
     use_refs: bool = True,
+    character_profiles: dict[str, str] | None = None,
 ) -> tuple[Path, int]:
     base_url = settings.comfyui_url
     client_id = uuid.uuid4().hex
@@ -1634,11 +1822,18 @@ def _render_one_image(
         # performer identity is pinned while Qwen Edit remakes the composition.
         # ``use_refs=False`` (``studio render --no-refs``) skips the portrait
         # uploads: the keyframe renders from picture 1 alone.
-        from studio.vision import v2v_scene_has_people  # lazy: VLM domain, no import cycle
+        from studio.vision import (  # lazy: VLM domain, no import cycle
+            scene_is_faceless,
+            v2v_scene_has_people,
+        )
 
         uploaded_images = [upload_image(client, base_url, source_frame)]
         portraits = 0
-        if use_refs:
+        # Fix 5a: portraits join as picture 2/3 ONLY for shots that can
+        # actually show a cast face (_scene_uses_portrait_refs) — in
+        # faceless/macro/back-view shots the injection was dragging a
+        # second face or body into the frame.
+        if use_refs and _scene_uses_portrait_refs(scene):
             for ref in scene.character_refs:
                 real_path = project_dir / "00_refs" / f"{ref}_real.png"
                 if real_path.is_file() and len(uploaded_images) < _MAX_REF_IMAGES:
@@ -1650,6 +1845,18 @@ def _render_one_image(
         # picture-2 performer clause. Only a truly empty shot (no hint or a
         # zero-person hint) takes the people-free environment branch.
         has_characters = bool(scene.character_refs) or v2v_scene_has_people(scene)
+        # Fix 5b: the metadata-driven faceless flag (has_clear_face=False /
+        # faceless shot_type — the prompt markers alone missed shots whose
+        # image_prompt carried no marker text) and the text identity anchor
+        # that replaces the portrait when none was uploaded.
+        is_faceless = scene_is_faceless(scene, _FACELESS_SHOT_MARKERS)
+        profile_anchor = ""
+        if portraits == 0 and character_profiles:
+            profile_anchor = "; ".join(
+                character_profiles[ref].strip()
+                for ref in scene.character_refs
+                if character_profiles.get(ref, "").strip()
+            )
         workflow = patch_qwen_edit_workflow(
             load_workflow(QWEN_WORKFLOW),
             uploaded_images=uploaded_images,
@@ -1658,6 +1865,8 @@ def _render_one_image(
                 portraits,
                 scene_prompt=scene.image_prompt,
                 has_characters=has_characters,
+                is_faceless=is_faceless,
+                profile_anchor=profile_anchor,
             ),
             # The v2v route names its known failure modes (split-screen
             # diptych, Pixar doll eyes, burned-in subtitles) in a safe
@@ -1761,6 +1970,7 @@ def render_images(
                     landscape,
                     manifest.v2v_mode,
                     use_refs,
+                    manifest.character_profiles,
                 )
             except _RENDER_ERRORS as exc:
                 results.append(SceneRenderResult(target.scene_id, "failed", detail=str(exc)))
@@ -1838,12 +2048,18 @@ def qa_retry_keyframes(
     (:func:`_qa_reinforcement_is_destructive`): demanding human eyes on a
     faceless silhouette destroys the shot; every failed
     scene gets a fresh ``seed`` (the old seed reproduced the defect) and is
-    re-rendered exactly once through the normal keyframe route. The manifest
-    is persisted before the retry and after every re-rendered scene.
+    re-rendered exactly once through the normal keyframe route. Fix 6b: an
+    ``extra_person`` scene re-renders with ``use_refs=False`` — the portrait
+    injection (picture 2/3) is what dragged the second body into the shot,
+    so cutting the refs removes the cause instead of only reinforcing the
+    text. The manifest is persisted before the retry and after every
+    re-rendered scene.
     """
     settings = settings or get_settings()
     by_id = {scene.scene_id: scene for scene in manifest.scenes}
-    targets: list[Scene] = []
+    # (scene, use_refs) per failed scene — extra_person re-renders without
+    # portrait injection (Fix 6b), every other defect keeps the refs.
+    targets: list[tuple[Scene, bool]] = []
     for result in audit_results:
         if result.get("pass"):
             continue
@@ -1860,7 +2076,7 @@ def qa_retry_keyframes(
             scene.image_prompt = f"{scene.image_prompt}{reinforcement}"
         scene.seed = None
         scene.image_status = "needs_redo"
-        targets.append(scene)
+        targets.append((scene, defect != "extra_person"))
     if not targets:
         return []
     persist_manifest(project_dir, manifest)
@@ -1869,10 +2085,17 @@ def qa_retry_keyframes(
     client = client or default_client()
     try:
         landscape = manifest.aspect_ratio == "16:9"
-        for scene in targets:
+        for scene, use_refs in targets:
             try:
                 path, seed = _render_one_image(
-                    project_dir, scene, settings, client, landscape, manifest.v2v_mode
+                    project_dir,
+                    scene,
+                    settings,
+                    client,
+                    landscape,
+                    manifest.v2v_mode,
+                    use_refs,
+                    manifest.character_profiles,
                 )
             except _RENDER_ERRORS as exc:
                 results.append(
