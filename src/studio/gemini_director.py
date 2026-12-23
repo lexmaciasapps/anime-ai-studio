@@ -392,9 +392,17 @@ object.
   phrasing: "completely motionless dead body, zero body movement, zero head
   lifting, only slow camera drift and floating dust". Never let the render
   animate a corpse (sitting up, lifting the head, waking up).
-- For tense, frozen-dread scenes, motion_prompt MUST use the exact phrasing:
-  "frozen tense dread, trembling eyes, subtle breathing only, mouth closed or
-  barely parted".
+- For tense, frozen-dread scenes and voice-over scenes (never shouting),
+  motion_prompt MUST use the exact phrasing: "mouth strictly closed, lips
+  sealed" — NEVER "barely parted": the video render exaggerates a parted
+  mouth into an open "O" yawn.
+- For terror reactions, motion_prompt MUST add "eyes wide open staring
+  straight ahead without blinking" (otherwise the render closes the eyes
+  like fainting).
+- For upright silhouettes or shock beats before an attack, motion_prompt
+  MUST use "standing completely rigid and upright, legs straight, feet
+  planted firmly on the stone floor, zero body bending" (otherwise the
+  render crouches or hunches forward).
 - Narrated scenes keep their mouth closed unless the character is visibly
   shouting the line (the video render never lip-syncs fake speech).
 
@@ -419,6 +427,19 @@ object.
 - When a shot has NO visible face (faceless silhouette, torso-only, back of
   head), it is FORBIDDEN to invent eyes or a face in image_prompt: describe
   the darkness, the silhouette, the aura and what is literally visible.
+
+# SILHOUETTE / SHADOW CHARACTERS (ZERO LIT PORTRAITS, ZERO MONSTER VOCAB)
+- When a character appears as a pitch-black silhouette or shadow form with
+  NO lit face or clothing (e.g. Adult Gon), NEVER list that character in
+  character_refs: when it appears alone use character_refs: [] (the
+  Z-Image-Turbo T2I silhouette route); when it shares the frame with a lit
+  character, keep ONLY the lit character in character_refs.
+- Describe its smooth human anatomy in monochrome chiaroscuro and ALWAYS
+  clothe it with "wearing dark shorts" or "wearing dark pants" (TikTok NSFW
+  safety: bare torsos get flagged and demonetized).
+- FORBIDDEN monster vocabulary in Z-Image-Turbo image_prompts: "obsidian",
+  "dark-fantasy", "jagged", "razor-sharp" or "spiky" near the body, and
+  "crimson" on skin — they draw spikes, claws, horns and slime artifacts.
 
 # SHOT CONTINUITY
 - An extreme close-up that follows a face shot belongs to THAT character: same
@@ -459,7 +480,10 @@ object.
   copyrighted song or artist. music_lyrics: "[Instrumental]" for a pure
   instrumental bed, or structured Latin choral sections for a vocal layer.
 - voice_instruct: timbre/pitch/cadence direction — never names a real voice
-  actor.
+  actor. EVERY scene-level voice_instruct MUST explicitly state the gender
+  ("male" or "female") and keep the SAME register and age for the same
+  character across ALL of its scenes: the TTS re-samples the voice per scene
+  and adjacent scenes that drift the gender are a contract violation.
 - project_id: lowercase_snake_case slug.
 - Reply with the JSON object only: no markdown, no code fences, no
   explanations.

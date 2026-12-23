@@ -1399,6 +1399,89 @@ def test_cli_render_and_build_expose_no_qa() -> None:
         assert "--no-qa" in result.output
 
 
+def _qa_cli_render_harness(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    image_statuses: list[str],
+    qa_calls: list[dict[str, Any]],
+) -> Path:
+    """Wire a ``studio render --stage images`` run with mocked ComfyUI/VRAM.
+
+    ``image_statuses`` drives the fake ``render_images`` result statuses;
+    ``qa_calls`` records every ``run_keyframe_qa`` invocation.
+    """
+    projects = tmp_path / "projects"
+    project = projects / "qa_stub"
+    project.mkdir(parents=True)
+    manifest = _qa_manifest([_qa_scene(i) for i in range(1, 5)])
+    comfy.persist_manifest(project, manifest)
+    monkeypatch.setattr(cli, "get_settings", lambda: make_settings(projects_dir=projects))
+    monkeypatch.setattr(cli, "_comfy_preflight", lambda settings: None)
+    monkeypatch.setattr(cli.comfy, "default_client", lambda: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(cli.vram, "free_comfyui", lambda **kwargs: None)
+    monkeypatch.setattr(cli.vram, "unload_strata", lambda **kwargs: True)
+    monkeypatch.setattr(cli, "ensure_character_refs", lambda *args, **kwargs: [])
+    monkeypatch.setattr(cli.comfy, "cast_characters", lambda *args, **kwargs: [])
+    monkeypatch.setattr(cli.comfy, "render_clips", lambda *args, **kwargs: [])
+    monkeypatch.setattr(
+        comfy,
+        "run_keyframe_qa",
+        lambda *args, **kwargs: qa_calls.append(kwargs) or ([], []),
+    )
+    monkeypatch.setattr(
+        cli.comfy,
+        "render_images",
+        lambda *args, **kwargs: [
+            comfy.SceneRenderResult(scene_id=i, status=status)
+            for i, status in enumerate(image_statuses, start=1)
+        ],
+    )
+    return project
+
+
+def test_cli_render_skips_auto_qa_when_nothing_new_rendered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """v6 lesson: re-rendering an episode whose keyframes are all approved
+    must not load the VLM — Auto-QA only audits freshly rendered keyframes."""
+    from typer.testing import CliRunner
+
+    qa_calls: list[dict[str, Any]] = []
+    project = _qa_cli_render_harness(
+        tmp_path,
+        monkeypatch,
+        image_statuses=["skipped"] * 4,
+        qa_calls=qa_calls,
+    )
+    result = CliRunner().invoke(
+        cli.app, ["render", str(project), "--stage", "images", "--no-unload"]
+    )
+    assert result.exit_code == 0, result.output
+    assert qa_calls == []
+    assert "Auto-QA: skipped (no new keyframes rendered)." in result.output
+
+
+def test_cli_render_runs_auto_qa_when_anything_rendered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """At least one freshly rendered keyframe triggers the VLM audit."""
+    from typer.testing import CliRunner
+
+    qa_calls: list[dict[str, Any]] = []
+    project = _qa_cli_render_harness(
+        tmp_path,
+        monkeypatch,
+        image_statuses=["rendered", "skipped", "skipped", "skipped"],
+        qa_calls=qa_calls,
+    )
+    result = CliRunner().invoke(
+        cli.app, ["render", str(project), "--stage", "images", "--no-unload"]
+    )
+    assert result.exit_code == 0, result.output
+    assert len(qa_calls) == 1
+
+
 def test_mcp_render_episode_auto_qa_wiring(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1417,7 +1500,13 @@ def test_mcp_render_episode_auto_qa_wiring(
     monkeypatch.setattr(
         comfy, "default_client", lambda: SimpleNamespace(close=lambda: None)
     )
-    monkeypatch.setattr(comfy, "render_images", lambda *args, **kwargs: [])
+    monkeypatch.setattr(
+        comfy,
+        "render_images",
+        lambda *args, **kwargs: [
+            comfy.SceneRenderResult(scene_id=i, status="rendered") for i in range(1, 5)
+        ],
+    )
     monkeypatch.setattr(comfy, "render_clips", lambda *args, **kwargs: [])
     qa_calls: list[dict[str, Any]] = []
     monkeypatch.setattr(
@@ -1426,13 +1515,33 @@ def test_mcp_render_episode_auto_qa_wiring(
         lambda *args, **kwargs: qa_calls.append(kwargs) or ([], []),
     )
 
-    # auto_qa defaults True: the audit runs after the images stage.
+    # auto_qa defaults True and at least one keyframe rendered: the audit runs.
     summary = mcp_server.render_episode("qa_stub", stage="images")
     assert len(qa_calls) == 1
     assert summary["qa_audit"] == []
     assert summary["qa_retry"] == []
-    # auto_qa=False opts out entirely.
+    # v6 lesson: when every keyframe was already on disk (all "skipped"), the
+    # VLM audit is skipped too — approved keyframes are never re-audited.
     qa_calls.clear()
+    monkeypatch.setattr(
+        comfy,
+        "render_images",
+        lambda *args, **kwargs: [
+            comfy.SceneRenderResult(scene_id=i, status="skipped") for i in range(1, 5)
+        ],
+    )
+    skipped = mcp_server.render_episode("qa_stub", stage="images")
+    assert qa_calls == []
+    assert "qa_audit" not in skipped
+    # auto_qa=False opts out entirely, even when keyframes rendered.
+    qa_calls.clear()
+    monkeypatch.setattr(
+        comfy,
+        "render_images",
+        lambda *args, **kwargs: [
+            comfy.SceneRenderResult(scene_id=i, status="rendered") for i in range(1, 5)
+        ],
+    )
     mcp_server.render_episode("qa_stub", stage="images", auto_qa=False)
     assert qa_calls == []
 

@@ -325,6 +325,37 @@ def test_system_prompt_pins_monetization_scene_rules() -> None:
     assert "62 seconds" in GEMINI_SYSTEM_PROMPT
 
 
+def test_system_prompt_pins_v6_production_rules() -> None:
+    """Lessons from producing gon_vs_pitou_v6 (66.3 s reel): explicit voice
+    gender per scene, silhouette casting rules, stricter motion locks."""
+    # Normalize whitespace: the prompt wraps long phrases across lines, and
+    # the pins must survive reflowing.
+    prompt = " ".join(GEMINI_SYSTEM_PROMPT.split())
+
+    # Rule 1: every scene voice_instruct states its gender explicitly and
+    # keeps one register/age per character (Qwen3-TTS gender-drift fix).
+    assert '"male" or "female"' in prompt
+    assert "SAME register and age" in prompt
+
+    # Rule 2: silhouette characters never ride character_refs; their anatomy
+    # is always clothed (TikTok NSFW safety) and RPG-monster vocabulary is
+    # forbidden in Z-Image-Turbo prompts.
+    assert "character_refs: []" in prompt
+    assert "wearing dark shorts" in prompt
+    assert "wearing dark pants" in prompt
+    for forbidden in ("obsidian", "dark-fantasy", "jagged", "razor-sharp", "spiky", "crimson"):
+        assert forbidden in prompt, forbidden
+
+    # Rule 3: stricter motion locks.
+    assert "mouth strictly closed, lips sealed" in prompt
+    assert "eyes wide open staring straight ahead without blinking" in prompt
+    assert "standing completely rigid and upright" in prompt
+    # The old frozen-dread mandate ("...mouth closed or barely parted") is
+    # gone; "barely parted" survives ONLY inside the NEVER prohibition.
+    assert "trembling eyes, subtle breathing only" not in prompt
+    assert "mouth closed or barely parted" not in prompt
+
+
 def test_user_prompt_no_window_branch_matches_monetization_rule() -> None:
     """The per-run prompt mirrors the system prompt: 65 s threshold, 65-88 s
     section, >62 s total for the TikTok monetization window."""

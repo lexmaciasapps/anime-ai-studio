@@ -518,21 +518,27 @@ def render_episode(
                     )
                 )
         if stage in ("all", "images"):
-            summary["images"] = _asset_rows(
-                comfy.render_images(
-                    project_dir,
-                    manifest,
-                    settings=settings,
-                    client=client,
-                    scene=scene,
-                    force=force,
-                    use_refs=not no_refs,
-                )
+            raw_image_results = comfy.render_images(
+                project_dir,
+                manifest,
+                settings=settings,
+                client=client,
+                scene=scene,
+                force=force,
+                use_refs=not no_refs,
             )
+            summary["images"] = _asset_rows(raw_image_results)
             # Auto-QA (mirrors the CLI): audit every keyframe with one VLM
             # load and smart-retry the failures once BEFORE any clip spends
-            # GPU time on a defective keyframe. Single-scene runs skip it.
-            if auto_qa and scene is None and settings.vision_enabled:
+            # GPU time on a defective keyframe. Single-scene runs skip it,
+            # and so do runs that rendered nothing new: keyframes already
+            # approved on disk are never re-audited (no VLM load).
+            if (
+                auto_qa
+                and scene is None
+                and settings.vision_enabled
+                and any(r.status == "rendered" for r in raw_image_results)
+            ):
                 verdicts, retries = comfy.run_keyframe_qa(
                     project_dir,
                     manifest,

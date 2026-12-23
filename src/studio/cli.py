@@ -1035,38 +1035,44 @@ def render(
             # the failures once (targeted positive reinforcement + fresh seed)
             # BEFORE any clip spends GPU time on a defective keyframe. Single
             # --scene runs skip it: a targeted re-render is already deliberate.
+            # Runs that rendered nothing new skip it too: keyframes already
+            # approved on disk are never re-audited, so no VLM is loaded
+            # (v6 lesson: users should not have to remember --no-qa).
             if not no_qa and scene is None and settings.vision_enabled:
-                console.print("Auto-QA: auditing keyframes (one VLM load) ...")
-                verdicts, retries = comfy.run_keyframe_qa(
-                    project_dir,
-                    manifest,
-                    settings=settings,
-                    no_unload=no_unload,
-                    client=client,
-                )
-                failed = [verdict for verdict in verdicts if not verdict["pass"]]
-                if not verdicts:
-                    console.print(
-                        "[yellow]Auto-QA: no keyframes on disk to audit.[/yellow]"
+                if any(r.status == "rendered" for r in image_results):
+                    console.print("Auto-QA: auditing keyframes (one VLM load) ...")
+                    verdicts, retries = comfy.run_keyframe_qa(
+                        project_dir,
+                        manifest,
+                        settings=settings,
+                        no_unload=no_unload,
+                        client=client,
                     )
-                elif not failed:
-                    console.print(
-                        f"[green]Auto-QA: {len(verdicts)} keyframe(s) passed.[/green]"
-                    )
-                else:
-                    console.print(
-                        f"[yellow]Auto-QA: {len(failed)} keyframe(s) failed — "
-                        "smart-retrying once ...[/yellow]"
-                    )
-                    for verdict in failed:
+                    failed = [verdict for verdict in verdicts if not verdict["pass"]]
+                    if not verdicts:
                         console.print(
-                            f"  scene {verdict['scene_id']:02d}: "
-                            f"[red]{verdict['defect']}[/red] — {verdict['reason']}"
+                            "[yellow]Auto-QA: no keyframes on disk to audit.[/yellow]"
                         )
-                    failures += _print_results(
-                        "qa retry",
-                        _result_rows(retries, lambda r: f"scene {r.scene_id:02d}"),
-                    )
+                    elif not failed:
+                        console.print(
+                            f"[green]Auto-QA: {len(verdicts)} keyframe(s) passed.[/green]"
+                        )
+                    else:
+                        console.print(
+                            f"[yellow]Auto-QA: {len(failed)} keyframe(s) failed — "
+                            "smart-retrying once ...[/yellow]"
+                        )
+                        for verdict in failed:
+                            console.print(
+                                f"  scene {verdict['scene_id']:02d}: "
+                                f"[red]{verdict['defect']}[/red] — {verdict['reason']}"
+                            )
+                        failures += _print_results(
+                            "qa retry",
+                            _result_rows(retries, lambda r: f"scene {r.scene_id:02d}"),
+                        )
+                else:
+                    console.print("Auto-QA: skipped (no new keyframes rendered).")
         if stage in ("all", "clips"):
             console.print("Rendering Wan 2.2 clips (stage: clips) ...")
             clip_results = comfy.render_clips(

@@ -901,7 +901,10 @@ def test_subtitles_word_blocks_are_2_to_4_with_karaoke(
     assert "{\\kf40}line " in captions[0]
     # Scene 2 blocks are offset by scene 1's effective duration (5.0s).
     assert captions[1].startswith("Dialogue: 0,0:00:05.00,0:00:06.90,Captions,")
-    assert captions[2].startswith("Dialogue: 0,0:00:07.40,0:00:08.30,Captions,")
+    # v6 lesson: the 0.9s "epsilon zeta" block is shorter than
+    # MIN_BLOCK_DURATION, so it extends to the scene end (5.0 + 5.0 = 10.0s)
+    # instead of blinking out; karaoke centis stay the word's own duration.
+    assert captions[2].startswith("Dialogue: 0,0:00:07.40,0:00:10.00,Captions,")
 
 
 def test_subtitles_skips_scenes_without_narration(
@@ -978,6 +981,130 @@ def test_render_subtitles_passes_ndarray_to_transcribe(
     for audio, _kwargs in model.transcribe_calls:
         assert isinstance(audio, np.ndarray)
         assert not isinstance(audio, str)
+
+
+# ---------------------------------------------------------------------------
+# gon_vs_pitou_v6 lessons: readable minimum spans for short subtitle_text
+# windows ("¡Pitou!" shouts) and for short caption blocks.
+# ---------------------------------------------------------------------------
+
+
+def _dialogue_times(line: str) -> tuple[float, float]:
+    """(start, end) seconds parsed from one ASS Dialogue line."""
+    fields = line.split(",")
+
+    def _parse(ts: str) -> float:
+        hours, minutes, rest = ts.strip().split(":")
+        return int(hours) * 3600 + int(minutes) * 60 + float(rest)
+
+    return _parse(fields[1]), _parse(fields[2])
+
+
+def _make_shout_project(tmp_path: Path) -> Path:
+    """_make_assemble_project with scene 1 carrying subtitle_text "¡Pitou!"."""
+    project_dir = _make_assemble_project(tmp_path)
+    manifest_path = project_dir / "manifest.json"
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    data["scenes"][0]["subtitle_text"] = "¡Pitou!"
+    manifest_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    return project_dir
+
+
+def test_subtitle_text_short_window_expands_to_min_span(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A short detected window (a shout like "¡Pitou!") must not flash by:
+    the subtitle_text window expands to MIN_SUBTITLE_SPAN, clamped by the
+    scene's effective duration."""
+    from studio.subtitles import MIN_SUBTITLE_SPAN
+
+    project_dir = _make_shout_project(tmp_path)
+    clip = project_dir / "02_clips" / "scene_01.mp4"
+    env = _subtitles_env(
+        monkeypatch,
+        project_dir,
+        script={"scene_01.wav": [(0.5, 0.9, "pitou")]},
+        clip_durations={clip: 2.5},
+        audio_durations={"scene_01.wav": 2.0},
+    )
+    out = env.subtitles.render_subtitles(project_dir, settings=_settings())
+    lines = _ass_lines(out, "Captions")
+    assert len(lines) == 1
+    # eff_dur = max(2.5, 2.0 + 0.35) = 2.5; the detected window (0.5, 0.9) is
+    # 0.4s < MIN_SUBTITLE_SPAN, so it expands to (0.5, 0.5 + 1.4), which fits
+    # under the scene bound eff_dur - 0.1 = 2.4.
+    start, end = _dialogue_times(lines[0])
+    assert start == pytest.approx(0.5)
+    assert end == pytest.approx(0.5 + MIN_SUBTITLE_SPAN)
+
+
+def test_subtitle_text_window_slide_back_when_scene_too_short(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When the expanded window does not fit before the scene ends, the
+    subtitle slides back to the scene start instead of clipping to a flash."""
+    from studio.subtitles import MIN_SUBTITLE_SPAN
+
+    project_dir = _make_shout_project(tmp_path)
+    clip = project_dir / "02_clips" / "scene_01.mp4"
+    env = _subtitles_env(
+        monkeypatch,
+        project_dir,
+        script={"scene_01.wav": [(2.0, 2.3, "pitou")]},
+        clip_durations={clip: 2.5},
+        audio_durations={"scene_01.wav": 2.0},
+    )
+    out = env.subtitles.render_subtitles(project_dir, settings=_settings())
+    lines = _ass_lines(out, "Captions")
+    assert len(lines) == 1
+    start, end = _dialogue_times(lines[0])
+    # Target end 2.0 + 1.4 = 3.4 > eff_dur - 0.1 = 2.4: the start slides back
+    # to 0.0 and the end keeps the detected speech end, clamped to the bound.
+    assert start == pytest.approx(0.0)
+    assert end == pytest.approx(2.3)
+    assert end - start >= MIN_SUBTITLE_SPAN
+
+
+def test_scene_events_extends_short_blocks_without_overlap() -> None:
+    """Blocks shorter than MIN_BLOCK_DURATION extend toward the next block
+    start (or the scene end for the last one), never overlapping the next
+    block: short shout captions stay readable instead of blinking out."""
+    from studio.subtitles import MIN_BLOCK_DURATION, _scene_events
+
+    words = [
+        (0.0, 0.3, "uno"),
+        (0.4, 0.7, "dos"),
+        (0.8, 1.0, "tres"),
+        (1.5, 1.8, "cuatro"),
+        (1.9, 2.2, "cinco"),
+        (2.3, 2.6, "seis"),
+    ]
+    events = _scene_events(words, offset=10.0, scene_end=15.0)
+    assert len(events) == 2
+    start1, end1 = _dialogue_times(events[0])
+    start2, end2 = _dialogue_times(events[1])
+    # Block 1 (1.0s < 1.2s) extends to the next block start (11.5), never past.
+    assert start1 == pytest.approx(10.0)
+    assert end1 == pytest.approx(11.5)
+    assert end1 - start1 >= MIN_BLOCK_DURATION
+    # The last block extends to the scene end (no overlap with the next scene).
+    assert start2 == pytest.approx(11.5)
+    assert end2 == pytest.approx(15.0)
+
+
+def test_scene_events_backward_compatible_without_scene_end() -> None:
+    """Without scene_end the timings stay exactly as before (no extension)."""
+    from studio.subtitles import _scene_events
+
+    words = [
+        (0.0, 0.3, "uno"),
+        (0.4, 0.7, "dos"),
+        (0.8, 1.0, "tres"),
+    ]
+    events = _scene_events(words, offset=0.0)
+    start, end = _dialogue_times(events[0])
+    assert start == pytest.approx(0.0)
+    assert end == pytest.approx(1.0)
 
 
 def test_assemble_graph_splits_concat_audio_for_ducking(

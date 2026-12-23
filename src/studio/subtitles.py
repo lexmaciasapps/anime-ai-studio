@@ -35,6 +35,11 @@ MIN_BLOCK_WORDS = 3
 MAX_BLOCK_WORDS = 4
 #: A gap longer than this between words closes the current block early.
 PAUSE_GAP = 0.35
+#: Minimum readable span (seconds) for a subtitle_text window: short shouts
+#: like "¡Pitou!" must not flash by in a fraction of a second (v6 lesson).
+MIN_SUBTITLE_SPAN = 1.4
+#: Minimum on-screen duration (seconds) for any caption block (v6 lesson).
+MIN_BLOCK_DURATION = 1.2
 #: faster-whisper consumes 16 kHz mono float32 waveforms directly.
 WHISPER_SAMPLE_RATE = 16000
 SCRIPT_INFO = """[Script Info]
@@ -109,8 +114,10 @@ def render_subtitles(project_dir: Path, *, settings: Settings | None = None) -> 
     offset = 0.0
     for scene, item in zip(manifest.scenes, plan, strict=True):
         if item.audio is not None:
-            words = _scene_words(model, scene, item.audio, manifest.language)
-            events.extend(_scene_events(words, offset))
+            words = _scene_words(
+                model, scene, item.audio, manifest.language, eff_dur=item.eff_dur
+            )
+            events.extend(_scene_events(words, offset, scene_end=offset + item.eff_dur))
         offset += item.eff_dur
     captions = project_dir / SUBTITLES_SUBDIR / CAPTIONS_FILENAME
     captions.parent.mkdir(parents=True, exist_ok=True)
@@ -154,18 +161,52 @@ def _scene_words(
     scene: Scene,
     wav: Path,
     language: str,
+    eff_dur: float | None = None,
 ) -> list[tuple[float, float, str]]:
     """Words to karaoke for one scene's subtitle events.
 
     Scenes carrying an explicit ``subtitle_text`` (e.g. English subtitles over
     Japanese narration) use whisper ONLY to detect the real speech window; the
-    subtitle text is then spread uniformly inside that window. Every other
-    scene keeps the whisper word-by-word transcript exactly as before.
+    subtitle text is then spread uniformly inside that window. A window shorter
+    than ``MIN_SUBTITLE_SPAN`` (a shout like "¡Pitou!") expands to a readable
+    span, clamped by ``eff_dur`` when given (v6 lesson). Every other scene
+    keeps the whisper word-by-word transcript exactly as before.
     """
     if scene.subtitle_text and scene.subtitle_text.strip():
         start, end = _speech_window(model, wav, language)
+        if end - start < MIN_SUBTITLE_SPAN:
+            tokens = scene.subtitle_text.split()
+            start, end = _expand_subtitle_window(start, end, len(tokens), eff_dur)
         return _distributed_words(scene.subtitle_text, start, end)
     return _transcribe_words(model, wav, language)
+
+
+def _expand_subtitle_window(
+    start: float,
+    end: float,
+    n_tokens: int,
+    eff_dur: float | None,
+) -> tuple[float, float]:
+    """Grow a short ``subtitle_text`` window to a readable span (v6 lesson).
+
+    The expanded end is ``start + max(MIN_SUBTITLE_SPAN, 0.32 * n_tokens)``.
+    When ``eff_dur`` is given the window is clamped to the scene bound
+    (``eff_dur - 0.1``); when the expanded end does not fit, the start slides
+    back to ``0.0`` so the subtitle gets the whole scene instead of a
+    sub-second flash. ``eff_dur=None`` keeps the old unclamped behaviour.
+    """
+    span = max(MIN_SUBTITLE_SPAN, 0.32 * n_tokens)
+    target_end = start + span
+    if eff_dur is None:
+        return start, max(end, target_end)
+    upper = eff_dur - 0.1
+    if target_end > upper:
+        # Not enough scene time left after the detected start: slide the
+        # subtitle back to the scene start.
+        start = 0.0
+        upper = max(0.1, eff_dur - 0.1)
+        target_end = span
+    return start, min(max(end, target_end), upper)
 
 
 def _speech_window(model: WhisperModel, wav: Path, language: str) -> tuple[float, float]:
@@ -245,12 +286,30 @@ def _absorb_orphan_tail(
     return blocks
 
 
-def _scene_events(words: list[tuple[float, float, str]], offset: float) -> list[str]:
-    """Karaoke Dialogue lines for one scene, shifted by the scene offset."""
+def _scene_events(
+    words: list[tuple[float, float, str]],
+    offset: float,
+    scene_end: float | None = None,
+) -> list[str]:
+    """Karaoke Dialogue lines for one scene, shifted by the scene offset.
+
+    When ``scene_end`` is given, blocks shorter than ``MIN_BLOCK_DURATION``
+    extend toward the next block's start (or the scene end for the last one),
+    never overlapping the next block: short shout captions stay readable
+    instead of blinking out (v6 lesson). ``scene_end=None`` keeps the old
+    exact word timings.
+    """
+    blocks = _block_words(words)
     events: list[str] = []
-    for block in _block_words(words):
+    for index, block in enumerate(blocks):
         start = offset + block[0][0]
         end = offset + block[-1][1]
+        if scene_end is not None and end - start < MIN_BLOCK_DURATION:
+            if index + 1 < len(blocks):
+                next_start = offset + blocks[index + 1][0][0]
+            else:
+                next_start = scene_end
+            end = max(end, min(next_start, scene_end))
         parts: list[str] = []
         for word_start, word_end, text in block:
             centis = max(1, round((word_end - word_start) * 100))
