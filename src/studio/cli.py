@@ -146,6 +146,57 @@ def _print_scenes_table(manifest: ProjectManifest) -> None:
     console.print(table)
 
 
+# ---------------------------------------------------------------------------
+# Shared cinematic-look CLI options (new / from-video / plan-prompt)
+# ---------------------------------------------------------------------------
+
+GradePresetOpt = Annotated[
+    str,
+    typer.Option(
+        "--grade",
+        help=(
+            "Cinematic color-grade preset stamped into the manifest: 'none' "
+            "(plain, default), 'amber_epic' (warm golden epic) or 'cold_noir' "
+            "(cool desaturated noir). Applied at assembly."
+        ),
+    ),
+]
+SubtitleStyleOpt = Annotated[
+    str,
+    typer.Option(
+        "--subtitle-style",
+        help=(
+            "Subtitle style: 'karaoke' (word-level highlight, default), "
+            "'cinema' (one static line per scene, no hook) or 'none'."
+        ),
+    ),
+]
+ShowHookOpt = Annotated[
+    bool,
+    typer.Option(
+        "--hook/--no-hook",
+        help="Burn the hook_text_overlay into the karaoke subtitles (default on).",
+    ),
+]
+LetterboxOpt = Annotated[
+    bool,
+    typer.Option(
+        "--letterbox/--no-letterbox",
+        help="Cinematic letterbox bars: 2.39:1 (16:9) / 9:16 (9:16) inner frame (default off).",
+    ),
+]
+ColorAtmosphereOpt = Annotated[
+    str,
+    typer.Option(
+        "--color-atmosphere",
+        help=(
+            "Global color-atmosphere clause (e.g. 'warm amber sunset haze, deep "
+            "teal shadows') stamped into every scene image_prompt at generation."
+        ),
+    ),
+]
+
+
 @app.command()
 def new(
     idea: Annotated[str, typer.Option("--idea", help="Creative idea for the reel.")],
@@ -202,6 +253,11 @@ def new(
             help="Disable Qwen4 thinking mode (faster JSON-only replies).",
         ),
     ] = False,
+    grade_preset: GradePresetOpt = "none",
+    subtitle_style: SubtitleStyleOpt = "karaoke",
+    show_hook: ShowHookOpt = True,
+    letterbox: LetterboxOpt = False,
+    color_atmosphere: ColorAtmosphereOpt = "",
 ) -> None:
     """Generate a new episode project with the Director agent."""
     settings = get_settings()
@@ -223,6 +279,11 @@ def new(
             style_mode=style,
             aspect_ratio=aspect,
             subtitle_language=subtitle_lang,
+            grade_preset=grade_preset,
+            subtitle_style=subtitle_style,
+            show_hook=show_hook,
+            letterbox=letterbox,
+            color_atmosphere=color_atmosphere,
         )
     except DirectorError as exc:
         console.print(f"[red]Director failed:[/red] {escape(str(exc))}")
@@ -381,6 +442,11 @@ def from_video(
             dir_okay=False,
         ),
     ] = None,
+    grade_preset: GradePresetOpt = "none",
+    subtitle_style: SubtitleStyleOpt = "karaoke",
+    show_hook: ShowHookOpt = True,
+    letterbox: LetterboxOpt = False,
+    color_atmosphere: ColorAtmosphereOpt = "",
 ) -> None:
     """Adapt an existing video into a new episode (Bloque 7: Wan VACE v2v).
 
@@ -500,6 +566,7 @@ def from_video(
                 end=end,
                 script=script,
                 is_url=source_is_url,
+                color_atmosphere=color_atmosphere,
             )
             console.print(
                 Panel(
@@ -585,6 +652,11 @@ def from_video(
                 # Live-Action Actor-First default; --strict-v2v opts into the
                 # Bloque 7 frame-first chain.
                 v2v_mode=strict_v2v,
+                grade_preset=grade_preset,
+                subtitle_style=subtitle_style,
+                show_hook=show_hook,
+                letterbox=letterbox,
+                color_atmosphere=color_atmosphere,
             )
         except ValueError as exc:  # pydantic ValidationError is a ValueError
             console.print(
@@ -604,6 +676,11 @@ def from_video(
                 aspect_ratio=aspect,
                 subtitle_language=subtitle_lang,
                 script=script,
+                grade_preset=grade_preset,
+                subtitle_style=subtitle_style,
+                show_hook=show_hook,
+                letterbox=letterbox,
+                color_atmosphere=color_atmosphere,
             )
         except DirectorError as exc:
             console.print(f"[red]Director failed:[/red] {escape(str(exc))}")
@@ -669,13 +746,16 @@ def plan_prompt(
             "--out", help="Save the prompt to this UTF-8 file instead of stdout."
         ),
     ] = None,
+    color_atmosphere: ColorAtmosphereOpt = "",
 ) -> None:
     """Print (or save) a copy-paste prompt for Google AI Studio web (BYO-Plan).
 
     Builds the full director prompt — system rules, your brief and the exact
     GeminiVideoPlan JSON schema — so pasting your video plus this prompt into
     AI Studio yields a plan that ``studio from-video --plan-json`` loads with
-    zero API quota.
+    zero API quota. The cinematic-look flags (``--grade``, ``--subtitle-style``,
+    ``--hook/--no-hook``, ``--letterbox``) are NOT plan fields: pass them to
+    ``studio from-video --plan-json`` so they get stamped onto the manifest.
     """
     prompt = build_manual_plan_prompt(
         idea=idea,
@@ -688,6 +768,7 @@ def plan_prompt(
         end=end,
         script=script,
         is_url=not local_file,
+        color_atmosphere=color_atmosphere,
     )
     if out is not None:
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -946,6 +1027,18 @@ def render(
             ),
         ),
     ] = False,
+    web_refs: Annotated[
+        bool,
+        typer.Option(
+            "--web-refs",
+            help=(
+                "Fetch web references for ALL characters into 00_refs/ before "
+                "the images stage (manifest title as search context). Useful "
+                "for profileless v2v casts; existing references are never "
+                "overwritten."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Full pipeline: refs -> cast -> keyframes (images) -> Wan 2.2 clips (clips)."""
     manifest = _load_manifest(project_dir)
@@ -1017,6 +1110,14 @@ def render(
                     character_profiles=manifest.character_profiles,
                 )
                 failures += _print_results("casting", _result_rows(cast_results, lambda r: r.name))
+        if web_refs and stage in ("all", "images"):
+            console.print("Fetching web references for all characters (--web-refs) ...")
+            web_ref_results = ensure_character_refs(
+                manifest.characters, project_dir, context=manifest.title
+            )
+            failures += _print_results(
+                "web-refs", _result_rows(web_ref_results, lambda r: r.name)
+            )
         if stage in ("all", "images"):
             console.print("Rendering keyframes (stage: images) ...")
             image_results = comfy.render_images(
@@ -1358,12 +1459,23 @@ def subtitles(
         Path,
         typer.Argument(exists=True, file_okay=False, help="Project directory (with manifest.json)."),
     ],
+    style: Annotated[
+        str | None,
+        typer.Option(
+            "--style",
+            help=(
+                "Subtitle style: 'karaoke' (word-level highlight), 'cinema' "
+                "(one static line per scene, no whisper pass) or 'none' "
+                "(remove subtitles). Overrides manifest.subtitle_style."
+            ),
+        ),
+    ] = None,
 ) -> None:
     """Align narration word-by-word with faster-whisper into 04_subtitles/captions.ass."""
     settings = get_settings()
     try:
-        captions = render_subtitles(project_dir, settings=settings)
-    except RuntimeError as exc:
+        captions = render_subtitles(project_dir, settings=settings, style=style)
+    except (RuntimeError, ValueError) as exc:
         console.print(f"[red]{escape(str(exc))}[/red]")
         raise typer.Exit(code=1) from exc
     console.print(f"[green]Subtitles written:[/green] {captions}")
@@ -1398,6 +1510,26 @@ def assemble(
             help="Skip the Bloque 6 35mm grade (contrast/vignette/grain) before subtitles.",
         ),
     ] = False,
+    grade_preset: Annotated[
+        str | None,
+        typer.Option(
+            "--grade",
+            help=(
+                "Cinematic color-grade preset for this assembly: 'none', "
+                "'amber_epic' or 'cold_noir'. Overrides manifest.grade_preset."
+            ),
+        ),
+    ] = None,
+    letterbox: Annotated[
+        bool | None,
+        typer.Option(
+            "--letterbox/--no-letterbox",
+            help=(
+                "Cinematic letterbox bars for this assembly (2.39:1 inner "
+                "frame). Overrides manifest.letterbox."
+            ),
+        ),
+    ] = None,
 ) -> None:
     """Assemble the studio draft reel 05_output/draft.mp4 with FFmpeg."""
     settings = get_settings()
@@ -1408,8 +1540,10 @@ def assemble(
             music=music,
             fast_nvenc=fast_nvenc,
             cinema_grade=not no_cinema_grade,
+            grade_preset=grade_preset,
+            letterbox=letterbox,
         )
-    except RuntimeError as exc:
+    except (RuntimeError, ValueError) as exc:
         console.print(f"[red]{escape(str(exc))}[/red]")
         raise typer.Exit(code=1) from exc
     console.print(

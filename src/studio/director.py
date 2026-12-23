@@ -140,6 +140,38 @@ def _sampling_params(thinking: bool) -> dict[str, Any]:
     }
 
 
+def _stamp_cinematic_look(
+    manifest: ProjectManifest,
+    *,
+    grade_preset: str = "none",
+    subtitle_style: str = "karaoke",
+    show_hook: bool = True,
+    letterbox: bool = False,
+    color_atmosphere: str = "",
+) -> ProjectManifest:
+    """Apply the user's cinematic-look choices onto a generated manifest.
+
+    ``color_atmosphere`` is ALSO stamped into every scene's ``image_prompt``
+    at generation time (the render path never injects it), so the atmosphere
+    clause rides the keyframe prompts exactly like the rest of the director's
+    creative text. Every default matches the schema default: old callers and
+    old manifests are untouched.
+    """
+    manifest.grade_preset = grade_preset
+    manifest.subtitle_style = subtitle_style
+    manifest.show_hook = show_hook
+    manifest.letterbox = letterbox
+    atmosphere = color_atmosphere.strip()
+    manifest.color_atmosphere = atmosphere
+    if atmosphere:
+        for scene in manifest.scenes:
+            if scene.image_prompt.strip():
+                scene.image_prompt = (
+                    f"{scene.image_prompt.rstrip()} Color atmosphere: {atmosphere}."
+                )
+    return manifest
+
+
 def generate_manifest(
     idea: str,
     language: str = "en",
@@ -152,6 +184,11 @@ def generate_manifest(
     style_mode: str = "story",
     aspect_ratio: str = "9:16",
     subtitle_language: str | None = None,
+    grade_preset: str = "none",
+    subtitle_style: str = "karaoke",
+    show_hook: bool = True,
+    letterbox: bool = False,
+    color_atmosphere: str = "",
 ) -> ProjectManifest:
     """Generate a validated :class:`ProjectManifest` from a raw idea.
 
@@ -167,6 +204,12 @@ def generate_manifest(
     ``subtitle_language`` (Bloque 7) selects the subtitle language for "ja"
     reels ("en" or "es"); the Director writes all audience-facing text in that
     language while narration stays hiragana/katakana Japanese.
+
+    The cinematic-look kwargs (``grade_preset``, ``subtitle_style``,
+    ``show_hook``, ``letterbox``, ``color_atmosphere``) are stamped onto the
+    validated manifest AFTER generation — the LLM never writes them — and a
+    non-empty ``color_atmosphere`` is appended to every scene's
+    ``image_prompt`` here (see :func:`_stamp_cinematic_look`).
     """
     settings = settings or get_settings()
     client = client or OpenAI(base_url=settings.llm_base_url, api_key=settings.llm_api_key)
@@ -195,7 +238,7 @@ def generate_manifest(
         )
         raw = response.choices[0].message.content or ""
         try:
-            return ProjectManifest.model_validate(json.loads(_extract_json(raw)))
+            manifest = ProjectManifest.model_validate(json.loads(_extract_json(raw)))
         except (json.JSONDecodeError, ValidationError) as exc:
             last_error = str(exc)
             messages.append({"role": "assistant", "content": raw})
@@ -210,6 +253,16 @@ def generate_manifest(
                     ),
                 }
             )
+        else:
+            _stamp_cinematic_look(
+                manifest,
+                grade_preset=grade_preset,
+                subtitle_style=subtitle_style,
+                show_hook=show_hook,
+                letterbox=letterbox,
+                color_atmosphere=color_atmosphere,
+            )
+            return manifest
 
     raise DirectorError(
         f"The Director failed after {MAX_ATTEMPTS} attempts. Last error:\n{last_error}"
@@ -427,6 +480,11 @@ def generate_v2v_manifest(
     aspect_ratio: str = "9:16",
     subtitle_language: str | None = None,
     script: str | None = None,
+    grade_preset: str = "none",
+    subtitle_style: str = "karaoke",
+    show_hook: bool = True,
+    letterbox: bool = False,
+    color_atmosphere: str = "",
 ) -> ProjectManifest:
     """Generate a v2v-mode :class:`ProjectManifest` from source-video segments.
 
@@ -487,7 +545,7 @@ def generate_v2v_manifest(
         raw = response.choices[0].message.content or ""
         try:
             payload = json.loads(_extract_json(raw))
-            return _finalize_v2v_manifest(
+            manifest = _finalize_v2v_manifest(
                 payload,
                 segments,
                 language=language,
@@ -510,6 +568,16 @@ def generate_v2v_manifest(
                     ),
                 }
             )
+        else:
+            _stamp_cinematic_look(
+                manifest,
+                grade_preset=grade_preset,
+                subtitle_style=subtitle_style,
+                show_hook=show_hook,
+                letterbox=letterbox,
+                color_atmosphere=color_atmosphere,
+            )
+            return manifest
 
     raise DirectorError(
         f"The Director failed after {MAX_ATTEMPTS} attempts. Last error:\n{last_error}"

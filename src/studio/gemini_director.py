@@ -184,6 +184,15 @@ class GeminiPlannedScene(BaseModel):
             "in the source frame (left edge / centered / right edge)."
         ),
     )
+    end_image_prompt: str = Field(
+        default="",
+        description=(
+            "Optional ending-moment prompt for the Auto-FLF2V route: the "
+            "pose/action/energy state this shot should evolve into (actor "
+            "identity and environment stay pinned from the keyframe). Empty "
+            "keeps the plain I2V clip route."
+        ),
+    )
 
     @model_validator(mode="after")
     def _validate_window(self) -> GeminiPlannedScene:
@@ -472,6 +481,10 @@ object.
   characters. hashtags: 3-6 tags.
 - narration_text: max 220 characters per scene; empty for pure visual/SFX
   scenes.
+- end_image_prompt: optional Auto-FLF2V ending moment. Describe ONLY the new
+  pose/action/energy state the shot evolves into (actor identity, wardrobe and
+  environment stay pinned from the keyframe); empty for shots without a clear
+  ending state.
 - camera_movement: one of static, push_in, pull_out, pan_left, pan_right,
   tilt_up, orbit, handheld_shake.
 - sfx_cue: a CONCRETE, physical, recordable sound description (never abstract
@@ -502,6 +515,7 @@ def _build_user_prompt(
     end: str | None,
     script: str | None,
     is_url: bool,
+    color_atmosphere: str = "",
 ) -> str:
     """Assemble the per-run instructions around the static system prompt."""
     lines: list[str] = [
@@ -581,6 +595,14 @@ def _build_user_prompt(
         lines.append(
             "STYLE MODE = trailer. Apply these rules on top of everything else:\n"
             + TRAILER_STYLE_RULES
+        )
+    atmosphere = color_atmosphere.strip()
+    if atmosphere:
+        lines.append(
+            f"GLOBAL COLOR ATMOSPHERE: '{atmosphere}'. Weave this atmosphere "
+            "into EVERY image_prompt's lighting and color description (never "
+            "as a separate clause — bake it into the scene's light, shadows "
+            "and palette while preserving the source environment)."
         )
     return "\n\n".join(lines)
 
@@ -806,6 +828,7 @@ def build_manual_plan_prompt(
     end: str | None = None,
     script: str | None = None,
     is_url: bool = True,
+    color_atmosphere: str = "",
 ) -> str:
     """Build a copy-paste prompt for Google AI Studio web (BYO-Plan route).
 
@@ -827,6 +850,7 @@ def build_manual_plan_prompt(
         end=end,
         script=script,
         is_url=is_url,
+        color_atmosphere=color_atmosphere,
     )
     schema_json = json.dumps(_plan_json_schema(), indent=2)
     return (
@@ -1009,6 +1033,19 @@ def plan_from_video_gemini(
     return plan
 
 
+def _with_color_atmosphere(image_prompt: str, color_atmosphere: str) -> str:
+    """Append the global color-atmosphere clause to a generated prompt.
+
+    Same contract as :func:`studio.director._stamp_cinematic_look`: the clause
+    rides the keyframe prompt at generation time (the render path never
+    injects it). Empty atmosphere leaves the prompt untouched.
+    """
+    atmosphere = color_atmosphere.strip()
+    if not atmosphere:
+        return image_prompt
+    return f"{image_prompt.rstrip()} Color atmosphere: {atmosphere}."
+
+
 def plan_to_manifest(
     plan: GeminiVideoPlan,
     segments: list[dict[str, Any]],
@@ -1020,6 +1057,11 @@ def plan_to_manifest(
     subtitle_language: str | None,
     source_video_path: str,
     v2v_mode: bool = False,
+    grade_preset: str = "none",
+    subtitle_style: str = "karaoke",
+    show_hook: bool = True,
+    letterbox: bool = False,
+    color_atmosphere: str = "",
 ) -> ProjectManifest:
     """Stamp the real on-disk segment data onto the Gemini plan and validate.
 
@@ -1037,6 +1079,12 @@ def plan_to_manifest(
     cast ``*_real.png`` portraits as picture 1/2/3 (the source segments stay
     stamped for traceability but do not drive the keyframes). ``--strict-
     v2v`` passes True to pin the Bloque 7 frame-first chain.
+
+    The cinematic-look kwargs (``grade_preset``, ``subtitle_style``,
+    ``show_hook``, ``letterbox``, ``color_atmosphere``) are stamped onto the
+    manifest here (never written by the plan); a non-empty ``color_atmosphere``
+    is ALSO appended to every scene's ``image_prompt`` and the plan's
+    ``end_image_prompt`` rides through for the Auto-FLF2V clip route.
     """
     if len(plan.scenes) != len(segments):
         raise ValueError(
@@ -1051,7 +1099,10 @@ def plan_to_manifest(
                 "duration_sec": float(segment["duration_sec"]),
                 "narration_text": scene.narration_text,
                 "subtitle_text": scene.subtitle_text,
-                "image_prompt": scene.image_prompt,
+                "image_prompt": _with_color_atmosphere(
+                    scene.image_prompt, color_atmosphere
+                ),
+                "end_image_prompt": scene.end_image_prompt,
                 "negative_prompt": scene.negative_prompt,
                 "motion_prompt": scene.motion_prompt,
                 "camera_movement": scene.camera_movement,
@@ -1111,6 +1162,12 @@ def plan_to_manifest(
         # classic Qwen Edit character path with the cast portraits. True is
         # the --strict-v2v opt-in for the Bloque 7 frame-first chain.
         "v2v_mode": v2v_mode,
+        # Cinematic-look choices (stamped here, never written by the plan).
+        "grade_preset": grade_preset,
+        "subtitle_style": subtitle_style,
+        "show_hook": show_hook,
+        "letterbox": letterbox,
+        "color_atmosphere": color_atmosphere.strip(),
         "target_duration_sec": round(sum(scene["duration_sec"] for scene in stamped), 1),
         "source_video_path": source_video_path,
         # The plan is ephemeral: persist the exact source window Gemini

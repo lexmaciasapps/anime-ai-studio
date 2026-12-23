@@ -334,11 +334,15 @@ DIRECTOR_SYSTEM_PROMPT = DIRECTOR_SYSTEM_PROMPT + CINEMATIC_CONTINUITY_RULES + "
       "negative_prompt": "optional; strong anti-2D/anti-cartoon/anti-watermark block",
       "motion_prompt": ">=10 chars, ENGLISH, camera and subject motion for I2V",
       "camera_movement": "static|push_in|pull_out|pan_left|pan_right|tilt_up|orbit|handheld_shake",
-      "sfx_cue": ">=3 chars of sound design"
+      "sfx_cue": ">=3 chars of sound design",
+      "end_image_prompt": "optional: the ending pose/action/energy moment this scene evolves into for the First-Last-Frame-to-Video route (actor identity, wardrobe and environment stay pinned from the keyframe); empty string or omitted for scenes without a clear ending state"
     }
   ]
 }
 - scene_id values must be sequential starting at 1; include at least 4 scenes.
+- end_image_prompt describes ONLY the new pose/action/energy state: never identity,
+  wardrobe or environment (those stay pinned from the keyframe). A scene whose action
+  resolves in a single held pose keeps it empty.
 - character_profiles is written BEFORE the scenes, one entry per character, and must
   stay consistent across the whole reel; every scene image_prompt repeats those traits.
 - character_refs slugs must come from "characters" (snake_case of the display name);

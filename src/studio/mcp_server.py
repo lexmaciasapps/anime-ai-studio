@@ -100,6 +100,11 @@ def create_episode(
     style: str = "story",
     aspect: str = "9:16",
     subtitle_lang: str | None = None,
+    grade_preset: str = "none",
+    subtitle_style: str = "karaoke",
+    show_hook: bool = True,
+    letterbox: bool = False,
+    color_atmosphere: str = "",
 ) -> dict:
     """Create a new episode project with the Director agent (manifest + scaffold).
 
@@ -110,6 +115,12 @@ def create_episode(
     vertical (default) or "16:9" widescreen. ``subtitle_lang``: "en" or "es"
     subtitle language for "ja" reels (all audience-facing text in that
     language); ignored for en/es reels.
+
+    Cinematic look: ``grade_preset`` ("none", "amber_epic" or "cold_noir"
+    assembly color grade), ``subtitle_style`` ("karaoke", "cinema" or "none"),
+    ``show_hook`` (burn the hook overlay into karaoke subtitles), ``letterbox``
+    (2.39:1/9:16 inner-frame bars) and ``color_atmosphere`` (global lighting
+    clause woven into every scene image_prompt at generation).
     """
     if style not in ("story", "trailer"):
         msg = "style must be one of: story, trailer"
@@ -120,6 +131,9 @@ def create_episode(
     if subtitle_lang is not None and subtitle_lang not in ("en", "es"):
         msg = "subtitle_lang must be one of: en, es (or null)"
         raise ValueError(msg)
+    if subtitle_style not in ("karaoke", "cinema", "none"):
+        msg = "subtitle_style must be one of: karaoke, cinema, none"
+        raise ValueError(msg)
     manifest = generate_manifest(
         idea,
         language=lang,
@@ -128,6 +142,11 @@ def create_episode(
         style_mode=style,
         aspect_ratio=aspect,
         subtitle_language=subtitle_lang,
+        grade_preset=grade_preset,
+        subtitle_style=subtitle_style,
+        show_hook=show_hook,
+        letterbox=letterbox,
+        color_atmosphere=color_atmosphere,
     )
     project_dir = scaffold_project_dir(get_settings().projects_dir, manifest)
     return {
@@ -155,6 +174,11 @@ def create_from_video(
     script: str | None = None,
     use_gemini: bool | None = None,
     plan_json: str | None = None,
+    grade_preset: str = "none",
+    subtitle_style: str = "karaoke",
+    show_hook: bool = True,
+    letterbox: bool = False,
+    color_atmosphere: str = "",
 ) -> dict:
     """Adapt an existing video into a new episode (Bloque 7: Wan VACE v2v).
 
@@ -184,6 +208,11 @@ def create_from_video(
     the local Director are both skipped; no GEMINI_API_KEY and no idea are
     required.
 
+    Cinematic look: ``grade_preset`` ("none", "amber_epic" or "cold_noir"),
+    ``subtitle_style`` ("karaoke", "cinema" or "none"), ``show_hook``,
+    ``letterbox`` and ``color_atmosphere`` are stamped onto the manifest on
+    every route (Gemini plan, BYO plan and local Director).
+
     Gemini route: Gemini watches the FULL video (image + audio), infers the
     most epic 65-88s section when no window is given, picks the iconic scenes
     and their sharpest frames and writes the whole plan; only that section is
@@ -207,6 +236,9 @@ def create_from_video(
         raise ValueError(msg)
     if style not in ("story", "trailer"):
         msg = "style must be one of: story, trailer"
+        raise ValueError(msg)
+    if subtitle_style not in ("karaoke", "cinema", "none"):
+        msg = "subtitle_style must be one of: karaoke, cinema, none"
         raise ValueError(msg)
     settings = get_settings()
     plan = None
@@ -267,6 +299,7 @@ def create_from_video(
                 end=end,
                 script=script,
                 is_url=source_is_url,
+                color_atmosphere=color_atmosphere,
             )
             return {
                 "status": "needs_manual_plan",
@@ -323,6 +356,11 @@ def create_from_video(
             # Live-Action Actor-First default; strict_v2v opts into the
             # Bloque 7 frame-first chain.
             v2v_mode=strict_v2v,
+            grade_preset=grade_preset,
+            subtitle_style=subtitle_style,
+            show_hook=show_hook,
+            letterbox=letterbox,
+            color_atmosphere=color_atmosphere,
         )
     else:
         fetch_source_video(project_dir, source, start=start, end=end)
@@ -343,6 +381,11 @@ def create_from_video(
             aspect_ratio=aspect,
             subtitle_language=subtitle_lang,
             script=script,
+            grade_preset=grade_preset,
+            subtitle_style=subtitle_style,
+            show_hook=show_hook,
+            letterbox=letterbox,
+            color_atmosphere=color_atmosphere,
         )
     # The folder was pre-created for the source assets: force the slug.
     manifest.project_id = project_slug
@@ -429,6 +472,7 @@ def render_episode(
     use_vace: bool = False,
     auto_qa: bool = True,
     no_refs: bool = False,
+    web_refs: bool = False,
 ) -> dict:
     """Render keyframes and clips through ComfyUI (stage: all|images|clips).
 
@@ -444,6 +488,9 @@ def render_episode(
     runs skip it. ``no_refs`` renders keyframes from picture 1 (the source
     frame) only: no 00_refs/*_real.png portraits are uploaded and a v2v
     project with empty 00_refs/ skips the auto-cast preflight.
+    ``web_refs`` fetches web references for ALL characters into 00_refs/
+    before the images stage (manifest title as search context; existing
+    references are never overwritten).
     The summary gains ``qa_audit`` (per-keyframe verdicts) and ``qa_retry``
     (re-render outcomes) keys when the audit runs.
     """
@@ -517,6 +564,12 @@ def render_episode(
                         character_profiles=manifest.character_profiles,
                     )
                 )
+        if web_refs and stage in ("all", "images"):
+            summary["web_references"] = _asset_rows(
+                ensure_character_refs(
+                    manifest.characters, project_dir, context=manifest.title
+                )
+            )
         if stage in ("all", "images"):
             raw_image_results = comfy.render_images(
                 project_dir,
@@ -763,11 +816,19 @@ def generate_foley(
 
 
 @server.tool()
-def assemble_episode(project: str, music: str | None = None) -> dict:
+def assemble_episode(
+    project: str,
+    music: str | None = None,
+    grade_preset: str | None = None,
+    letterbox: bool | None = None,
+) -> dict:
     """Assemble the draft reel ``05_output/draft.mp4`` with FFmpeg.
 
     Uses the clips, narration audio and karaoke subtitles on disk; ``music``
     optionally overrides the deterministic ``assets/music/`` selection.
+    ``grade_preset`` ("none", "amber_epic" or "cold_noir") and ``letterbox``
+    override the manifest's cinematic-look choices for this assembly (None
+    keeps the manifest values).
     """
     project_dir = _resolve_project_dir(project)
     music_path: Path | None = None
@@ -776,7 +837,13 @@ def assemble_episode(project: str, music: str | None = None) -> dict:
         if not music_path.is_file():
             msg = f"music file not found: {music}"
             raise ValueError(msg)
-    manifest = render_final(project_dir, settings=get_settings(), music=music_path)
+    manifest = render_final(
+        project_dir,
+        settings=get_settings(),
+        music=music_path,
+        grade_preset=grade_preset,
+        letterbox=letterbox,
+    )
     return {
         "project_id": manifest.project_id,
         "final_video_path": manifest.final_video_path,

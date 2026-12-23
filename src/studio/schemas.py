@@ -204,6 +204,38 @@ class Scene(BaseModel):
             "director described instead of blindly centering every cut."
         ),
     )
+    end_image_prompt: str = Field(
+        default="",
+        description=(
+            "Optional ending-moment prompt for the Wan 2.2 First-Last-Frame-"
+            "to-Video route (Auto-FLF2V): when non-empty and the FLF2V "
+            "workflow JSON is installed, the images stage renders an end "
+            "keyframe from this prompt and the clips stage animates "
+            "start_image -> end_image. Empty keeps the plain I2V route "
+            "(backward compatible with old manifests)."
+        ),
+    )
+    black_lead_sec: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=2.0,
+        description=(
+            "Seconds of black screen prepended to this scene before its "
+            "content starts (dip-to-black breathing room between scenes). "
+            "0.0 keeps the historical tight-cut behavior; assemble delays "
+            "the scene audio and shifts every downstream offset."
+        ),
+    )
+    fade_in_sec: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=0.5,
+        description=(
+            "Seconds of fade-in from black applied to this scene's video "
+            "track (video-only, no duration change): 0.0 keeps hard cuts, "
+            "small values give dip-to-black transitions."
+        ),
+    )
 
     @field_validator("character_refs")
     @classmethod
@@ -355,6 +387,51 @@ class ProjectManifest(BaseModel):
             "Bloque 7 video-to-video mode: keyframes come from source segments "
             "(Qwen Edit transforms the frame) and clips from Wan VACE animated "
             "over the source segment. Old manifests load unchanged (default False)."
+        ),
+    )
+    grade_preset: str = Field(
+        default="none",
+        description=(
+            "Cinematic color-grade preset applied at assembly: 'none' (the "
+            "historical plain look), 'amber_epic' (warm golden epic) or "
+            "'cold_noir' (cool desaturated noir). Validated at assembly time, "
+            "not by the schema, so old manifests with arbitrary values keep "
+            "loading unchanged."
+        ),
+    )
+    subtitle_style: str = Field(
+        default="karaoke",
+        description=(
+            "Subtitle rendering style: 'karaoke' (word-level highlight, the "
+            "historical default), 'cinema' (one static line per scene, no "
+            "karaoke, no hook) or 'none' (no subtitles burned). Validated at "
+            "render time; old manifests load unchanged."
+        ),
+    )
+    show_hook: bool = Field(
+        default=True,
+        description=(
+            "Whether the hook_text_overlay is burned into the karaoke "
+            "subtitles. True keeps the historical behavior; False drops the "
+            "hook for a cleaner opening."
+        ),
+    )
+    letterbox: bool = Field(
+        default=False,
+        description=(
+            "True renders cinematic letterbox bars: the picture is fitted to "
+            "a 2.39:1 (landscape) or 9:16 (portrait) inner frame and padded "
+            "with black bars to the output size. False fills the whole frame "
+            "(historical behavior)."
+        ),
+    )
+    color_atmosphere: str = Field(
+        default="",
+        description=(
+            "Optional global color-atmosphere clause (e.g. 'warm amber sunset "
+            "haze, deep teal shadows') stamped by the director into every "
+            "scene's image_prompt at generation time. Empty keeps the "
+            "historical prompts untouched."
         ),
     )
     final_video_path: str | None = Field(

@@ -1949,6 +1949,69 @@ def _render_one_image(
     return download_view(client, base_url, items[0], dest), seed
 
 
+def _end_keyframe_prompt(scene: Scene) -> str:
+    """Prompt that evolves a keyframe into its Auto-FLF2V ending moment.
+
+    Picture 1 (the rendered keyframe) pins identity and environment; only the
+    pose/action/energy state may evolve toward ``scene.end_image_prompt``.
+    """
+    return (
+        "Keep the exact same actor identity, face, hair, wardrobe, lighting, "
+        "color atmosphere, camera angle and background environment from "
+        "picture 1. Seamlessly evolve ONLY the pose, action and energy state "
+        f"into this ending moment: {scene.end_image_prompt.strip()}"
+    )
+
+
+def _render_end_frame(
+    project_dir: Path,
+    scene: Scene,
+    settings: Settings,
+    client: httpx.Client,
+) -> Path | None:
+    """Render the Auto-FLF2V end keyframe for ``scene`` (None on any failure).
+
+    Qwen Edit evolves the just-rendered keyframe (picture 1) into the ending
+    moment described by ``scene.end_image_prompt`` while keeping actor
+    identity and environment. The frame lands in
+    ``01_images/scene_XX_end.png``; the seed shifts by +1 so the ending take
+    decorrelates from the start take. Every failure warns and returns None,
+    leaving the scene on the plain Wan 2.2 I2V route (``end_image_path``
+    stays None) — Auto-FLF2V is best-effort and must never break a keyframe
+    run, and the FLF2V workflow JSON may simply not be installed.
+    """
+    base_url = settings.comfyui_url
+    try:
+        keyframe = (
+            project_dir / "01_images" / scene_asset_filename(scene.scene_id, "png")
+        )
+        if not keyframe.is_file():
+            return None
+        client_id = uuid.uuid4().hex
+        workflow = patch_qwen_edit_workflow(
+            load_workflow(QWEN_WORKFLOW),
+            uploaded_images=[upload_image(client, base_url, keyframe)],
+            prompt=_end_keyframe_prompt(scene),
+            negative_prompt=V2V_SAFE_NEGATIVE,
+            seed=(scene.seed or 0) + 1,
+        )
+        prompt_id = queue_prompt(client, base_url, workflow, client_id)
+        entry = wait_for_completion(client, base_url, prompt_id, client_id=client_id)
+        items = extract_output_items(entry)
+        if not items:
+            raise RuntimeError("ComfyUI returned no output for the end-frame prompt")
+        end_name = scene_asset_filename(scene.scene_id, "png")[: -len(".png")] + "_end.png"
+        dest = project_dir / "01_images" / end_name
+        return download_view(client, base_url, items[0], dest)
+    except Exception as exc:  # noqa: BLE001 — Auto-FLF2V is best-effort by design
+        warnings.warn(
+            f"scene {scene.scene_id:02d}: Auto-FLF2V end frame failed ({exc}); "
+            "falling back to the plain I2V route",
+            stacklevel=2,
+        )
+        return None
+
+
 def render_images(
     project_dir: Path,
     manifest: ProjectManifest,
@@ -2008,6 +2071,20 @@ def render_images(
                 continue
             target.image_status = "rendered"
             target.image_path = f"01_images/{path.name}"
+            # Auto-FLF2V: when the director declared an ending moment and the
+            # FLF2V workflow is installed, render the end keyframe from the
+            # one we just produced (best-effort: failures warn and leave the
+            # scene on the plain I2V route). v2v projects keep their source
+            # frame as the single creative input and never auto-generate end
+            # frames. The keyframe status stays "rendered" either way.
+            if (
+                target.end_image_prompt.strip()
+                and not manifest.v2v_mode
+                and flf2v_workflow_path() is not None
+            ):
+                end_path = _render_end_frame(project_dir, target, settings, client)
+                if end_path is not None:
+                    target.end_image_path = f"01_images/{end_path.name}"
             persist_manifest(project_dir, manifest)
             results.append(
                 SceneRenderResult(

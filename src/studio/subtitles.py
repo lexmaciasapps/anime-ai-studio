@@ -27,6 +27,10 @@ from studio.config import Settings, get_settings
 from studio.schemas import ProjectManifest, Scene
 
 SUBTITLES_SUBDIR = "04_subtitles"
+
+#: Valid ``manifest.subtitle_style`` / ``render_subtitles(style=...)`` values.
+#: Validated here (not by the schema) so old manifests keep loading.
+SUBTITLE_STYLES = ("karaoke", "cinema", "none")
 CAPTIONS_FILENAME = "captions.ass"
 #: The hook overlay owns the first seconds of the reel (S6).
 HOOK_DURATION = 2.8
@@ -95,34 +99,82 @@ def _ass_layout(manifest: ProjectManifest) -> _AssLayout:
     return _LANDSCAPE_LAYOUT if manifest.aspect_ratio == "16:9" else _PORTRAIT_LAYOUT
 
 
-def render_subtitles(project_dir: Path, *, settings: Settings | None = None) -> Path:
+def render_subtitles(
+    project_dir: Path,
+    *,
+    settings: Settings | None = None,
+    style: str | None = None,
+) -> Path:
     """Write ``04_subtitles/captions.ass`` and return its path.
 
-    Whisper runs on the configured device with int8 quantization; scenes without
-    narration contribute no dialogue but still advance the timeline offset by
-    their effective duration.
+    ``style`` overrides ``manifest.subtitle_style``: ``"karaoke"`` (the
+    default — word-level whisper highlight), ``"cinema"`` (one static line
+    per scene, NO whisper pass, no karaoke, no hook) or ``"none"`` (delete a
+    stale captions.ass and write nothing). Whisper runs on the configured
+    device with int8 quantization; scenes without narration contribute no
+    dialogue but still advance the timeline offset by their effective
+    duration PLUS any black lead, so the offsets stay frame-accurate against
+    the assembled video.
     """
     settings = settings or get_settings()
     manifest = load_manifest(project_dir)
+    chosen = manifest.subtitle_style if style is None else style
+    if chosen not in SUBTITLE_STYLES:
+        msg = (
+            f"unknown subtitle_style '{chosen}' "
+            f"(available: {', '.join(SUBTITLE_STYLES)})"
+        )
+        raise ValueError(msg)
+    captions = project_dir / SUBTITLES_SUBDIR / CAPTIONS_FILENAME
+    if chosen == "none":
+        captions.unlink(missing_ok=True)
+        return captions
     plan = plan_scenes(manifest, project_dir)
+    events: list[str] = []
+    if chosen == "cinema":
+        # Static cinema subtitles: one line per scene spanning its content
+        # window (black lead excluded); the whisper model is never loaded.
+        offset = 0.0
+        for scene, item in zip(manifest.scenes, plan, strict=True):
+            text = (scene.subtitle_text or scene.narration_text).strip()
+            content_start = offset + item.black_lead_sec
+            if text:
+                events.append(
+                    f"Dialogue: 0,{_fmt_time(content_start)},"
+                    f"{_fmt_time(content_start + item.eff_dur)},Captions,,0,0,0,,"
+                    f"{text}"
+                )
+            offset += item.eff_dur + item.black_lead_sec
+        captions.parent.mkdir(parents=True, exist_ok=True)
+        captions.write_text(
+            _render_ass(manifest, settings.subtitle_font, events, show_hook=False),
+            encoding="utf-8",
+        )
+        return captions
     model = WhisperModel(
         settings.whisper_model,
         device=settings.whisper_device,
         compute_type="int8",
     )
-    events: list[str] = []
     offset = 0.0
     for scene, item in zip(manifest.scenes, plan, strict=True):
+        content_start = offset + item.black_lead_sec
         if item.audio is not None:
             words = _scene_words(
                 model, scene, item.audio, manifest.language, eff_dur=item.eff_dur
             )
-            events.extend(_scene_events(words, offset, scene_end=offset + item.eff_dur))
-        offset += item.eff_dur
-    captions = project_dir / SUBTITLES_SUBDIR / CAPTIONS_FILENAME
+            events.extend(
+                _scene_events(
+                    words, content_start, scene_end=content_start + item.eff_dur
+                )
+            )
+        offset += item.eff_dur + item.black_lead_sec
     captions.parent.mkdir(parents=True, exist_ok=True)
     captions.write_text(
-        _render_ass(manifest, settings.subtitle_font, events), encoding="utf-8"
+        _render_ass(
+            manifest, settings.subtitle_font, events, show_hook=manifest.show_hook
+        ),
+        encoding="utf-8",
     )
     return captions
 
@@ -321,15 +373,23 @@ def _scene_events(
     return events
 
 
-def _render_ass(manifest: ProjectManifest, font: str, events: list[str]) -> str:
+def _render_ass(
+    manifest: ProjectManifest,
+    font: str,
+    events: list[str],
+    *,
+    show_hook: bool = True,
+) -> str:
     """Full ``captions.ass`` document: header, styles, hook and caption events.
 
     Canvas and safe-zone geometry follow the manifest's ``aspect_ratio``
     (Bloque 6): 1080x1920 for vertical reels, 1920x1080 for 16:9 widescreen.
+    ``show_hook=False`` drops the hook overlay even when the text exists
+    (``manifest.show_hook`` / cinema style).
     """
     layout = _ass_layout(manifest)
     hook = ""
-    if manifest.hook_text_overlay.strip():
+    if show_hook and manifest.hook_text_overlay.strip():
         hook = (
             f"Dialogue: 0,0:00:00.00,{_fmt_time(HOOK_DURATION)},Hook,,0,0,0,,"
             f"{{\\fad(200,200)}}{manifest.hook_text_overlay.strip()}\n"

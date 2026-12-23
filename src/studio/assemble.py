@@ -73,6 +73,25 @@ VOICE_CLARITY_FILTERS = "highpass=f=85,equalizer=f=3000:t=q:w=1.5:g=2.0"
 CINEMA_GRADE_FILTERS = (
     "eq=contrast=1.05:saturation=0.92,vignette=PI/5,noise=alls=2:allf=t+u"
 )
+#: Cinematic color-grade presets (35mm-style equivalents), applied AFTER the
+#: Bloque 6 grade and BEFORE the subtitle burn. Keys are validated at
+#: assembly time (not by the schema) so old manifests with arbitrary values
+#: keep loading unchanged; "none" is the historical plain look.
+GRADE_PRESETS: dict[str, str] = {
+    "none": "",
+    # Warm golden epic: lifted amber shadows, hot midtones, protected highs.
+    "amber_epic": (
+        "eq=contrast=1.06:saturation=1.12,"
+        "colorbalance=rs=0.05:gs=0.01:bs=-0.05:rm=0.09:gm=0.03:bm=-0.07:"
+        "rh=0.04:gh=0.01:bh=-0.03"
+    ),
+    # Cool desaturated noir: crushed saturation, blue-shifted shadows, hard contrast.
+    "cold_noir": (
+        "eq=contrast=1.12:saturation=0.55:brightness=-0.02,"
+        "colorbalance=rs=-0.04:gs=-0.01:bs=0.08:rm=-0.05:gm=-0.02:bm=0.07:"
+        "rh=-0.03:gh=-0.01:bh=0.04"
+    ),
+}
 #: Music bed gain: with the sidechaincompress input order fixed (the bed is
 #: the first input and now actually survives the mix), 0.70 balances against
 #: the gentle 3.5:1 ducking without masking the narration; the final loudnorm
@@ -114,6 +133,27 @@ class _ScenePlan:
     impact: bool = False
     #: Bloque 6: per-clip MMAudio foley on disk, or None.
     foley: Path | None = None
+    #: Cinematic look: seconds of black screen prepended before the content.
+    black_lead_sec: float = 0.0
+    #: Cinematic look: seconds of video-only fade-in from black.
+    fade_in_sec: float = 0.0
+
+
+def _letterbox_inner_size(width: int, height: int) -> tuple[int, int]:
+    """Inner visible frame for the cinematic letterbox look.
+
+    Portrait reels fit a 9:16 inner frame (1080x608 for a 1080x1920 output);
+    landscape reels fit 2.39:1 anamorphic scope (1920x804 for a 1920x1080
+    output). Both dimensions stay even (libx264 requirement) and never exceed
+    the output frame.
+    """
+    if height > width:
+        inner_w, inner_h = width, round(width * 9 / 16)
+    else:
+        inner_w, inner_h = width, round(width / 2.39)
+    inner_w += inner_w % 2
+    inner_h += inner_h % 2
+    return min(inner_w, width), min(inner_h, height)
 
 
 def _video_size(manifest: ProjectManifest) -> tuple[int, int]:
@@ -130,6 +170,9 @@ def render_final(
     music: Path | None = None,
     fast_nvenc: bool = False,
     cinema_grade: bool = True,
+    grade_preset: str | None = None,
+    letterbox: bool | None = None,
+    burn_subtitles: bool = True,
 ) -> ProjectManifest:
     """Assemble the draft reel and record ``final_video_path`` in the manifest.
 
@@ -143,11 +186,26 @@ def render_final(
     Bloque 6: the output resolution follows ``manifest.aspect_ratio``;
     ``cinema_grade=False`` skips the 35mm grade; scenes with a foley track on
     disk add the MMAudio foley layer and replace the synthetic cut SFX.
+
+    Cinematic look: ``grade_preset``/``letterbox`` default to the manifest
+    values (``manifest.grade_preset`` / ``manifest.letterbox``); an unknown
+    preset raises ``ValueError`` listing the available keys. Per-scene
+    ``black_lead_sec`` extends the total duration (black screen + delayed
+    audio) and ``fade_in_sec`` dips the video in from black; ``burn_subtitles``
+    False skips the captions.ass overlay entirely.
     """
     settings = settings or get_settings()
     manifest = load_manifest(project_dir)
+    preset = manifest.grade_preset if grade_preset is None else grade_preset
+    if preset not in GRADE_PRESETS:
+        msg = (
+            f"unknown grade_preset '{preset}' "
+            f"(available: {', '.join(sorted(GRADE_PRESETS))})"
+        )
+        raise ValueError(msg)
+    bars = manifest.letterbox if letterbox is None else letterbox
     plan = plan_scenes(manifest, project_dir)
-    total = sum(item.eff_dur for item in plan)
+    total = sum(item.eff_dur + item.black_lead_sec for item in plan)
     width, height = _video_size(manifest)
     inputs, graph, video_out = _build_graph(
         plan,
@@ -158,6 +216,9 @@ def render_final(
         width=width,
         height=height,
         cinema_grade=cinema_grade,
+        grade_preset=preset,
+        letterbox=bars,
+        burn_subtitles=burn_subtitles,
     )
     output = project_dir / OUTPUT_SUBDIR / DRAFT_FILENAME
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -204,6 +265,8 @@ def plan_scenes(manifest: ProjectManifest, project_dir: Path) -> list[_ScenePlan
                     eff_dur=eff_dur,
                     impact=_scene_is_impact(scene),
                     foley=_resolve_foley(project_dir, scene),
+                    black_lead_sec=float(scene.black_lead_sec),
+                    fade_in_sec=float(scene.fade_in_sec),
                 )
             )
         elif scene.narration_text.strip():
@@ -222,6 +285,8 @@ def plan_scenes(manifest: ProjectManifest, project_dir: Path) -> list[_ScenePlan
                     # Voice-less scenes are pure visual/SFX beats: always hit.
                     impact=True,
                     foley=_resolve_foley(project_dir, scene),
+                    black_lead_sec=float(scene.black_lead_sec),
+                    fade_in_sec=float(scene.fade_in_sec),
                 )
             )
     return plan
@@ -316,6 +381,9 @@ def _build_graph(
     width: int = VIDEO_WIDTH,
     height: int = VIDEO_HEIGHT,
     cinema_grade: bool = True,
+    grade_preset: str = "none",
+    letterbox: bool = False,
+    burn_subtitles: bool = True,
 ) -> tuple[list[str], str, str]:
     """Build the ffmpeg input list, the filter_complex graph and the video output label (S7).
 
@@ -323,12 +391,22 @@ def _build_graph(
     ``cinema_grade`` inserts the 35mm grade before the subtitle burn; scenes
     with a foley track on disk add the ``[foleybed]`` layer and suppress the
     repetitive synthetic cut whooshes.
+
+    Cinematic look: ``grade_preset`` appends the preset filters after the
+    Bloque 6 grade; ``letterbox`` fits every scene to the inner frame and
+    pads black bars; per-scene ``black_lead_sec`` prepends black (video
+    ``tpad`` + audio ``adelay``/``apad``) and mutes the music bed during the
+    cumulative black windows; ``fade_in_sec`` dips the video in from black
+    (video-only); ``burn_subtitles=False`` skips the captions.ass overlay.
     """
     inputs: list[str] = []
     filters: list[str] = []
     idx = 0
     video_labels: list[str] = []
     audio_labels: list[str] = []
+    inner: tuple[int, int] | None = None
+    if letterbox:
+        inner = _letterbox_inner_size(width, height)
     for index, item in enumerate(plan):
         inputs += ["-i", str(item.clip)]
         v_idx = idx
@@ -338,29 +416,62 @@ def _build_graph(
             ratio = item.eff_dur / item.clip_dur
             if ratio > 1.0:
                 vchain.append(f"setpts={ratio:.4f}*PTS")
-        vchain += [
-            f"scale={width}:{height}:force_original_aspect_ratio=increase",
-            f"crop={width}:{height}",
-            "setsar=1",
-            f"fps={VIDEO_FPS}",
-        ]
+        if inner is not None:
+            inner_w, inner_h = inner
+            vchain += [
+                f"scale={inner_w}:{inner_h}:force_original_aspect_ratio=increase",
+                f"crop={inner_w}:{inner_h}",
+                "setsar=1",
+                f"pad={width}:{height}:0:(oh-ih)/2:black",
+                f"fps={VIDEO_FPS}",
+            ]
+        else:
+            vchain += [
+                f"scale={width}:{height}:force_original_aspect_ratio=increase",
+                f"crop={width}:{height}",
+                "setsar=1",
+                f"fps={VIDEO_FPS}",
+            ]
+        if item.black_lead_sec > 0:
+            # Black screen before the content: tpad AFTER fps so the padded
+            # frames land on the output cadence exactly.
+            vchain.append(
+                f"tpad=start_duration={item.black_lead_sec:.3f}:color=black"
+            )
+        if item.fade_in_sec > 0:
+            # Video-only dip from black: starts after the black lead (hard
+            # cut from black when there is one), never touches eff_dur.
+            vchain.append(
+                f"fade=t=in:st={item.black_lead_sec:.3f}:d={item.fade_in_sec:.3f}"
+            )
         filters.append(f"[{v_idx}:v]{','.join(vchain)}[v{index}]")
         if item.audio is not None:
             inputs += ["-i", str(item.audio)]
             a_idx = idx
             idx += 1
-            filters.append(
-                f"[{a_idx}:a]aresample={AUDIO_SAMPLE_RATE},"
-                f"apad=whole_dur={item.eff_dur:.3f},"
-                f"aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=mono[a{index}]"
-            )
+            if item.black_lead_sec > 0:
+                # Delay the voice to the content start, then pad the whole
+                # black-lead + content window so concat sees a matching length.
+                bl_ms = max(0, round(item.black_lead_sec * 1000))
+                filters.append(
+                    f"[{a_idx}:a]aresample={AUDIO_SAMPLE_RATE},"
+                    f"adelay={bl_ms}:all=1,"
+                    f"apad=whole_dur={item.eff_dur + item.black_lead_sec:.3f},"
+                    f"aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=mono[a{index}]"
+                )
+            else:
+                filters.append(
+                    f"[{a_idx}:a]aresample={AUDIO_SAMPLE_RATE},"
+                    f"apad=whole_dur={item.eff_dur:.3f},"
+                    f"aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=mono[a{index}]"
+                )
         else:
             # anullsrc is an infinite source and apad only pads after the
             # input EOFs (which never happens), so cut the silence with
             # atrim or this branch stalls the whole filtergraph forever.
             filters.append(
                 f"anullsrc=r={AUDIO_SAMPLE_RATE}:cl=mono,"
-                f"atrim=duration={item.eff_dur:.3f},"
+                f"atrim=duration={item.eff_dur + item.black_lead_sec:.3f},"
                 f"aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=mono[a{index}]"
             )
         video_labels.append(f"[v{index}]")
@@ -370,7 +481,17 @@ def _build_graph(
         f"{video}{audio}" for video, audio in zip(video_labels, audio_labels, strict=True)
     )
     filters.append(f"{segments}concat=n={count}:v=1:a=1[cv][ca]")
-    idx = _append_music_branch(inputs, filters, idx, total, music)
+    # Cumulative black windows: the music bed is muted over every black lead
+    # so the score never breathes over pure black screen.
+    black_windows: list[tuple[float, float]] = []
+    cum = 0.0
+    for item in plan:
+        if item.black_lead_sec > 0:
+            black_windows.append((cum, cum + item.black_lead_sec))
+        cum += item.eff_dur + item.black_lead_sec
+    idx = _append_music_branch(
+        inputs, filters, idx, total, music, black_windows=black_windows
+    )
     # Bloque 6/7: per-clip MMAudio foley owns the sound design whenever at
     # least one foley track exists on disk; _sfx_events then returns no
     # synthetic hits at all (no whooshes, no impacts).
@@ -406,13 +527,20 @@ def _build_graph(
     )
     filters.append("[mixed]loudnorm=I=-14:TP=-1.5:LRA=11[mixout]")
     video_out = "[cv]"
-    if cinema_grade:
-        # Bloque 6: 35mm cinema grade before the subtitle burn, so the grain
-        # and vignette never touch the text.
-        filters.append(f"[cv]{CINEMA_GRADE_FILTERS}[cgrade]")
+    # Cinematic look: the Bloque 6 grade and the optional preset chain
+    # together, before the subtitle burn, so grain and vignette never touch
+    # the text. "none" + cinema_grade=False keeps the historical plain path.
+    grade_filters = CINEMA_GRADE_FILTERS if cinema_grade else ""
+    preset_filters = GRADE_PRESETS.get(grade_preset, "")
+    if grade_filters and preset_filters:
+        grade_filters = f"{grade_filters},{preset_filters}"
+    elif preset_filters:
+        grade_filters = preset_filters
+    if grade_filters:
+        filters.append(f"[cv]{grade_filters}[cgrade]")
         video_out = "[cgrade]"
     captions = project_dir / CAPTIONS_SUBDIR / CAPTIONS_FILENAME
-    if captions.is_file():
+    if burn_subtitles and captions.is_file():
         filters.append(f"{video_out}ass={_escape_filter_path(captions)}[vout]")
         video_out = "[vout]"
     return inputs, ";".join(filters), video_out
@@ -424,17 +552,18 @@ def _append_foley_branch(
     """Add the MMAudio foley inputs/branch; returns ``(next_idx, foleybed|None)``.
 
     Each scene's foley is volume-trimmed to ``FOLEY_VOLUME``, limited to the
-    scene's effective duration and delayed to the scene's start, then summed
-    into one ``[foleybed]`` stream. Scenes without foley contribute silence,
-    so the bed length always matches the reel. Returns ``None`` when no scene
-    has a foley track on disk.
+    scene's effective duration and delayed to the scene's CONTENT start (after
+    any black lead), then summed into one ``[foleybed]`` stream. Scenes
+    without foley contribute silence, so the bed length always matches the
+    reel. Returns ``None`` when no scene has a foley track on disk.
     """
     labels: list[str] = []
     offset = 0.0
     for index, item in enumerate(plan):
         if item.foley is not None:
             inputs += ["-i", str(item.foley)]
-            delay_ms = max(0, round(offset * 1000))
+            content_start = offset + item.black_lead_sec
+            delay_ms = max(0, round(content_start * 1000))
             label = f"foley{len(labels)}"
             filters.append(
                 f"[{idx}:a]aresample={AUDIO_SAMPLE_RATE},"
@@ -443,7 +572,7 @@ def _append_foley_branch(
                 f"aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=mono[{label}]"
             )
             labels.append(label)
-        offset += item.eff_dur
+        offset += item.eff_dur + item.black_lead_sec
     if not labels:
         return idx, None
     mixed = "".join(f"[{label}]" for label in labels)
@@ -455,14 +584,48 @@ def _append_foley_branch(
     return idx + len(labels), "foleybed"
 
 
+def _music_bed_fades(total: float, black_windows: list[tuple[float, float]]) -> str:
+    """Unconditional bed fades + per-black-lead mute windows, comma-terminated.
+
+    The 0.35 s fade-in and 1.2 s fade-out bookend the reel; ``volume=0``
+    windows silence the bed over every cumulative black lead so the score
+    never breathes over pure black screen. The caller appends
+    ``volume={MUSIC_VOLUME}[msc]`` right after this string, keeping the gain
+    adjacent to the label (existing substring assertions depend on it).
+    """
+    parts = [
+        "afade=t=in:st=0:d=0.35",
+        f"afade=t=out:st={max(0.0, total - 1.2):.3f}:d=1.2",
+    ]
+    parts += [
+        f"volume=0:enable='between(t,{start:.3f},{end:.3f})'"
+        for start, end in black_windows
+    ]
+    return ",".join(parts) + ","
+
+
 def _append_music_branch(
-    inputs: list[str], filters: list[str], idx: int, total: float, music: Path | None
+    inputs: list[str],
+    filters: list[str],
+    idx: int,
+    total: float,
+    music: Path | None,
+    *,
+    black_windows: list[tuple[float, float]] | None = None,
 ) -> int:
-    """Add the music input(s) and the ``[msc]`` label; returns the next input index."""
+    """Add the music input(s) and the ``[msc]`` label; returns the next input index.
+
+    ``black_windows`` (cumulative ``(start, end)`` spans of black lead) mute
+    the bed with ``volume=0`` enable-windows so the score stays silent during
+    dip-to-black transitions. The fades and windows sit BETWEEN the trim and
+    the ``volume={MUSIC_VOLUME}[msc]`` gain, which always stays last.
+    """
+    windows = black_windows or []
     if music is not None:
         inputs += ["-stream_loop", "-1", "-i", str(music)]
         filters.append(
             f"[{idx}:a]atrim=duration={total:.3f},asetpts=PTS-STARTPTS,"
+            f"{_music_bed_fades(total, windows)}"
             f"volume={MUSIC_VOLUME}[msc]"
         )
         return idx + 1
@@ -486,6 +649,7 @@ def _append_music_branch(
     filters.append(f"[{rain}]highpass=f=400,lowpass=f=4000[noiser]")
     filters.append(
         f"[{drone}][noiser]amix=inputs=2:duration=longest:normalize=0,"
+        f"{_music_bed_fades(total, windows)}"
         f"volume={MUSIC_VOLUME}[msc]"
     )
     return idx
@@ -513,11 +677,14 @@ def _sfx_events(plan: list[_ScenePlan]) -> list[tuple[str, float]]:
     events: list[tuple[str, float]] = []
     offset = 0.0
     for index, item in enumerate(plan):
+        # Hits reference the CONTENT start: with a black lead the cut lands
+        # after the black, so the whoosh sweeps into the visible scene.
+        content_start = offset + item.black_lead_sec
         if index > 0 and index % 2 == 1:
-            events.append(("whoosh", max(0.0, offset - CUT_WHOOSH_LEAD)))
+            events.append(("whoosh", max(0.0, content_start - CUT_WHOOSH_LEAD)))
         if item.impact:
-            events.append(("impact", offset))
-        offset += item.eff_dur
+            events.append(("impact", content_start))
+        offset += item.eff_dur + item.black_lead_sec
     return events
 
 
