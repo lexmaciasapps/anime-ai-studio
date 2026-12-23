@@ -871,7 +871,11 @@ def refs(
         f"Fetching anime references for {len(manifest.characters)} character(s) "
         f"into {project_dir / '00_refs'} ..."
     )
-    results = ensure_character_refs(manifest.characters, project_dir)
+    results = ensure_character_refs(
+        manifest.characters,
+        project_dir,
+        context=manifest.anime_series or manifest.title,
+    )
     failures = _print_results(
         "references", _result_rows(results, lambda r: r.name)
     )
@@ -989,7 +993,7 @@ def render(
         typer.Option(
             "--width",
             min=64,
-            help="Clip width (Wan 2.2 I2V; default follows aspect ratio and --hq).",
+            help="Clip width (Wan/H3 backends; default follows aspect ratio and --hq).",
         ),
     ] = None,
     height: Annotated[
@@ -997,7 +1001,7 @@ def render(
         typer.Option(
             "--height",
             min=64,
-            help="Clip height (Wan 2.2 I2V; default follows aspect ratio and --hq).",
+            help="Clip height (Wan/H3 backends; default follows aspect ratio and --hq).",
         ),
     ] = None,
     hq: Annotated[
@@ -1005,7 +1009,8 @@ def render(
         typer.Option(
             "--hq",
             help=(
-                "Cinema HQ clips: 20 steps, CFG 3.5, no 4-step LoRAs, "
+                "Cinema HQ clips: Wan 20 steps, CFG 3.5, no 4-step LoRAs; "
+                "MiniMax H3 turbo LoRA OFF (full-quality 20-step route). "
                 "720x1280 (9:16) / 1280x720 (16:9)."
             ),
         ),
@@ -1022,6 +1027,19 @@ def render(
             ),
         ),
     ] = False,
+    backend: Annotated[
+        Literal["auto", "wan", "minimax_h3"],
+        typer.Option(
+            "--backend",
+            help=(
+                "Clip video backend: 'auto' (default) uses MiniMax H3 FL2VA "
+                "when its workflow is installed — native stereo audio replaces "
+                "MMAudio foley; 'wan' pins the Wan 2.2 I2V/VACE/FLF2V routes; "
+                "'minimax_h3' forces the H3 route (falls back to Wan when the "
+                "workflow is not installed)."
+            ),
+        ),
+    ] = "auto",
     no_qa: Annotated[
         bool,
         typer.Option(
@@ -1051,9 +1069,10 @@ def render(
             help=(
                 "Skip the default web-reference fetch. Web refs are ON by "
                 "default: references for ALL characters land in 00_refs/ "
-                "first (manifest title as search context), the casting "
-                "sheets are reconciled against them, and only then are the "
-                "actors cast; existing references are never overwritten."
+                "first (the series — or the title — as search context), the "
+                "casting sheets are reconciled against them, and only then "
+                "are the actors cast; existing references are never "
+                "overwritten."
             ),
         ),
     ] = False,
@@ -1091,7 +1110,9 @@ def render(
         if web_refs_active:
             console.print("Fetching web references for all characters ...")
             web_ref_results = ensure_character_refs(
-                manifest.characters, project_dir, context=manifest.title
+                manifest.characters,
+                project_dir,
+                context=manifest.anime_series or manifest.title,
             )
             failures += _print_results(
                 "web-refs", _result_rows(web_ref_results, lambda r: r.name)
@@ -1215,7 +1236,7 @@ def render(
                 else:
                     console.print("Auto-QA: skipped (no new keyframes rendered).")
         if stage in ("all", "clips"):
-            console.print("Rendering Wan 2.2 clips (stage: clips) ...")
+            console.print(f"Rendering clips (stage: clips, backend: {backend}) ...")
             clip_results = comfy.render_clips(
                 project_dir,
                 manifest,
@@ -1227,6 +1248,7 @@ def render(
                 height=height,
                 hq=hq,
                 use_vace=vace,
+                video_backend=backend,
             )
             failures += _print_results(
                 "clips", _result_rows(clip_results, lambda r: f"scene {r.scene_id:02d}")
@@ -1631,7 +1653,10 @@ def build(
         bool,
         typer.Option(
             "--hq",
-            help="Cinema HQ clips (Wan 20 steps, CFG 3.5, no 4-step LoRAs).",
+            help=(
+                "Cinema HQ clips: Wan 20 steps, CFG 3.5, no 4-step LoRAs; "
+                "MiniMax H3 turbo LoRA OFF (full-quality 20-step route)."
+            ),
         ),
     ] = False,
     vace: Annotated[
@@ -1644,6 +1669,19 @@ def build(
             ),
         ),
     ] = False,
+    backend: Annotated[
+        Literal["auto", "wan", "minimax_h3"],
+        typer.Option(
+            "--backend",
+            help=(
+                "Clip video backend: 'auto' (default) uses MiniMax H3 FL2VA "
+                "when its workflow is installed (native stereo audio replaces "
+                "MMAudio foley — the foley build stage is then skipped); "
+                "'wan' pins the Wan 2.2 routes; 'minimax_h3' forces the H3 "
+                "route (falls back to Wan when not installed)."
+            ),
+        ),
+    ] = "auto",
     stop_after_images: Annotated[
         bool,
         typer.Option(
@@ -1683,6 +1721,7 @@ def build(
         no_unload=no_unload,
         hq=hq,
         vace=vace,
+        backend=backend,
         no_qa=no_qa,
     )
     if stop_after_images:
@@ -1693,7 +1732,13 @@ def build(
             "again to animate."
         )
         return
-    if comfy.mmaudio_workflow_path() is not None:
+    # MiniMax H3 renders each clip's NATIVE audio track (extracted as foley
+    # during the render stage): with the H3 backend active the MMAudio foley
+    # pass is redundant and must not run.
+    h3_active = backend == "minimax_h3" or (
+        backend == "auto" and comfy.minimax_h3_workflow_path() is not None
+    )
+    if comfy.mmaudio_workflow_path() is not None and not h3_active:
         foley(project_dir, scene=None, force=stage_all, no_unload=no_unload)
     if _music_pending(project_dir, stage_all=stage_all):
         music(project_dir, tags=None, lyrics=None, force=stage_all, no_unload=no_unload)

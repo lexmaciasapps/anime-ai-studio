@@ -1431,6 +1431,7 @@ def test_render_clips_end_to_end_with_mocks(tmp_path) -> None:
         scene=1,
         width=576,
         height=1024,
+        video_backend="wan",
     )
     assert results[0].status == "rendered"
     dest = project / "02_clips" / "scene_01.mp4"

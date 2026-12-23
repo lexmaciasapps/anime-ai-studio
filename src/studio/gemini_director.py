@@ -1106,10 +1106,21 @@ def _reindex_picture_refs(
     (the levi_vs_beast gorilla hallucination). Every ``"Picture N"`` is
     mapped through the global cast name to its position in THIS shot's refs
     in a SINGLE pass, so index swaps (1->2 AND 2->1) never double-apply.
+
+    In-range identity guard: when EVERY mention already sits within the
+    scene-local range (``N <= len(scene_refs)``) the prompt is already
+    scene-local — remapping would CORRUPT correct prompts (a "Picture 1"
+    that means the FIRST uploaded portrait must not be renumbered just
+    because the global cast orders that character differently). Only when at
+    least one mention exceeds the scene-local range does the remap run.
+
     Unresolvable mentions (unknown name or out of range) are left untouched;
     an empty prompt or empty ``scene_refs`` is a no-op.
     """
     if not prompt or not scene_refs:
+        return prompt
+    mentions = {int(match.group(1)) for match in _PICTURE_REF_RE.finditer(prompt)}
+    if mentions and max(mentions) <= len(scene_refs):
         return prompt
     local_by_global: dict[int, int] = {}
     for global_index, name in enumerate(global_chars, start=1):

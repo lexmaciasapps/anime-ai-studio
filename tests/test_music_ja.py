@@ -643,7 +643,7 @@ def test_build_runs_music_step_when_bed_missing(
     monkeypatch.setattr(cli, "tts", lambda *a, **kw: calls.append("tts"))
     monkeypatch.setattr(cli, "subtitles", lambda *a, **kw: calls.append("subtitles"))
     monkeypatch.setattr(cli, "assemble", lambda *a, **kw: calls.append("assemble"))
-    cli.build(project_dir, stage_all=False, no_unload=False)
+    cli.build(project_dir, stage_all=False, no_unload=False, backend="wan")
     assert calls == ["render", "foley", "music", "tts", "subtitles", "assemble"]
 
 
@@ -664,7 +664,7 @@ def test_build_skips_music_when_project_bed_exists(
     monkeypatch.setattr(cli, "tts", lambda *a, **kw: calls.append("tts"))
     monkeypatch.setattr(cli, "subtitles", lambda *a, **kw: calls.append("subtitles"))
     monkeypatch.setattr(cli, "assemble", lambda *a, **kw: calls.append("assemble"))
-    cli.build(project_dir, stage_all=False, no_unload=False)
+    cli.build(project_dir, stage_all=False, no_unload=False, backend="wan")
     assert calls == ["render", "foley", "tts", "subtitles", "assemble"]
 
 
@@ -686,7 +686,7 @@ def test_build_stage_all_forces_music_rerender(
     monkeypatch.setattr(cli, "tts", lambda *a, **kw: forces.append(kw.get("force", False)))
     monkeypatch.setattr(cli, "subtitles", lambda *a, **kw: None)
     monkeypatch.setattr(cli, "assemble", lambda *a, **kw: None)
-    cli.build(project_dir, stage_all=True, no_unload=False)
+    cli.build(project_dir, stage_all=True, no_unload=False, backend="wan")
     assert forces == [True, True, True, True]
 
 

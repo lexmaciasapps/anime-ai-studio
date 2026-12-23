@@ -187,16 +187,18 @@ def test_reindex_two_ref_scene_maps_to_local_order() -> None:
     assert out == "Picture 1 strikes, Picture 2 blocks"
 
 
-def test_reindex_is_single_pass_so_swaps_do_not_double_apply() -> None:
-    """Scene ["Levi","Zeke"] against global ["Zeke","Levi"]: Picture 1 -> 2
-    and Picture 2 -> 1 SIMULTANEOUSLY. A naive sequential replace would
-    apply 1->2 then 2->1 back, leaving the swapped prompt wrong."""
+def test_reindex_leaves_in_range_mentions_untouched() -> None:
+    """Scene ["Levi","Zeke"] against global ["Zeke","Levi"]: mentions Picture 1
+    and Picture 2 are BOTH within the scene-local range (<= 2 refs), so the
+    prompt is already scene-local and stays untouched — remapping a correct
+    prompt (Zeke global 1 -> local 2) would corrupt it. The remap only fires
+    when a mention exceeds the scene-local range."""
     out = gemini_director._reindex_picture_refs(
         "Picture 1 attacks, Picture 2 defends",
         ["Zeke Yeager", "Levi Ackerman"],
         ["Levi Ackerman", "Zeke Yeager"],
     )
-    assert out == "Picture 2 attacks, Picture 1 defends"
+    assert out == "Picture 1 attacks, Picture 2 defends"
 
 
 def test_reindex_matches_case_insensitively_and_normalizes_output() -> None:

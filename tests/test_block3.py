@@ -1261,7 +1261,7 @@ def test_build_runs_all_stages_in_order(
     monkeypatch.setattr(cli, "tts", lambda *args, **kwargs: calls.append("tts"))
     monkeypatch.setattr(cli, "subtitles", lambda *args, **kwargs: calls.append("subtitles"))
     monkeypatch.setattr(cli, "assemble", lambda *args, **kwargs: calls.append("assemble"))
-    cli.build(tmp_path, stage_all=False, no_unload=False)
+    cli.build(tmp_path, stage_all=False, no_unload=False, backend="wan")
     assert calls == ["render", "foley", "tts", "subtitles", "assemble"]
 
 
@@ -1286,7 +1286,7 @@ def test_build_stage_all_forces_full_reprocess(
     monkeypatch.setattr(cli, "tts", lambda *args, **kwargs: forces.append(kwargs.get("force", False)))
     monkeypatch.setattr(cli, "subtitles", lambda *args, **kwargs: None)
     monkeypatch.setattr(cli, "assemble", lambda *args, **kwargs: None)
-    cli.build(tmp_path, stage_all=True, no_unload=False)
+    cli.build(tmp_path, stage_all=True, no_unload=False, backend="wan")
     # render, foley, music and tts all receive force=True from --stage-all.
     assert forces == [True, True, True, True]
 

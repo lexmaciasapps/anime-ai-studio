@@ -2877,6 +2877,7 @@ def test_render_clips_v2v_routes_through_wan_vace(tmp_path: Path) -> None:
         client=client,
         scene=1,
         use_vace=True,
+        video_backend="wan",
     )
     assert [result.status for result in results] == ["rendered"]
     assert "(vace)" in results[0].detail
@@ -2924,6 +2925,7 @@ def test_render_clips_falls_back_to_i2v_without_segment(tmp_path: Path) -> None:
         client=client,
         scene=1,
         use_vace=True,
+        video_backend="wan",
     )
     assert [result.status for result in results] == ["rendered"]
     assert "(vace)" not in results[0].detail
@@ -2967,6 +2969,7 @@ def test_render_clips_i2v_is_the_default_route_in_v2v_project(tmp_path: Path) ->
         settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
         client=client,
         scene=1,
+        video_backend="wan",
     )
     assert [result.status for result in results] == ["rendered"]
     assert "(vace)" not in results[0].detail
@@ -3848,6 +3851,7 @@ def test_render_clips_uses_flf2v_route_when_end_image_on_disk(
         settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
         client=client,
         scene=1,
+        video_backend="wan",
     )
     assert [result.status for result in results] == ["rendered"]
     assert "(flf2v)" in results[0].detail
@@ -3896,6 +3900,7 @@ def test_render_clips_falls_back_to_i2v_when_end_image_missing(
         settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
         client=client,
         scene=1,
+        video_backend="wan",
     )
     assert [result.status for result in results] == ["rendered"]
     assert "(flf2v)" not in results[0].detail

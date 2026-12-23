@@ -1,0 +1,811 @@
+"""Unit tests for the MiniMax H3 FL2VA clip backend (mocked only: no GPU, no
+network, no real ffmpeg).
+
+Covers: ``minimax_h3_workflow_path``, ``patch_minimax_h3_workflow`` against
+the real workflow JSON (prompt on BOTH H3 nodes, size bypass with orphan
+pruning, duration/seed/turbo wiring, Auto-FLF2V ``last_frame`` clone),
+``_h3_clip_prompt`` guards, native-audio extraction (``_extract_clip_foley``),
+``render_clips`` backend selection (auto / minimax_h3 / wan), the CLI
+``--backend`` wiring, the ``build`` foley skip when H3 owns the clips, and the
+web-reference search context (series over title).
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import httpx
+import pytest
+from PIL import Image as PILImage
+
+from studio import cli, comfy, mcp_server, vision, vram
+from studio.config import Settings
+from studio.schemas import ProjectManifest, Scene
+
+DEAD_COMFYUI_URL = "http://127.0.0.1:9"
+
+
+# ---------------------------------------------------------------------------
+# Shared fixtures (same patterns as test_block2/test_block3/test_v2v_vace)
+# ---------------------------------------------------------------------------
+
+
+def make_settings(**overrides: Any) -> Settings:
+    """Settings that never read the repo .env file."""
+    values: dict[str, Any] = {"_env_file": None}
+    values.update(overrides)
+    return Settings(**values)
+
+
+def make_scene(**overrides: Any) -> dict:
+    """Return a valid scene dict, applying any overrides."""
+    scene: dict = {
+        "scene_id": 1,
+        "duration_sec": 3.0,
+        "narration_text": "",
+        "image_prompt": (
+            "Photorealistic cinematic portrait in the rain, 85mm lens, detailed "
+            "skin texture, dark fantasy live-action film still"
+        ),
+        "negative_prompt": "cartoon, anime, watermark",
+        "motion_prompt": "Slow push-in on the face as rain droplets fall",
+        "camera_movement": "push_in",
+        "sfx_cue": "heavy rain, distant thunder",
+    }
+    scene.update(overrides)
+    return scene
+
+
+def make_manifest(**overrides: Any) -> dict:
+    """Return a valid manifest dict (4 scenes summing to 15.0s)."""
+    manifest: dict = {
+        "project_id": "test_reel",
+        "title": "Test Reel",
+        "language": "en",
+        "target_duration_sec": 15.0,
+        "hook_text_overlay": "Rain never stopped",
+        "caption": "Dark fantasy short shot in 1989 Shibuya.",
+        "hashtags": ["darkfantasy", "liveaction", "aigc"],
+        "music_mood": "slow dark orchestral, royalty-free",
+        "cta_comment_question": "Would you walk past him?",
+        "characters": ["Ryomen Sukuna"],
+        "scenes": [
+            make_scene(scene_id=1, duration_sec=4.0),
+            make_scene(scene_id=2, duration_sec=4.0),
+            make_scene(scene_id=3, duration_sec=4.0),
+            make_scene(scene_id=4, duration_sec=3.0),
+        ],
+    }
+    manifest.update(overrides)
+    return manifest
+
+
+def png_bytes() -> bytes:
+    import io
+
+    buffer = io.BytesIO()
+    PILImage.new("RGB", (8, 8), (140, 20, 20)).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def make_comfy_mock(
+    *, view_content: bytes, save_key: str = "images", save_node: str = "195"
+) -> tuple[httpx.Client, dict[str, Any]]:
+    """MockTransport simulating upload/prompt/history/view; records every
+    workflow submitted to /prompt and the upload order."""
+    state: dict[str, Any] = {"uploads": 0, "prompts": 0, "workflows": []}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/upload/image":
+            state["uploads"] += 1
+            return httpx.Response(
+                200,
+                json={
+                    "name": f"upload_{state['uploads']}.png",
+                    "subfolder": "",
+                    "type": "input",
+                },
+            )
+        if path == "/prompt":
+            state["prompts"] += 1
+            state["workflows"].append(json.loads(request.content)["prompt"])
+            return httpx.Response(200, json={"prompt_id": f"pid-{state['prompts']}"})
+        if path.startswith("/history/"):
+            prompt_id = path.rsplit("/", 1)[-1]
+            return httpx.Response(
+                200,
+                json={
+                    prompt_id: {
+                        "outputs": {
+                            save_node: {
+                                save_key: [
+                                    {
+                                        "filename": "result.bin",
+                                        "subfolder": "",
+                                        "type": "output",
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                },
+            )
+        if path == "/view":
+            return httpx.Response(200, content=view_content)
+        return httpx.Response(404, json={"error": f"unexpected {path}"})
+
+    return httpx.Client(transport=httpx.MockTransport(handler)), state
+
+
+def fake_ffmpeg_success(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+    """Stand-in for ``subprocess.run``: the H3 clip mp4 "has" a native audio
+    track, so the ffmpeg extraction writes its destination and succeeds."""
+    dest = Path(cmd[-1])
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(b"RIFF-fake-wav")
+    return subprocess.CompletedProcess(cmd, 0)
+
+
+def _scene(**overrides: Any) -> Scene:
+    return Scene.model_validate(make_scene(**overrides))
+
+
+def _raw_scene(**overrides: Any) -> Scene:
+    """A Scene bypassing field validation (``model_construct``).
+
+    Pins the DEFENSIVE branches of ``_h3_clip_prompt`` for inputs the schema
+    would normally reject (empty prompts from hand-edited or legacy manifests):
+    ``motion_prompt``/``sfx_cue``/``image_prompt`` carry ``min_length``
+    constraints, so truly empty values can only exist via an unvalidated
+    construction.
+    """
+    return Scene.model_construct(**make_scene(**overrides))
+
+
+def _h3_workflow() -> dict[str, Any]:
+    return comfy.load_workflow(comfy.MINIMAX_H3_WORKFLOW)
+
+
+def _patch_h3(**overrides: Any) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {
+        "image": "start.png",
+        "motion_prompt": "prompt",
+        "width": 576,
+        "height": 1024,
+        "duration_sec": 2.5,
+        "seed": 7,
+        "hq": False,
+    }
+    kwargs.update(overrides)
+    return comfy.patch_minimax_h3_workflow(_h3_workflow(), **kwargs)
+
+
+def _keyframe_project(tmp_path: Path, name: str = "proj") -> Path:
+    project = tmp_path / name
+    (project / "01_images").mkdir(parents=True)
+    (project / "01_images" / "scene_01.png").write_bytes(png_bytes())
+    return project
+
+
+# ---------------------------------------------------------------------------
+# 1. minimax_h3_workflow_path
+# ---------------------------------------------------------------------------
+
+
+def test_minimax_h3_workflow_path_points_at_the_repo_workflow() -> None:
+    path = comfy.minimax_h3_workflow_path()
+    assert path is not None
+    assert path.name == "minimax_h3_fl2va_api.json"
+    assert path.is_file()
+
+
+def test_minimax_h3_workflow_path_none_when_not_installed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(comfy, "_workflow_dir", lambda: tmp_path)
+    assert comfy.minimax_h3_workflow_path() is None
+    (tmp_path / comfy.MINIMAX_H3_WORKFLOW).write_text("{}", encoding="utf-8")
+    assert comfy.minimax_h3_workflow_path() == tmp_path / comfy.MINIMAX_H3_WORKFLOW
+
+
+# ---------------------------------------------------------------------------
+# 2. _h3_clip_prompt — visual direction + native-audio "Audio:" clause
+# ---------------------------------------------------------------------------
+
+
+def test_h3_clip_prompt_appends_audio_clause_from_sfx_cue() -> None:
+    scene = _scene(
+        motion_prompt="slow push-in on the face", sfx_cue="heavy rain, distant thunder"
+    )
+    assert comfy._h3_clip_prompt(scene) == (
+        "slow push-in on the face. Audio: heavy rain, distant thunder."
+    )
+
+
+def test_h3_clip_prompt_keeps_an_existing_trailing_period() -> None:
+    scene = _scene(motion_prompt="slow push-in.", sfx_cue="wind")
+    assert comfy._h3_clip_prompt(scene) == "slow push-in. Audio: wind."
+
+
+def test_h3_clip_prompt_falls_back_to_image_prompt_when_motion_missing() -> None:
+    scene = _raw_scene(motion_prompt="", sfx_cue="")
+    assert comfy._h3_clip_prompt(scene) == make_scene()["image_prompt"]
+
+
+def test_h3_clip_prompt_whitespace_motion_falls_back_to_image_prompt() -> None:
+    # Whitespace long enough to pass the schema min_length constraints:
+    # strip() makes it "missing" for the prompt builder.
+    scene = _scene(motion_prompt="           ", sfx_cue="   ")
+    assert comfy._h3_clip_prompt(scene) == make_scene()["image_prompt"]
+
+
+def test_h3_clip_prompt_without_sfx_is_visual_only() -> None:
+    scene = _scene(sfx_cue="   ")
+    assert comfy._h3_clip_prompt(scene) == "Slow push-in on the face as rain droplets fall"
+
+
+def test_h3_clip_prompt_without_any_prompt_raises() -> None:
+    scene = _raw_scene(motion_prompt="", image_prompt="")
+    with pytest.raises(ValueError, match="scene 1"):
+        comfy._h3_clip_prompt(scene)
+
+
+# ---------------------------------------------------------------------------
+# 3. patch_minimax_h3_workflow — against the real workflow JSON
+# ---------------------------------------------------------------------------
+
+
+def test_patch_h3_sets_the_prompt_on_both_i2v_nodes() -> None:
+    patched = _patch_h3(motion_prompt="gritty push-in. Audio: wind.")
+    nodes = comfy.find_nodes_by_class(patched, "MiniMaxH3ImageToVideo")
+    assert len(nodes) == 2
+    for node_id in nodes:
+        assert patched[node_id]["inputs"]["prompt"] == "gritty push-in. Audio: wind."
+
+
+def test_patch_h3_pins_sizes_and_prunes_selector_and_orphans() -> None:
+    patched = _patch_h3(width=720, height=1280)
+    # The base pass takes literal ints; the refine pass keeps its math link.
+    sized = [
+        node_id
+        for node_id in comfy.find_nodes_by_class(patched, "MiniMaxH3ImageToVideo")
+        if patched[node_id]["inputs"]["width"] == 720
+        and patched[node_id]["inputs"]["height"] == 1280
+    ]
+    assert len(sized) == 1
+    # The refine pass math chain runs at the base size (values.a pinned).
+    math_sizes = {
+        patched[node_id]["inputs"]["values.a"]
+        for node_id in comfy.find_nodes_by_class(patched, "ComfyMathExpression")
+        if isinstance(patched[node_id]["inputs"].get("values.a"), int)
+    }
+    assert math_sizes == {720, 1280}
+    # The refine upscale factor is flattened to 1.0.
+    factor = comfy.find_nodes_by_title(patched, "Float (upscale factor)")
+    assert len(factor) == 1
+    assert patched[factor[0]]["inputs"]["value"] == 1.0
+    # The ResolutionSelector and the orphan scale/size pair are pruned.
+    assert comfy.find_nodes_by_class(patched, "ResolutionSelector") == []
+    assert "119" not in patched
+    assert "120" not in patched
+    # The save node and the LoadImage survive the prune.
+    assert comfy.find_nodes_by_class(patched, "SaveVideo") == ["92"]
+    assert comfy.find_nodes_by_class(patched, "LoadImage") == ["114"]
+
+
+def test_patch_h3_wires_duration_seed_and_turbo_switch() -> None:
+    patched = _patch_h3(duration_sec=2.25, seed=1234, hq=False)
+    duration = comfy.find_nodes_by_title(patched, "Float (duration)")
+    assert len(duration) == 1
+    assert patched[duration[0]]["inputs"]["value"] == 2.25
+    # The frame-count math still reads the duration node.
+    frames = [
+        node_id
+        for node_id in comfy.find_nodes_by_class(patched, "ComfyMathExpression")
+        if str(patched[node_id]["inputs"].get("expression", "")).startswith(
+            "max(5, round(a * 24))"
+        )
+    ]
+    assert len(frames) == 1
+    assert patched[frames[0]]["inputs"]["values.a"] == [duration[0], 0]
+    noise = comfy.find_nodes_by_class(patched, "RandomNoise")
+    assert len(noise) == 1
+    assert patched[noise[0]]["inputs"]["noise_seed"] == 1234
+    turbo = comfy.find_nodes_by_title(patched, "Boolean (Turbo mode)")
+    assert len(turbo) == 1
+    # Fast route: turbo ON (8-step LoRA). HQ route: turbo OFF (20 steps).
+    assert patched[turbo[0]]["inputs"]["value"] is True
+    assert _patch_h3(hq=True)[turbo[0]]["inputs"]["value"] is False
+
+
+def test_patch_h3_auto_flf2v_clones_the_load_image_for_the_end_frame() -> None:
+    patched = _patch_h3(image="start.png", end_image="end.png")
+    load_images = comfy.find_nodes_by_class(patched, "LoadImage")
+    assert len(load_images) == 2
+    assert patched["114"]["inputs"]["image"] == "start.png"
+    clones = [node_id for node_id in load_images if node_id != "114"]
+    assert len(clones) == 1
+    assert patched[clones[0]]["inputs"]["image"] == "end.png"
+    for node_id in comfy.find_nodes_by_class(patched, "MiniMaxH3ImageToVideo"):
+        assert patched[node_id]["inputs"]["last_frame"] == [clones[0], 0]
+
+
+def test_patch_h3_without_end_image_has_no_last_frame() -> None:
+    patched = _patch_h3()
+    for node_id in comfy.find_nodes_by_class(patched, "MiniMaxH3ImageToVideo"):
+        assert "last_frame" not in patched[node_id]["inputs"]
+
+
+def test_patch_h3_does_not_mutate_the_input_workflow() -> None:
+    original = _h3_workflow()
+    baked_prompt = original["105:104"]["inputs"]["prompt"]
+    _patch_h3(motion_prompt="replaced", width=999, height=999, end_image="end.png")
+    assert original["105:104"]["inputs"]["prompt"] == baked_prompt
+    assert comfy.find_nodes_by_class(original, "ResolutionSelector") != []
+    assert "last_frame" not in original["105:104"]["inputs"]
+
+
+# ---------------------------------------------------------------------------
+# 4. _extract_clip_foley — native audio -> 03_audio/scene_XX_foley.wav
+# ---------------------------------------------------------------------------
+
+
+def test_extract_clip_foley_writes_wav_and_updates_scene(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "proj"
+    (project / "02_clips").mkdir(parents=True)
+    clip = project / "02_clips" / "scene_01.mp4"
+    clip.write_bytes(b"fake-mp4")
+    scene = _scene()
+    commands: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        commands.append(list(cmd))
+        return fake_ffmpeg_success(cmd, **kwargs)
+
+    monkeypatch.setattr(comfy.subprocess, "run", fake_run)
+    result = comfy._extract_clip_foley(project, scene, clip)
+    assert result == project / "03_audio" / "scene_01_foley.wav"
+    assert result.is_file()
+    assert scene.foley_status == "rendered"
+    assert scene.foley_path == "03_audio/scene_01_foley.wav"
+    assert commands[0][:3] == ["ffmpeg", "-y", "-i"]
+    assert str(clip) in commands[0]
+    assert "-vn" in commands[0]
+
+
+def test_extract_clip_foley_fail_soft_on_ffmpeg_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "proj"
+    (project / "02_clips").mkdir(parents=True)
+    clip = project / "02_clips" / "scene_01.mp4"
+    clip.write_bytes(b"fake-mp4")
+    scene = _scene()
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        raise subprocess.CalledProcessError(1, cmd)
+
+    monkeypatch.setattr(comfy.subprocess, "run", fake_run)
+    with pytest.warns(UserWarning):
+        result = comfy._extract_clip_foley(project, scene, clip)
+    assert result is None
+    assert scene.foley_status == "pending"
+    assert scene.foley_path is None
+
+
+# ---------------------------------------------------------------------------
+# 5. render_clips backend selection
+# ---------------------------------------------------------------------------
+
+
+def _clips_project(
+    tmp_path: Path, *, name: str = "proj", **scene_overrides: Any
+) -> tuple[Path, ProjectManifest]:
+    project = _keyframe_project(tmp_path, name=name)
+    data = make_manifest(
+        scenes=[
+            make_scene(
+                scene_id=1,
+                duration_sec=2.0,
+                image_path="01_images/scene_01.png",
+                **scene_overrides,
+            ),
+            make_scene(scene_id=2, duration_sec=4.5),
+            make_scene(scene_id=3, duration_sec=4.5),
+            make_scene(scene_id=4, duration_sec=4.0),
+        ]
+    )
+    return project, ProjectManifest.model_validate(data)
+
+
+def test_render_clips_auto_selects_h3_and_extracts_native_foley(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the H3 workflow installed and no explicit backend, clips render
+    through MiniMax H3 and the clip's native audio track becomes the foley."""
+    project, manifest = _clips_project(tmp_path)
+    monkeypatch.setattr(comfy.subprocess, "run", fake_ffmpeg_success)
+    client, state = make_comfy_mock(view_content=b"mp4-bytes")
+    results = comfy.render_clips(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+    )
+    assert results[0].status == "rendered"
+    # Scenes 2-4 have no keyframe on disk: skipped, never queued.
+    assert all(result.status == "skipped" for result in results[1:])
+    assert "(minimax h3)" in results[0].detail
+    workflow = state["workflows"][0]
+    assert len(comfy.find_nodes_by_class(workflow, "MiniMaxH3ImageToVideo")) == 2
+    assert comfy.find_nodes_by_class(workflow, "WanImageToVideo") == []
+    assert (project / "02_clips" / "scene_01.mp4").is_file()
+    persisted = json.loads((project / "manifest.json").read_text(encoding="utf-8"))
+    assert persisted["scenes"][0]["clip_status"] == "rendered"
+    assert persisted["scenes"][0]["foley_status"] == "rendered"
+    assert persisted["scenes"][0]["foley_path"] == "03_audio/scene_01_foley.wav"
+    assert (project / "03_audio" / "scene_01_foley.wav").is_file()
+
+
+def test_render_clips_h3_wires_last_frame_for_an_end_image(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, manifest = _clips_project(
+        tmp_path, end_image_path="01_images/scene_01_end.png"
+    )
+    (project / "01_images" / "scene_01_end.png").write_bytes(png_bytes())
+    monkeypatch.setattr(comfy.subprocess, "run", fake_ffmpeg_success)
+    client, state = make_comfy_mock(view_content=b"mp4-bytes")
+    results = comfy.render_clips(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+    )
+    assert results[0].status == "rendered"
+    assert state["uploads"] == 2  # start first, end second
+    workflow = state["workflows"][0]
+    h3_nodes = comfy.find_nodes_by_class(workflow, "MiniMaxH3ImageToVideo")
+    clone_refs = {
+        comfy._link_target(workflow[node_id]["inputs"].get("last_frame"))
+        for node_id in h3_nodes
+    }
+    assert len(clone_refs) == 1
+    clone_id = clone_refs.pop()
+    assert clone_id is not None
+    assert workflow[clone_id]["inputs"]["image"] == "upload_2.png"
+    load_images = comfy.find_nodes_by_class(workflow, "LoadImage")
+    assert len(load_images) == 2
+    assert workflow["114"]["inputs"]["image"] == "upload_1.png"
+
+
+def test_render_clips_h3_hq_disables_turbo_and_fast_enables_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(comfy.subprocess, "run", fake_ffmpeg_success)
+    # Fast route: turbo LoRA ON (8 steps).
+    project, manifest = _clips_project(tmp_path, name="fast")
+    client, state = make_comfy_mock(view_content=b"mp4-bytes")
+    comfy.render_clips(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+    )
+    turbo = comfy.find_nodes_by_title(state["workflows"][0], "Boolean (Turbo mode)")
+    assert state["workflows"][0][turbo[0]]["inputs"]["value"] is True
+    # HQ route: turbo OFF (20 steps, full quality).
+    project_hq, manifest_hq = _clips_project(tmp_path, name="hq")
+    client_hq, state_hq = make_comfy_mock(view_content=b"mp4-bytes")
+    comfy.render_clips(
+        project_hq,
+        manifest_hq,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client_hq,
+        scene=1,
+        hq=True,
+    )
+    turbo_hq = comfy.find_nodes_by_title(state_hq["workflows"][0], "Boolean (Turbo mode)")
+    assert state_hq["workflows"][0][turbo_hq[0]]["inputs"]["value"] is False
+
+
+def test_render_clips_explicit_wan_backend_ignores_the_installed_h3(
+    tmp_path: Path,
+) -> None:
+    """``video_backend="wan"`` keeps the Wan 2.2 I2V route even though the H3
+    workflow JSON is installed."""
+    project, manifest = _clips_project(tmp_path)
+    client, state = make_comfy_mock(view_content=b"mp4-bytes")
+    results = comfy.render_clips(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+        video_backend="wan",
+    )
+    assert results[0].status == "rendered"
+    workflow = state["workflows"][0]
+    assert len(comfy.find_nodes_by_class(workflow, "WanImageToVideo")) == 1
+    assert comfy.find_nodes_by_class(workflow, "MiniMaxH3ImageToVideo") == []
+
+
+def test_render_clips_h3_backend_without_workflow_warns_and_falls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, manifest = _clips_project(tmp_path)
+    monkeypatch.setattr(comfy, "minimax_h3_workflow_path", lambda: None)
+    client, state = make_comfy_mock(view_content=b"mp4-bytes")
+    with pytest.warns(UserWarning, match="MiniMax H3"):
+        results = comfy.render_clips(
+            project,
+            manifest,
+            settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+            client=client,
+            scene=1,
+            video_backend="minimax_h3",
+        )
+    assert results[0].status == "rendered"
+    assert len(comfy.find_nodes_by_class(state["workflows"][0], "WanImageToVideo")) == 1
+
+
+def test_render_clips_rejects_an_unknown_backend(tmp_path: Path) -> None:
+    project, manifest = _clips_project(tmp_path)
+    with pytest.raises(ValueError, match="backend"):
+        comfy.render_clips(
+            project,
+            manifest,
+            settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+            scene=1,
+            video_backend="sora",
+        )
+
+
+def test_render_clips_h3_skips_scenes_without_keyframe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "proj"
+    project.mkdir(parents=True)
+    manifest = ProjectManifest.model_validate(make_manifest())
+    monkeypatch.setattr(comfy.subprocess, "run", fake_ffmpeg_success)
+    client, state = make_comfy_mock(view_content=b"mp4-bytes")
+    results = comfy.render_clips(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+    )
+    assert [result.status for result in results] == ["skipped"] * 4
+    assert all("no keyframe" in result.detail for result in results)
+    assert state["prompts"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 6. CLI: --backend wiring and the build foley skip
+# ---------------------------------------------------------------------------
+
+
+def test_render_and_build_help_advertise_the_backend_option() -> None:
+    from typer.testing import CliRunner
+
+    runner = CliRunner()
+    for command in ("render", "build"):
+        result = runner.invoke(cli.app, [command, "--help"])
+        assert result.exit_code == 0
+        assert "--backend" in result.output
+
+
+def _patch_build_steps(
+    monkeypatch: pytest.MonkeyPatch, calls: list[str]
+) -> None:
+    monkeypatch.setattr(cli, "render", lambda *a, **kw: calls.append("render"))
+    monkeypatch.setattr(cli, "foley", lambda *a, **kw: calls.append("foley"))
+    monkeypatch.setattr(cli, "music", lambda *a, **kw: calls.append("music"))
+    monkeypatch.setattr(cli, "tts", lambda *a, **kw: calls.append("tts"))
+    monkeypatch.setattr(cli, "subtitles", lambda *a, **kw: calls.append("subtitles"))
+    monkeypatch.setattr(cli, "assemble", lambda *a, **kw: calls.append("assemble"))
+    monkeypatch.setattr(cli, "_music_pending", lambda project_dir, *, stage_all: False)
+
+
+def test_build_skips_foley_when_h3_backend_is_active(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H3 generates the clip's native audio: with the H3 backend active
+    (default auto + installed JSON), build must NOT run MMAudio foley."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "manifest.json").write_text(
+        json.dumps(make_manifest()), encoding="utf-8"
+    )
+    calls: list[str] = []
+    _patch_build_steps(monkeypatch, calls)
+    monkeypatch.setattr(
+        comfy, "minimax_h3_workflow_path", lambda: Path("workflows/minimax_h3_fl2va_api.json")
+    )
+    monkeypatch.setattr(
+        comfy, "mmaudio_workflow_path", lambda: Path("workflows/mmaudio_api.json")
+    )
+    cli.build(project, stage_all=False, no_unload=False)
+    assert calls == ["render", "tts", "subtitles", "assemble"]
+
+
+def test_build_wan_backend_keeps_the_foley_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "manifest.json").write_text(
+        json.dumps(make_manifest()), encoding="utf-8"
+    )
+    calls: list[str] = []
+    _patch_build_steps(monkeypatch, calls)
+    monkeypatch.setattr(comfy, "mmaudio_workflow_path", lambda: Path("workflows/mmaudio_api.json"))
+    cli.build(project, stage_all=False, no_unload=False, backend="wan")
+    assert calls == ["render", "foley", "tts", "subtitles", "assemble"]
+
+
+def test_build_h3_backend_skips_foley_even_with_mmaudio_installed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "manifest.json").write_text(
+        json.dumps(make_manifest()), encoding="utf-8"
+    )
+    calls: list[str] = []
+    _patch_build_steps(monkeypatch, calls)
+    monkeypatch.setattr(comfy, "mmaudio_workflow_path", lambda: Path("workflows/mmaudio_api.json"))
+    cli.build(project, stage_all=False, no_unload=False, backend="minimax_h3")
+    assert calls == ["render", "tts", "subtitles", "assemble"]
+
+
+def test_render_cli_passes_the_backend_to_render_clips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _keyframe_project(tmp_path)
+    # ProjectManifest requires >= 4 scenes; render_clips is mocked below, so
+    # only scene 1's keyframe path matters for the CLI wiring assertion.
+    data = make_manifest(
+        characters=[],
+        scenes=[
+            make_scene(scene_id=1, duration_sec=4.0, image_path="01_images/scene_01.png"),
+            make_scene(scene_id=2, duration_sec=4.0),
+            make_scene(scene_id=3, duration_sec=4.0),
+            make_scene(scene_id=4, duration_sec=3.0),
+        ],
+    )
+    (project / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+    captured: list[dict[str, Any]] = []
+    monkeypatch.setattr(cli, "get_settings", lambda: make_settings())
+    monkeypatch.setattr(cli.vram, "check_comfyui_health", lambda **kw: None)
+    monkeypatch.setattr(cli.vram, "free_comfyui", lambda **kw: None)
+    monkeypatch.setattr(comfy, "default_client", lambda: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(
+        comfy, "render_clips", lambda *a, **kw: captured.append(kw) or []
+    )
+    cli.render(project, stage="clips", no_unload=True, no_qa=True, backend="minimax_h3")
+    assert len(captured) == 1
+    assert captured[0]["video_backend"] == "minimax_h3"
+
+
+# ---------------------------------------------------------------------------
+# 7. Web-reference search context: series over title (CLI + MCP)
+# ---------------------------------------------------------------------------
+
+
+def test_refs_cli_uses_the_series_context_when_available(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "proj"
+    project.mkdir()
+    data = make_manifest(anime_series="Hunter x Hunter 2011")
+    (project / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+    captured: dict[str, str] = {}
+
+    def fake_ensure(characters: Any, project_dir: Any, *, context: str = "") -> list:
+        captured["context"] = context
+        return []
+
+    monkeypatch.setattr(cli, "ensure_character_refs", fake_ensure)
+    cli.refs(project)
+    assert captured["context"] == "Hunter x Hunter 2011"
+
+
+def test_refs_cli_falls_back_to_the_title_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "manifest.json").write_text(json.dumps(make_manifest()), encoding="utf-8")
+    captured: dict[str, str] = {}
+
+    def fake_ensure(characters: Any, project_dir: Any, *, context: str = "") -> list:
+        captured["context"] = context
+        return []
+
+    monkeypatch.setattr(cli, "ensure_character_refs", fake_ensure)
+    cli.refs(project)
+    assert captured["context"] == "Test Reel"
+
+
+def test_mcp_render_episode_uses_the_series_context_for_refs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    projects = tmp_path / "projects"
+    project = projects / "ep1"
+    project.mkdir(parents=True)
+    data = make_manifest(
+        project_id="ep1",
+        characters=["Levi Ackerman"],
+        anime_series="Attack on Titan",
+    )
+    (project / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+    captured: dict[str, str] = {}
+
+    def fake_ensure(characters: Any, *args: Any, context: str = "") -> list:
+        captured["context"] = context
+        return []
+
+    monkeypatch.setattr(
+        mcp_server, "get_settings", lambda: make_settings(projects_dir=projects)
+    )
+    monkeypatch.setattr(vram, "check_comfyui_health", lambda **kw: None)
+    monkeypatch.setattr(vram, "unload_strata", lambda **kw: None)
+    monkeypatch.setattr(vram, "free_comfyui", lambda **kw: None)
+    monkeypatch.setattr(
+        comfy, "default_client", lambda: SimpleNamespace(close=lambda: None)
+    )
+    monkeypatch.setattr(mcp_server, "ensure_character_refs", fake_ensure)
+    monkeypatch.setattr(
+        vision, "reconcile_character_profiles", lambda project, manifest, **kw: {}
+    )
+    monkeypatch.setattr(comfy, "cast_characters", lambda *a, **kw: [])
+    monkeypatch.setattr(comfy, "render_images", lambda *a, **kw: [])
+    mcp_server.render_episode("ep1", stage="images", no_unload=True, auto_qa=False)
+    assert captured["context"] == "Attack on Titan"
+
+
+def test_mcp_cast_episode_uses_the_series_context_for_refs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    projects = tmp_path / "projects"
+    project = projects / "ep1"
+    project.mkdir(parents=True)
+    data = make_manifest(
+        project_id="ep1",
+        characters=["Levi Ackerman"],
+        anime_series="Attack on Titan",
+    )
+    (project / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+    captured: dict[str, str] = {}
+
+    def fake_ensure(characters: Any, *args: Any, context: str = "") -> list:
+        captured["context"] = context
+        return []
+
+    monkeypatch.setattr(
+        mcp_server, "get_settings", lambda: make_settings(projects_dir=projects)
+    )
+    monkeypatch.setattr(vram, "check_comfyui_health", lambda **kw: None)
+    monkeypatch.setattr(vram, "unload_strata", lambda **kw: None)
+    monkeypatch.setattr(vram, "free_comfyui", lambda **kw: None)
+    monkeypatch.setattr(
+        comfy, "default_client", lambda: SimpleNamespace(close=lambda: None)
+    )
+    monkeypatch.setattr(mcp_server, "ensure_character_refs", fake_ensure)
+    monkeypatch.setattr(
+        vision, "reconcile_character_profiles", lambda project, manifest, **kw: {}
+    )
+    monkeypatch.setattr(comfy, "cast_characters", lambda *a, **kw: [])
+    mcp_server.cast_episode("ep1", no_unload=True)
+    assert captured["context"] == "Attack on Titan"

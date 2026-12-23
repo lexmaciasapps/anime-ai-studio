@@ -489,10 +489,10 @@ def render_episode(
     frame) only: no 00_refs/*_real.png portraits are uploaded and a v2v
     project with empty 00_refs/ skips the auto-cast preflight.
     ``web_refs`` (default True) fetches web references for ALL characters
-    into 00_refs/ before the images stage (manifest title as search context;
-    existing references are never overwritten); set it False to cast from
-    whatever 00_refs/ already holds. Either way the Director's casting
-    sheets are reconciled against the references on disk before casting.
+    into 00_refs/ before the images stage (the series — or the title — as
+    search context; existing references are never overwritten); set it False
+    to cast from whatever 00_refs/ already holds. Either way the Director's
+    casting sheets are reconciled against the references on disk before casting.
     The summary gains ``qa_audit`` (per-keyframe verdicts) and ``qa_retry``
     (re-render outcomes) keys when the audit runs.
     """
@@ -534,7 +534,9 @@ def render_episode(
         if web_refs_active:
             summary["web_references"] = _asset_rows(
                 ensure_character_refs(
-                    manifest.characters, project_dir, context=manifest.title
+                    manifest.characters,
+                    project_dir,
+                    context=manifest.anime_series or manifest.title,
                 )
             )
         if manifest.characters and not v2v_frames_ready:
@@ -656,7 +658,7 @@ def cast_episode(
     Character-fidelity pipeline (the gorilla cast shipped because NOTHING
     ever fetched the official references): fetch missing web references for
     the cast first (ALL characters, or the single ``character`` when given;
-    manifest title as search context; existing references are never
+    the series — or the title — as search context; existing references are never
     overwritten), reconcile the Director's casting sheets against them, and
     only then cast: for every character, the references in ``00_refs/`` —
     settei sheet, numbered multi-angle photos or a plain portrait — are cast
@@ -679,7 +681,11 @@ def cast_episode(
         # Fetch first, reconcile second, cast third — the order the
         # levi_vs_beast run proved necessary.
         references = _asset_rows(
-            ensure_character_refs(targets, project_dir, context=manifest.title)
+            ensure_character_refs(
+                targets,
+                project_dir,
+                context=manifest.anime_series or manifest.title,
+            )
         )
         from studio.vision import reconcile_character_profiles
 

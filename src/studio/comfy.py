@@ -57,6 +57,8 @@ MMAUDIO_WORKFLOW = "mmaudio_api.json"
 WAN_VACE_WORKFLOW = "wan_vace_v2v_api.json"
 #: Wan 2.2 First-Last-Frame-to-Video workflow (start keyframe -> end keyframe).
 WAN_FLF2V_WORKFLOW = "wan22_flf2v_api.json"
+#: MiniMax H3 FL2VA workflow (keyframe -> clip with a NATIVE stereo audio track).
+MINIMAX_H3_WORKFLOW = "minimax_h3_fl2va_api.json"
 
 # Z-Image-Turbo native keyframe resolution (the spec pins environment shots to it).
 Z_IMAGE_WIDTH = 720
@@ -259,6 +261,12 @@ def flf2v_workflow_path() -> Path | None:
     return path if path.is_file() else None
 
 
+def minimax_h3_workflow_path() -> Path | None:
+    """Path to the MiniMax H3 FL2VA workflow JSON, or None when not installed."""
+    path = _workflow_dir() / MINIMAX_H3_WORKFLOW
+    return path if path.is_file() else None
+
+
 def find_nodes_by_class(workflow: dict[str, Any], class_type: str) -> list[str]:
     """Node ids whose ``class_type`` matches, in workflow order."""
     return [
@@ -289,6 +297,35 @@ def _link_target(value: Any) -> str | None:
     if isinstance(value, list) and len(value) == 2 and isinstance(value[0], str):
         return value[0]
     return None
+
+
+def _prune_unreachable_nodes(workflow: dict[str, Any]) -> dict[str, Any]:
+    """Drop every node no ``Save*`` node transitively consumes.
+
+    Patchers can orphan whole subgraphs: bypassing a ``ResolutionSelector``
+    with literal sizes leaves the selector (and any helper chain only it
+    referenced, e.g. the H3 workflow's scale/size pair) unreachable. Keeping
+    dead nodes only confuses ComfyUI logs and debugging, so the pruned graph
+    retains exactly the nodes on a path from an input to a save node.
+    """
+    roots = [
+        node_id
+        for node_id, node in workflow.items()
+        if isinstance(node, dict)
+        and str(node.get("class_type", "")).startswith("Save")
+    ]
+    reachable: set[str] = set()
+    stack = list(roots)
+    while stack:
+        node_id = stack.pop()
+        if node_id in reachable or node_id not in workflow:
+            continue
+        reachable.add(node_id)
+        for value in (workflow[node_id].get("inputs") or {}).values():
+            target = _link_target(value)
+            if target is not None:
+                stack.append(target)
+    return {node_id: node for node_id, node in workflow.items() if node_id in reachable}
 
 
 def _trace_to_class(
@@ -686,6 +723,100 @@ def patch_vace_workflow(
             patched[node_id]["inputs"]["strength_model"] = 0.0
             patched[node_id]["inputs"]["strength_clip"] = 0.0
     return patched
+
+
+def patch_minimax_h3_workflow(
+    workflow: dict[str, Any],
+    *,
+    image: str,
+    motion_prompt: str,
+    width: int,
+    height: int,
+    duration_sec: float,
+    seed: int,
+    hq: bool = False,
+    end_image: str | None = None,
+) -> dict[str, Any]:
+    """Patch the MiniMax H3 FL2VA workflow for one uploaded keyframe clip.
+
+    The workflow is a two-pass cascade: a base ``MiniMaxH3ImageToVideo`` pass
+    and a refine pass that re-denoises a latent-upscaled version. The
+    ``ResolutionSelector`` picks the size for the base pass and feeds the
+    refine upscale math; this patcher BYPASSES it: the base pass takes literal
+    width/height ints, the refine math chain is pinned to the same base size
+    with the upscale factor flattened to 1.0 (the refine pass runs at base
+    size), and the now-orphaned selector/helper nodes are pruned.
+
+    ``duration_sec`` pins the "Float (duration)" primitive (the workflow math
+    derives the frame count from it), ``seed`` pins the ``RandomNoise`` seed,
+    and ``hq`` flips the "Boolean (Turbo mode)" master switch: fast route =
+    8-step turbo LoRA, HQ route = 20 steps without the LoRA (mirrors the Wan
+    ``--hq`` contract).
+
+    ``end_image`` enables Auto-FLF2V: the single ``LoadImage`` is cloned and
+    the clone's output is wired as ``last_frame`` on BOTH i2v nodes, so the
+    clip interpolates from the first to the last frame. MiniMax H3 generates
+    NATIVE stereo audio in the same pass — there is no negative-prompt node
+    (the prompt is inline on the i2v nodes) and no separate audio sampler.
+    """
+    patched = copy.deepcopy(workflow)
+    i2v_nodes = find_nodes_by_class(patched, "MiniMaxH3ImageToVideo")
+    if len(i2v_nodes) != 2:
+        raise ValueError(
+            f"expected exactly 2 MiniMaxH3ImageToVideo nodes, found {len(i2v_nodes)}"
+        )
+    for node_id in i2v_nodes:
+        patched[node_id]["inputs"]["prompt"] = motion_prompt
+
+    # Size bypass: the base pass (its width link points at the ResolutionSelector)
+    # takes literal ints; the refine pass keeps its math link but the math is
+    # pinned to the base size, so the whole cascade renders at the requested size.
+    selector_ids = find_nodes_by_class(patched, "ResolutionSelector")
+    selector_id = selector_ids[0] if selector_ids else None
+    for node_id in i2v_nodes:
+        if selector_id is not None and _link_target(patched[node_id]["inputs"].get("width")) == selector_id:
+            patched[node_id]["inputs"]["width"] = int(width)
+            patched[node_id]["inputs"]["height"] = int(height)
+            continue
+        for key, size in (("width", width), ("height", height)):
+            math_id = _link_target(patched[node_id]["inputs"].get(key))
+            if math_id is not None and math_id in patched:
+                patched[math_id]["inputs"]["values.a"] = int(size)
+    factor_ids = find_nodes_by_title(patched, "Float (upscale factor)")
+    if len(factor_ids) == 1:
+        patched[factor_ids[0]]["inputs"]["value"] = 1.0
+
+    duration_ids = find_nodes_by_title(patched, "Float (duration)")
+    if len(duration_ids) != 1:
+        raise ValueError(
+            f"expected exactly one 'Float (duration)' node, found {len(duration_ids)}"
+        )
+    patched[duration_ids[0]]["inputs"]["value"] = float(duration_sec)
+
+    noise_id = _require_single(patched, "RandomNoise")
+    patched[noise_id]["inputs"]["noise_seed"] = int(seed)
+
+    turbo_ids = find_nodes_by_title(patched, "Boolean (Turbo mode)")
+    if len(turbo_ids) != 1:
+        raise ValueError(
+            f"expected exactly one 'Boolean (Turbo mode)' node, found {len(turbo_ids)}"
+        )
+    # Fast route keeps the 8-step turbo LoRA ON; HQ runs the full 20-step base.
+    patched[turbo_ids[0]]["inputs"]["value"] = not hq
+
+    # Keyframe wiring: the start image feeds the existing LoadImage; an end
+    # image clones it (Auto-FLF2V) and both i2v nodes take the clone as last_frame.
+    load_id = _require_single(patched, "LoadImage")
+    patched[load_id]["inputs"]["image"] = image
+    if end_image is not None:
+        clone_id = _next_clone_id(patched)
+        clone = copy.deepcopy(patched[load_id])
+        clone["inputs"]["image"] = end_image
+        patched[clone_id] = clone
+        for node_id in i2v_nodes:
+            patched[node_id]["inputs"]["last_frame"] = [clone_id, 0]
+
+    return _prune_unreachable_nodes(patched)
 
 
 def patch_ace_step_workflow(
@@ -2452,6 +2583,79 @@ def _render_one_clip_flf2v(
     return download_view(client, base_url, items[0], dest), seed
 
 
+def _h3_clip_prompt(scene: Scene) -> str:
+    """The MiniMax H3 clip prompt: visual direction + native-audio clause.
+
+    H3 renders the clip's stereo audio track in the SAME pass as the video,
+    so the scene's ``sfx_cue`` rides the same prompt as an ``Audio: ...``
+    clause (there is no separate foley model to feed). The visual part
+    prefers ``motion_prompt`` and falls back to ``image_prompt`` when the
+    motion field is empty/whitespace; a scene with NEITHER fails loudly —
+    the ValueError is caught per-scene by ``_RENDER_ERRORS`` as "failed".
+    """
+    visual = (scene.motion_prompt or "").strip() or (scene.image_prompt or "").strip()
+    if not visual:
+        raise ValueError(
+            f"scene {scene.scene_id} has neither motion_prompt nor image_prompt "
+            "— MiniMax H3 needs a visual direction to animate"
+        )
+    sfx = (scene.sfx_cue or "").strip()
+    if not sfx:
+        return visual
+    if not visual.endswith("."):
+        visual += "."
+    return f"{visual} Audio: {sfx.rstrip('.')}."
+
+
+def _render_one_clip_h3(
+    project_dir: Path,
+    scene: Scene,
+    keyframe: Path,
+    end_image: Path | None,
+    settings: Settings,
+    client: httpx.Client,
+    width: int,
+    height: int,
+    hq: bool = False,
+) -> tuple[Path, int]:
+    """One MiniMax H3 FL2VA clip: keyframe (+ optional end frame) -> mp4.
+
+    Mirrors :func:`_render_one_clip` but queues ``minimax_h3_fl2va_api.json``:
+    the keyframe uploads into the single ``LoadImage`` (an ``end_image``
+    clones it as ``last_frame`` on both i2v nodes — Auto-FLF2V) and the
+    rendered mp4 carries the NATIVE stereo audio track H3 generates with the
+    video (extracted as foley by :func:`_extract_clip_foley`).
+    """
+    base_url = settings.comfyui_url
+    client_id = uuid.uuid4().hex
+    seed = scene.seed
+    if seed is None:
+        seed = _new_seed()
+        scene.seed = seed
+    uploaded = upload_image(client, base_url, keyframe)
+    uploaded_end = (
+        upload_image(client, base_url, end_image) if end_image is not None else None
+    )
+    workflow = patch_minimax_h3_workflow(
+        load_workflow(MINIMAX_H3_WORKFLOW),
+        image=uploaded,
+        motion_prompt=_h3_clip_prompt(scene),
+        width=width,
+        height=height,
+        duration_sec=scene.duration_sec,
+        seed=seed,
+        hq=hq,
+        end_image=uploaded_end,
+    )
+    prompt_id = queue_prompt(client, base_url, workflow, client_id)
+    entry = wait_for_completion(client, base_url, prompt_id, client_id=client_id)
+    items = extract_output_items(entry)
+    if not items:
+        raise RuntimeError("ComfyUI returned no output for the MiniMax H3 prompt")
+    dest = project_dir / "02_clips" / scene_asset_filename(scene.scene_id, "mp4")
+    return download_view(client, base_url, items[0], dest), seed
+
+
 def _resolve_clip_size(
     manifest: ProjectManifest,
     width: int | None,
@@ -2485,6 +2689,7 @@ def render_clips(
     height: int | None = None,
     hq: bool = False,
     use_vace: bool = False,
+    video_backend: str = "auto",
 ) -> list[SceneRenderResult]:
     """Render Wan 2.2 I2V clips for scenes that already have a keyframe.
 
@@ -2494,6 +2699,14 @@ def render_clips(
     ``height`` default to the manifest's aspect ratio (576x1024 or 1024x576;
     720x1280 or 1280x720 with ``hq=True``). ``manifest.json`` is persisted
     immediately after each clip.
+
+    Video backend (``video_backend``): ``"auto"`` (default) renders through
+    MiniMax H3 FL2VA when ``minimax_h3_fl2va_api.json`` is installed — H3
+    generates the clip's NATIVE stereo audio track (extracted into the foley
+    slot, replacing the MMAudio pass) and supports I2V, Auto-FLF2V (``last_frame``)
+    and ``--hq`` from the single workflow; ``"wan"`` pins the Wan 2.2 routes;
+    an explicit ``"minimax_h3"`` without the JSON warns and falls back to Wan.
+    While the H3 route is active the Wan VACE/FLF2V routes are disabled.
 
     Wan 2.2 I2V (keyframe -> clip via ``wan22_i2v_api.json``) is the safe
     DEFAULT route everywhere, ``v2v_mode`` projects included: the VACE depth
@@ -2512,6 +2725,21 @@ def render_clips(
     freely; this route only applies when the VACE route is not active.
     """
     settings = settings or get_settings()
+    if video_backend not in ("auto", "wan", "minimax_h3"):
+        raise ValueError(
+            f"unknown video_backend {video_backend!r}: "
+            "expected 'auto', 'wan' or 'minimax_h3'"
+        )
+    # Backend resolution: "auto" prefers MiniMax H3 when its workflow JSON is
+    # installed; an explicit "minimax_h3" without the JSON warns and degrades
+    # to Wan instead of failing the whole render.
+    h3_installed = minimax_h3_workflow_path() is not None
+    if video_backend == "minimax_h3" and not h3_installed:
+        warnings.warn(
+            f"MiniMax H3 workflow not installed ({MINIMAX_H3_WORKFLOW}); "
+            "falling back to the Wan 2.2 routes"
+        )
+    route_h3 = h3_installed and video_backend != "wan"
     selected = {
         candidate.scene_id
         for candidate in select_scenes(
@@ -2524,9 +2752,12 @@ def render_clips(
     # workflow is installed, scenes whose source segment is on disk animate
     # through Wan VACE (source segment + keyframe); everything else keeps the
     # I2V route. Scenes with an end keyframe instead take the First-Last-Frame
-    # route when the VACE route is not active.
-    route_vace = use_vace and manifest.v2v_mode and vace_workflow_path() is not None
-    route_flf2v = flf2v_workflow_path() is not None
+    # route when the VACE route is not active. The MiniMax H3 backend replaces
+    # both Wan routes when active.
+    route_vace = (
+        use_vace and manifest.v2v_mode and vace_workflow_path() is not None and not route_h3
+    )
+    route_flf2v = flf2v_workflow_path() is not None and not route_h3
     vace_width, vace_height = _resolve_vace_clip_size(manifest, width, height, hq)
     owns_client = client is None
     client = client or default_client()
@@ -2577,6 +2808,42 @@ def render_clips(
                         target.scene_id,
                         "skipped",
                         detail="no keyframe on disk — render images first",
+                    )
+                )
+                continue
+            if route_h3:
+                # MiniMax H3 FL2VA: the keyframe (plus any on-disk end frame as
+                # last_frame — Auto-FLF2V) drives the two-pass cascade; the mp4
+                # carries the NATIVE stereo audio track that becomes the scene's
+                # foley bed (MMAudio is not needed for H3 clips).
+                end_image = _resolve_end_image(project_dir, target)
+                try:
+                    path, seed = _render_one_clip_h3(
+                        project_dir,
+                        target,
+                        keyframe,
+                        end_image,
+                        settings,
+                        client,
+                        clip_width,
+                        clip_height,
+                        hq,
+                    )
+                except _RENDER_ERRORS as exc:
+                    results.append(
+                        SceneRenderResult(target.scene_id, "failed", detail=str(exc))
+                    )
+                    continue
+                _extract_clip_foley(project_dir, target, path)
+                target.clip_status = "rendered"
+                target.clip_path = f"02_clips/{path.name}"
+                persist_manifest(project_dir, manifest)
+                results.append(
+                    SceneRenderResult(
+                        target.scene_id,
+                        "rendered",
+                        path=path,
+                        detail=f"seed {seed} (minimax h3)",
                     )
                 )
                 continue
@@ -2704,6 +2971,48 @@ def render_music(
 def foley_asset_filename(scene_id: int, extension: str) -> str:
     """Zero-padded foley name: ``foley_asset_filename(3, "mp3")`` -> ``scene_03_foley.mp3``."""
     return f"scene_{scene_id:02d}_foley.{extension}"
+
+
+def _extract_clip_foley(project_dir: Path, scene: Scene, clip: Path) -> Path | None:
+    """Extract a MiniMax H3 clip's NATIVE audio track into the foley slot.
+
+    H3 renders the stereo audio (ambience, SFX, texture) in the same pass as
+    the video, so the clip mp4 already IS its own foley bed: ffmpeg demuxes
+    it to ``03_audio/scene_XX_foley.wav`` (44.1 kHz stereo PCM — the same
+    format :func:`render_foley` produces) and stamps ``foley_path`` /
+    ``foley_status`` so the assembly picks it up unchanged. Fail-soft: a clip
+    without a decodable audio track (or a broken ffmpeg) warns and leaves the
+    scene's foley fields untouched — the assembly then runs without a bed
+    instead of failing the whole reel.
+    """
+    name = foley_asset_filename(scene.scene_id, "wav")
+    dest = project_dir / FOLEY_SUBDIR / name
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(clip),
+        "-vn",
+        "-acodec",
+        "pcm_s16le",
+        "-ar",
+        "44100",
+        "-ac",
+        "2",
+        str(dest),
+    ]
+    try:
+        subprocess.run(cmd, check=True, capture_output=True)
+    except (subprocess.CalledProcessError, OSError) as exc:
+        warnings.warn(
+            f"scene {scene.scene_id:02d}: could not extract the MiniMax H3 "
+            f"native audio track ({exc}); continuing without a foley bed"
+        )
+        return None
+    scene.foley_path = f"{FOLEY_SUBDIR}/{name}"
+    scene.foley_status = "rendered"
+    return dest
 
 
 def _resolve_clip(project_dir: Path, scene: Scene) -> Path | None:
