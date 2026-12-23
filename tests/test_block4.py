@@ -557,13 +557,15 @@ def test_mcp_render_episode_skips_refs_cast_when_v2v_frames_ready(
     assert summary["casting"][0]["status"] == "skipped"
 
 
-def test_mcp_render_episode_skips_refs_for_profiled_characters(
+def test_mcp_render_episode_fetches_refs_for_profiled_cast_by_default(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Live-Action Actor-First (MCP parity): a non-v2v project whose ENTIRE
-    cast carries a Director profile never triggers the anime-refs download —
-    Z-Image-Turbo casts each actor from its text sheet. Cast still runs."""
-    from studio import comfy, mcp_server, vram
+    """Character fidelity (MCP parity): web refs are ON by default — a fully
+    profiled cast STILL gets its official references fetched first (casting
+    from the text sheet alone once shipped a gorilla), reconciled, then
+    cast. ``web_refs=False`` opts out of the fetch; reconcile + cast still
+    run."""
+    from studio import comfy, mcp_server, vision, vram
 
     projects = tmp_path / "projects"
     project = projects / "ep1"
@@ -589,6 +591,7 @@ def test_mcp_render_episode_skips_refs_for_profiled_characters(
         "ensure_character_refs",
         lambda chars, *a, **kw: seen.append(list(chars)) or [],
     )
+    monkeypatch.setattr(vision, "reconcile_character_profiles", lambda *a, **kw: {})
     calls: list[str] = []
     monkeypatch.setattr(
         comfy, "cast_characters", lambda *a, **kw: calls.append("cast") or []
@@ -598,7 +601,14 @@ def test_mcp_render_episode_skips_refs_for_profiled_characters(
     )
 
     mcp_server.render_episode("ep1", stage="images")
-    # No anime refs for a fully profiled cast; the Z-Image cast still runs.
+    # Default: the profiled cast STILL gets its official refs fetched.
+    assert seen == [["Nefer Pitou"]]
+    assert calls == ["cast", "images"]
+
+    # web_refs=False: no fetch at all; reconcile + cast + images still run.
+    seen.clear()
+    calls.clear()
+    mcp_server.render_episode("ep1", stage="images", web_refs=False)
     assert seen == []
     assert calls == ["cast", "images"]
 

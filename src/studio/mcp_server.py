@@ -472,7 +472,7 @@ def render_episode(
     use_vace: bool = False,
     auto_qa: bool = True,
     no_refs: bool = False,
-    web_refs: bool = False,
+    web_refs: bool = True,
 ) -> dict:
     """Render keyframes and clips through ComfyUI (stage: all|images|clips).
 
@@ -488,9 +488,11 @@ def render_episode(
     runs skip it. ``no_refs`` renders keyframes from picture 1 (the source
     frame) only: no 00_refs/*_real.png portraits are uploaded and a v2v
     project with empty 00_refs/ skips the auto-cast preflight.
-    ``web_refs`` fetches web references for ALL characters into 00_refs/
-    before the images stage (manifest title as search context; existing
-    references are never overwritten).
+    ``web_refs`` (default True) fetches web references for ALL characters
+    into 00_refs/ before the images stage (manifest title as search context;
+    existing references are never overwritten); set it False to cast from
+    whatever 00_refs/ already holds. Either way the Director's casting
+    sheets are reconciled against the references on disk before casting.
     The summary gains ``qa_audit`` (per-keyframe verdicts) and ``qa_retry``
     (re-render outcomes) keys when the audit runs.
     """
@@ -508,43 +510,50 @@ def render_episode(
     summary: dict[str, list[dict]] = {}
     client = comfy.default_client()
     try:
-        # --web-refs (mirrors the CLI guard): fetch references for ALL
-        # characters BEFORE casting so the fresh portraits actually reach
-        # cast_characters.
-        web_refs_active = web_refs and stage in ("all", "images")
+        # Bloque 7 (mirrors the CLI guard): a healthy v2v project is driven
+        # by the source video — computed BEFORE the fetch so the default
+        # web-refs fetch never runs for it (never auto-download anime refs
+        # behind the user's back). Existing portraits in 00_refs/ join
+        # keyframes as picture 2/3; an EMPTY 00_refs/ auto-casts each
+        # character from its own source frames (no_refs opts out entirely).
+        v2v_frames_ready = manifest.v2v_mode and all(
+            scene.source_frame_path
+            and (project_dir / scene.source_frame_path).is_file()
+            for scene in manifest.scenes
+        )
+        # Web refs ON by default (character-fidelity fix, mirrors the CLI):
+        # fetch references for ALL characters — profiled or not — BEFORE
+        # casting, so the official references reach BOTH the casting-sheet
+        # reconciliation and cast_characters.
+        web_refs_active = (
+            web_refs
+            and not v2v_frames_ready
+            and stage in ("all", "images")
+            and bool(manifest.characters)
+        )
         if web_refs_active:
             summary["web_references"] = _asset_rows(
                 ensure_character_refs(
                     manifest.characters, project_dir, context=manifest.title
                 )
             )
-        # Bloque 7 (mirrors the CLI guard): a healthy v2v project is driven
-        # by the source video — never auto-download anime refs behind the
-        # user's back. Existing portraits in 00_refs/ join keyframes as
-        # picture 2/3; an EMPTY 00_refs/ auto-casts each character from its
-        # own source frames (no_refs opts out entirely).
-        v2v_frames_ready = manifest.v2v_mode and all(
-            scene.source_frame_path
-            and (project_dir / scene.source_frame_path).is_file()
-            for scene in manifest.scenes
-        )
         if manifest.characters and not v2v_frames_ready:
-            # Live-Action Actor-First default (mirrors the CLI guard):
-            # characters WITH a Director profile sheet are cast from TEXT
-            # ONLY — cast_characters renders their Z-Image-Turbo studio
-            # headshot — so the anime-reference web search targets the
-            # profileless characters only.
-            profileless = [
-                name
-                for name in manifest.characters
-                if not manifest.character_profiles.get(slugify_name(name))
+            # Character fidelity (mirrors the CLI): reconcile the Director's
+            # casting sheets against the official references on disk BEFORE
+            # casting — a wiki-memory sheet must never reach the portrait
+            # prompt when the reference image says otherwise. Fail-open.
+            from studio.vision import reconcile_character_profiles
+
+            reconcile_report = reconcile_character_profiles(
+                project_dir, manifest, settings=settings
+            )
+            corrected = [
+                {"label": slug, "status": "corrected"}
+                for slug, row in reconcile_report.items()
+                if row["discrepancy"] == "true"
             ]
-            # web_refs already fetched references for EVERY character —
-            # skip the duplicate profileless subset fetch.
-            if profileless and not web_refs_active:
-                summary["references"] = _asset_rows(
-                    ensure_character_refs(profileless, project_dir)
-                )
+            if corrected:
+                summary["reconciled_profiles"] = corrected
             summary["casting"] = _asset_rows(
                 comfy.cast_characters(
                     project_dir,
@@ -644,15 +653,19 @@ def cast_episode(
 ) -> dict:
     """Turn the project's 00_refs/ references into live-action portraits.
 
-    Mirrors ``studio cast``: for every character in the manifest cast (or the
-    single ``character`` when given), the references in ``00_refs/`` — settei
-    sheet, numbered multi-angle photos or a plain portrait — are cast into an
-    ultra-photorealistic ``00_refs/<slug>_real.png`` via Qwen Edit. In v2v
-    projects with an empty ``00_refs/`` the casting route crops each character
-    from its own source frames, so keyframes get real portraits instead of
-    hallucinated faces. ``force`` re-casts even when a portrait already
-    exists. Requires ComfyUI to be running; frees Strata from VRAM first
-    unless ``no_unload`` is set and frees ComfyUI afterwards.
+    Character-fidelity pipeline (the gorilla cast shipped because NOTHING
+    ever fetched the official references): fetch missing web references for
+    the cast first (ALL characters, or the single ``character`` when given;
+    manifest title as search context; existing references are never
+    overwritten), reconcile the Director's casting sheets against them, and
+    only then cast: for every character, the references in ``00_refs/`` —
+    settei sheet, numbered multi-angle photos or a plain portrait — are cast
+    into an ultra-photorealistic ``00_refs/<slug>_real.png`` via Qwen Edit.
+    In v2v projects with an empty ``00_refs/`` the casting route crops each
+    character from its own source frames, so keyframes get real portraits
+    instead of hallucinated faces. ``force`` re-casts even when a portrait
+    already exists. Requires ComfyUI to be running; frees Strata from VRAM
+    first unless ``no_unload`` is set and frees ComfyUI afterwards.
     """
     project_dir = _resolve_project_dir(project)
     manifest = load_manifest(project_dir)
@@ -660,11 +673,22 @@ def cast_episode(
     vram.check_comfyui_health(settings=settings)
     if not no_unload:
         vram.unload_strata(settings=settings)
+    targets = [character] if character else manifest.characters
+    references: list[dict] = []
+    if targets:
+        # Fetch first, reconcile second, cast third — the order the
+        # levi_vs_beast run proved necessary.
+        references = _asset_rows(
+            ensure_character_refs(targets, project_dir, context=manifest.title)
+        )
+        from studio.vision import reconcile_character_profiles
+
+        reconcile_character_profiles(project_dir, manifest, settings=settings)
     client = comfy.default_client()
     try:
         results = comfy.cast_characters(
             project_dir,
-            [character] if character else manifest.characters,
+            targets,
             settings=settings,
             client=client,
             force=force,
@@ -677,6 +701,7 @@ def cast_episode(
         vram.free_comfyui(settings=settings)
     return {
         "project_id": manifest.project_id,
+        "references": references,
         "casting": _asset_rows(results),
     }
 

@@ -1013,8 +1013,15 @@ def test_plan_to_manifest_stamps_cinematic_look() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_render_cli_web_refs_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    project_dir = write_project(tmp_path, manifest_dict(), name="cli_render_proj")
+def test_render_cli_web_refs_default_on_and_no_web_refs_opt_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Web refs are ON by default: refs for ALL characters are fetched
+    before the images stage; --no-web-refs opts out of ALL fetching (the
+    reconcile + cast and the images stage still run)."""
+    project_dir = write_project(
+        tmp_path, manifest_dict(characters=["Pitou"]), name="cli_render_proj"
+    )
     web_ref_calls: list[Any] = []
     image_calls: list[Any] = []
 
@@ -1026,6 +1033,8 @@ def test_render_cli_web_refs_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         image_calls.append((project, kwargs))
         return []
 
+    from studio import vision
+
     monkeypatch.setattr(cli, "get_settings", lambda: make_settings())
     monkeypatch.setattr(cli, "_comfy_preflight", lambda settings: None)
     monkeypatch.setattr(
@@ -1033,24 +1042,27 @@ def test_render_cli_web_refs_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     )
     monkeypatch.setattr(cli, "ensure_character_refs", fake_ensure_refs)
     monkeypatch.setattr(comfy, "render_images", fake_render_images)
+    monkeypatch.setattr(comfy, "cast_characters", lambda *a, **k: [])
+    monkeypatch.setattr(vision, "reconcile_character_profiles", lambda *a, **k: {})
     monkeypatch.setattr(cli.vram, "free_comfyui", lambda **kwargs: None)
 
     runner = CliRunner()
+    # Default: the fetch runs for ALL characters before the images stage.
     result = runner.invoke(
         cli.app,
-        ["render", str(project_dir), "--stage", "images", "--no-unload", "--no-qa",
-         "--web-refs"],
+        ["render", str(project_dir), "--stage", "images", "--no-unload", "--no-qa"],
     )
     assert result.exit_code == 0, result.output
-    assert web_ref_calls == [([], project_dir, "Cinema Look Test Reel")]
+    assert web_ref_calls == [(["Pitou"], project_dir, "Cinema Look Test Reel")]
     assert len(image_calls) == 1
 
-    # Without the flag the refs fetch never runs.
+    # --no-web-refs: the fetch never runs; reconcile + cast + images still do.
     web_ref_calls.clear()
     image_calls.clear()
     result = runner.invoke(
         cli.app,
-        ["render", str(project_dir), "--stage", "images", "--no-unload", "--no-qa"],
+        ["render", str(project_dir), "--stage", "images", "--no-unload", "--no-qa",
+         "--no-web-refs"],
     )
     assert result.exit_code == 0, result.output
     assert web_ref_calls == []
@@ -1239,8 +1251,9 @@ def _plan_segments(count: int = 8) -> list[dict]:
 def test_render_cli_web_refs_runs_before_casting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """--web-refs fetches refs for ALL characters first, then casts; the
-    profileless subset is never re-fetched (web refs already cover it)."""
+    """Web refs are ON by default: refs for ALL characters are fetched
+    first, the casting sheets are reconciled, then the cast runs; the
+    profileless-subset fetch is gone. --no-web-refs skips the fetch only."""
     project_dir = write_project(
         tmp_path, manifest_dict(characters=["Pitou"]), name="cli_webrefs_order"
     )
@@ -1250,9 +1263,15 @@ def test_render_cli_web_refs_runs_before_casting(
         calls.append(("ensure", list(characters), context))
         return []
 
+    def fake_reconcile(project, manifest, **kwargs):
+        calls.append(("reconcile",))
+        return {}
+
     def fake_cast(project, characters, **kwargs):
         calls.append(("cast", list(characters)))
         return []
+
+    from studio import vision
 
     monkeypatch.setattr(cli, "get_settings", lambda: make_settings())
     monkeypatch.setattr(cli, "_comfy_preflight", lambda settings: None)
@@ -1260,6 +1279,7 @@ def test_render_cli_web_refs_runs_before_casting(
         comfy, "default_client", lambda: SimpleNamespace(close=lambda: None)
     )
     monkeypatch.setattr(cli, "ensure_character_refs", fake_ensure)
+    monkeypatch.setattr(vision, "reconcile_character_profiles", fake_reconcile)
     monkeypatch.setattr(comfy, "cast_characters", fake_cast)
     monkeypatch.setattr(comfy, "render_images", lambda *a, **k: [])
     monkeypatch.setattr(cli.vram, "free_comfyui", lambda **kw: None)
@@ -1268,15 +1288,26 @@ def test_render_cli_web_refs_runs_before_casting(
     result = runner.invoke(
         cli.app,
         ["render", str(project_dir), "--stage", "images", "--no-unload",
-         "--no-qa", "--web-refs"],
+         "--no-qa"],
     )
     assert result.exit_code == 0, result.output
-    # ONE ensure (all characters, title context) BEFORE the cast; no
-    # duplicate profileless fetch afterwards.
+    # ONE ensure (all characters, title context) -> reconcile -> cast: the
+    # profileless-subset fetch is gone (web refs cover EVERY character).
     assert calls == [
         ("ensure", ["Pitou"], "Cinema Look Test Reel"),
+        ("reconcile",),
         ("cast", ["Pitou"]),
     ]
+
+    # --no-web-refs: no fetch at all, but reconcile + cast still run.
+    calls.clear()
+    result = runner.invoke(
+        cli.app,
+        ["render", str(project_dir), "--stage", "images", "--no-unload",
+         "--no-qa", "--no-web-refs"],
+    )
+    assert result.exit_code == 0, result.output
+    assert calls == [("reconcile",), ("cast", ["Pitou"])]
 
 
 def test_mcp_render_episode_web_refs_runs_before_casting(

@@ -397,6 +397,18 @@ object.
   35mm shot: "picture 1" is the first listed character's cast portrait,
   "picture 2" the second and "picture 3" the third — then describe the
   scene, framing and action around those actors (never invent extra faces).
+- PICTURE NUMBERS ARE LOCAL TO THE SHOT: "picture 1/2/3" inside an
+  image_prompt refers ONLY to that shot's own character_refs, in the order
+  listed — NEVER the global cast index (a single-character shot has only
+  "picture 1", even when that character is #3 of the global cast).
+- SCALE REALISM: a ~1.7 m human and a >5 m giant/titan NEVER share one
+  shot's character_refs — split them via shot/counter-shot sequencing, with
+  one character per scene; the same rule applies to two humans locked in
+  grips or carrying mouth-held weapons (split into separate shots).
+- LITERAL GEAR ONLY: describe weapons exactly as the wrist devices draw
+  them — "two long steel blades extending from the wrist devices" — never
+  metaphors like "spinning disc", "steel disc", "vortex ring" or "blades
+  wrapped around the arm", and never "bare ankle" next to boots.
 - Every shot declares its `shot_type` (face_portrait / medium / wide /
   back_view / silhouette / macro_detail / environment), its `has_clear_face`
   (false for faceless shadow specters, backs of heads, torso-only shots) and
@@ -1077,6 +1089,42 @@ def plan_from_video_gemini(
     return plan
 
 
+#: "Picture N" mentions inside a generated prompt (case-insensitive, the
+#: number captured as group 1).
+_PICTURE_REF_RE = re.compile(r"\bpicture\s+(\d+)\b", re.IGNORECASE)
+
+
+def _reindex_picture_refs(
+    prompt: str, global_chars: list[str], scene_refs: list[str]
+) -> str:
+    """Remap global-cast ``"Picture N"`` indices to scene-local picture numbers.
+
+    Gemini sometimes writes ``"Picture 3"`` using the index from the GLOBAL
+    cast list (``manifest.characters``) even when the shot carries a single
+    reference — but the renderer uploads ONLY the shot's ``character_refs``
+    as picture 1..N, so a global index feeds Qwen Edit an unrelated portrait
+    (the levi_vs_beast gorilla hallucination). Every ``"Picture N"`` is
+    mapped through the global cast name to its position in THIS shot's refs
+    in a SINGLE pass, so index swaps (1->2 AND 2->1) never double-apply.
+    Unresolvable mentions (unknown name or out of range) are left untouched;
+    an empty prompt or empty ``scene_refs`` is a no-op.
+    """
+    if not prompt or not scene_refs:
+        return prompt
+    local_by_global: dict[int, int] = {}
+    for global_index, name in enumerate(global_chars, start=1):
+        for local_index, scene_name in enumerate(scene_refs, start=1):
+            if slugify_name(name) == slugify_name(scene_name):
+                local_by_global[global_index] = local_index
+                break
+
+    def _swap(match: re.Match[str]) -> str:
+        local_index = local_by_global.get(int(match.group(1)))
+        return match.group(0) if local_index is None else f"Picture {local_index}"
+
+    return _PICTURE_REF_RE.sub(_swap, prompt)
+
+
 def _with_color_atmosphere(image_prompt: str, color_atmosphere: str) -> str:
     """Append the global color-atmosphere clause to a generated prompt.
 
@@ -1146,16 +1194,24 @@ def plan_to_manifest(
     atmosphere = color_atmosphere.strip() or plan.color_atmosphere.strip()
     stamped: list[dict[str, Any]] = []
     for index, (scene, segment) in enumerate(zip(plan.scenes, segments), start=1):
+        # Scene-local picture indices: the Gemini plan may have written the
+        # GLOBAL cast index ("Picture 3" for the #3 global character); the
+        # renderer uploads only this shot's character_refs as picture 1..N,
+        # so both prompts are remapped BEFORE the atmosphere clause rides.
+        image_prompt = _reindex_picture_refs(
+            scene.image_prompt, plan.characters, scene.character_refs
+        )
+        end_image_prompt = _reindex_picture_refs(
+            scene.end_image_prompt, plan.characters, scene.character_refs
+        )
         stamped.append(
             {
                 "scene_id": index,
                 "duration_sec": float(segment["duration_sec"]),
                 "narration_text": scene.narration_text,
                 "subtitle_text": scene.subtitle_text,
-                "image_prompt": _with_color_atmosphere(
-                    scene.image_prompt, atmosphere
-                ),
-                "end_image_prompt": scene.end_image_prompt,
+                "image_prompt": _with_color_atmosphere(image_prompt, atmosphere),
+                "end_image_prompt": end_image_prompt,
                 "black_lead_sec": scene.black_lead_sec,
                 "fade_in_sec": scene.fade_in_sec,
                 "negative_prompt": scene.negative_prompt,

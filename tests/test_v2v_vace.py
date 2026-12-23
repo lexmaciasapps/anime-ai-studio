@@ -3365,13 +3365,17 @@ def test_cli_render_non_v2v_keeps_refs_and_cast_preflight(
     assert calls == {"refs": 1, "cast": 1, "images": 1}
 
 
-def test_cli_render_actor_first_skips_anime_refs_for_profiled_characters(
+def test_cli_render_fetches_refs_for_profiled_cast_by_default(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Live-Action Actor-First default: a non-v2v project whose ENTIRE cast
-    carries a Director profile never downloads anime references — every actor
-    is cast from its text sheet (Z-Image-Turbo portrait). Cast still runs."""
+    """Character fidelity: web refs are ON by default — a non-v2v project
+    whose ENTIRE cast carries a Director profile STILL gets its official
+    references fetched first (casting from the text sheet alone once shipped
+    a gorilla), the casting sheets are reconciled, then the actors are cast.
+    --no-web-refs opts out of the fetch only."""
     from typer.testing import CliRunner
+
+    from studio import vision
 
     projects = tmp_path / "projects"
     project = projects / "actor_first"
@@ -3386,19 +3390,51 @@ def test_cli_render_actor_first_skips_anime_refs_for_profiled_characters(
     (project / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
     calls = {"refs": 0, "cast": 0, "images": 0}
     _render_cli_mocks(monkeypatch, projects, calls)
+    seen: list[list[str]] = []
+    reconciled = {"count": 0}
+
+    def fake_refs(characters: list[str], *args: Any, **kwargs: Any) -> list[Any]:
+        seen.append(list(characters))
+        calls["refs"] += 1
+        return []
+
+    def fake_reconcile(*args: Any, **kwargs: Any) -> dict:
+        reconciled["count"] += 1
+        return {}
+
+    monkeypatch.setattr(cli, "ensure_character_refs", fake_refs)
+    monkeypatch.setattr(vision, "reconcile_character_profiles", fake_reconcile)
     result = CliRunner().invoke(
         cli.app, ["render", str(project), "--stage", "images", "--no-unload"]
     )
     assert result.exit_code == 0, result.output
-    assert calls == {"refs": 0, "cast": 1, "images": 1}
+    # Default: EVERY character (profiled included) is fetched first, then
+    # reconciled, then cast.
+    assert seen == [["Nefer Pitou"]]
+    assert reconciled["count"] == 1
+    assert calls == {"refs": 1, "cast": 1, "images": 1}
+
+    # --no-web-refs: no fetch at all, but reconcile + cast + images still do.
+    seen.clear()
+    result = CliRunner().invoke(
+        cli.app,
+        ["render", str(project), "--stage", "images", "--no-unload", "--no-web-refs"],
+    )
+    assert result.exit_code == 0, result.output
+    assert seen == []
+    assert reconciled["count"] == 2
+    assert calls == {"refs": 1, "cast": 2, "images": 2}
 
 
-def test_cli_render_actor_first_mixed_cast_refs_only_profileless(
+def test_cli_render_mixed_cast_fetches_refs_for_all_characters(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Mixed cast: the anime-refs download runs ONLY for characters without a
-    profile sheet; profiled actors never touch the web reference search."""
+    """Mixed cast: web refs are ON by default — ONE fetch covers EVERY
+    character (profiled or not). The profileless-subset fetch is gone, so
+    the official references reach both the reconciliation and the cast."""
     from typer.testing import CliRunner
+
+    from studio import vision
 
     projects = tmp_path / "projects"
     project = projects / "mixed_cast"
@@ -3413,18 +3449,26 @@ def test_cli_render_actor_first_mixed_cast_refs_only_profileless(
     calls = {"refs": 0, "cast": 0, "images": 0}
     _render_cli_mocks(monkeypatch, projects, calls)
     seen: list[list[str]] = []
+    reconciled = {"count": 0}
 
     def fake_refs(characters: list[str], *args: Any, **kwargs: Any) -> list[Any]:
         seen.append(list(characters))
         calls["refs"] += 1
         return []
 
+    def fake_reconcile(*args: Any, **kwargs: Any) -> dict:
+        reconciled["count"] += 1
+        return {}
+
     monkeypatch.setattr(cli, "ensure_character_refs", fake_refs)
+    monkeypatch.setattr(vision, "reconcile_character_profiles", fake_reconcile)
     result = CliRunner().invoke(
         cli.app, ["render", str(project), "--stage", "images", "--no-unload"]
     )
     assert result.exit_code == 0, result.output
-    assert seen == [["Ryomen Sukuna"]]
+    # ONE fetch for the WHOLE cast — the profileless-subset fetch is gone.
+    assert seen == [["Ryomen Sukuna", "Nefer Pitou"]]
+    assert reconciled["count"] == 1
     assert calls == {"refs": 1, "cast": 1, "images": 1}
 
 
@@ -4283,6 +4327,12 @@ def _wire_mcp_render(monkeypatch: pytest.MonkeyPatch, projects: Path) -> dict[st
     )
     monkeypatch.setattr(
         comfy, "default_client", lambda: SimpleNamespace(close=lambda: None)
+    )
+    # cast_episode fetches missing web refs before casting (character-fidelity
+    # pipeline); the v2v render projects never reach it, but wire it anyway so
+    # no test can ever hit the network.
+    monkeypatch.setattr(
+        mcp_server, "ensure_character_refs", lambda characters, *a, **kw: []
     )
 
     def fake_cast(project_dir: Path, characters: list[str], **kwargs: Any) -> list[Any]:

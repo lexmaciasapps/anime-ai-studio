@@ -219,6 +219,15 @@ TRAILER_STYLE_RULES = """\
   abstract words like "epic" or "intense" alone.
 - Narrated scenes keep the NO LIP MOVEMENT rule unless the character is visibly
   shouting the line.
+- Decide the cinematic grade ON PURPOSE: pick "amber_epic" or "cold_noir" to
+  match the trailer's emotional arc — a trailer should rarely sit on "none".
+- Write ONE coherent global color_atmosphere clause (a single lighting and
+  palette sentence reused across every scene) instead of per-scene drift.
+- Give the climax reveal `black_lead_sec: 0.8` so the payoff lands in
+  darkness before the cut.
+- Fill `end_image_prompt` on 3-5 key shots: the Auto-FLF2V clip route animates
+  toward that end frame, so it must describe a real destination composition,
+  never an empty string on the payoff shots.
 """
 
 V2V_AURA_EYE_RULES = """\

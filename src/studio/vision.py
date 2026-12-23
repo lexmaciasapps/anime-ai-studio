@@ -708,3 +708,147 @@ def audit_keyframes(
 
             torch.cuda.empty_cache()
     return results
+
+
+# ---------------------------------------------------------------------------
+# Character-profile reconciliation (casting fidelity vs official references)
+# ---------------------------------------------------------------------------
+
+#: Strict audit prompt: the VLM compares ONE official reference image
+#: against the manifest's casting sheet and answers with a single JSON
+#: object. The current sheet rides the prompt so a wrong sheet (the
+#: wiki-memory "gorilla" profile the levi_vs_beast run shipped) is shown
+#: to the model that has to correct it.
+RECONCILE_PROMPT = (
+    "You are auditing a live-action casting sheet against the OFFICIAL "
+    "character reference image shown. Describe ONLY what is literally "
+    "visible in the image (build, apparent gender, face, hair, eyes, skin, "
+    "distinguishing marks, non-human traits) and compare it with the current "
+    "profile sheet below. If the sheet contradicts the reference (wrong "
+    "species or build, wrong hair, wrong gender, invented traits), set "
+    "discrepancy=true and rewrite the sheet from what the image literally "
+    "shows. Reply with ONE single JSON object and nothing else, matching "
+    "exactly this structure: "
+    '{{"apparent_gender": "male|female|non_human", "visual_traits": "3-8 '
+    'short factual traits literally visible in the image", "discrepancy": '
+    "false, \"corrected_profile\": \"\"}} — corrected_profile holds the "
+    "rewritten sheet ONLY when discrepancy is true, empty string otherwise. "
+    "Judge ONLY the reference image; never guess beyond what is literally "
+    "visible.\n"
+    "CURRENT PROFILE SHEET:\n{profile}"
+)
+
+
+def _parse_reconcile_response(text: str) -> dict[str, Any] | None:
+    """Lenient extraction of the reconcile JSON verdict (fail-open).
+
+    The first ``{...}`` block is extracted and parsed; anything unparseable
+    returns ``None`` so a parser hiccup never rewrites a profile sheet.
+    """
+    match = re.search(r"\{.*\}", text, re.DOTALL)
+    if match is not None:
+        try:
+            data = json.loads(match.group(0))
+        except json.JSONDecodeError:
+            data = None
+        if isinstance(data, dict) and "discrepancy" in data:
+            return data
+    return None
+
+
+def reconcile_character_profiles(
+    project_dir: Path,
+    manifest: ProjectManifest,
+    *,
+    settings: Settings | None = None,
+    model: Any | None = None,
+    processor: Any | None = None,
+) -> dict[str, dict[str, str]]:
+    """Validate every profile sheet against the official references on disk.
+
+    The Director writes ``character_profiles`` from anime-wiki memory; when
+    the official references land in ``00_refs/`` afterwards, nothing ever
+    checked the sheets against them (the levi_vs_beast run cast the Beast
+    Titan from a "gorilla" sheet while the real settei sheet sat unused).
+    One VLM load (single VRAM handshake, same discipline as
+    :func:`audit_keyframes`) describes every reference of every character
+    that HAS refs on disk and compares it with the sheet: a discrepancy
+    with a non-empty ``corrected_profile`` rewrites
+    ``manifest.character_profiles[slug]`` in place and persists the
+    manifest exactly once. Unparseable VLM answers FAIL OPEN (the sheet is
+    kept). Returns ``{slug: {"original_profile", "corrected_profile",
+    "discrepancy", "observed_traits"}}`` for the audited characters; a
+    no-op ``{}`` when vision is disabled or no character has references.
+    """
+    from studio.comfy import persist_manifest  # lazy: heavy module
+    from studio.config import get_settings
+    from studio.refs import find_character_refs
+    from studio.schemas import slugify_name
+
+    settings = settings or get_settings()
+    if not settings.vision_enabled:
+        return {}
+    targets: list[tuple[str, str, list[Path]]] = []
+    for name in manifest.characters:
+        slug = slugify_name(name)
+        refs = find_character_refs(project_dir / "00_refs", slug)
+        if refs:
+            targets.append((slug, manifest.character_profiles.get(slug, ""), refs))
+    if not targets:
+        return {}
+
+    uses_cuda = settings.vision_device.startswith("cuda")
+    if uses_cuda:
+        unload_strata(settings=settings)
+        free_comfyui(settings=settings)
+
+    if model is None or processor is None:
+        model, processor = _load_vlm(settings.vision_model, settings.vision_device)
+
+    report: dict[str, dict[str, str]] = {}
+    changed = False
+    try:
+        for slug, profile, refs in targets:
+            observed: list[str] = []
+            discrepancy = False
+            corrected = ""
+            for ref in refs:
+                verdict = _parse_reconcile_response(
+                    _generate_for_image(
+                        model,
+                        processor,
+                        ref,
+                        RECONCILE_PROMPT.format(
+                            profile=profile.strip() or "(no profile sheet yet)"
+                        ),
+                    )
+                )
+                if verdict is None:
+                    continue  # fail-open: an unparseable answer never rewrites
+                traits = str(verdict.get("visual_traits", "")).strip()
+                if traits:
+                    observed.append(traits)
+                candidate = str(verdict.get("corrected_profile", "")).strip()
+                if verdict.get("discrepancy") and candidate:
+                    discrepancy = True
+                    corrected = candidate
+            report[slug] = {
+                "original_profile": profile,
+                "corrected_profile": corrected or profile,
+                "discrepancy": "true" if discrepancy else "false",
+                "observed_traits": "; ".join(observed),
+            }
+            if discrepancy:
+                manifest.character_profiles[slug] = corrected
+                changed = True
+        if changed:
+            persist_manifest(project_dir, manifest)
+    finally:
+        # Drop our references (injected objects survive for the caller) and
+        # hand the VRAM back before the next GPU stage allocates.
+        del model, processor
+        if uses_cuda:
+            import torch
+
+            torch.cuda.empty_cache()
+    return report

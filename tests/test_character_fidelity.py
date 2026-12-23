@@ -1,0 +1,867 @@
+"""Character-fidelity automation suite (levi_vs_beast_v1 failure chain).
+
+The real run exposed three compounding defects:
+
+1. Gemini wrote ``"Picture 3"`` using the GLOBAL cast index while the
+   renderer uploads ONLY the scene's ``character_refs`` as picture 1..N —
+   Qwen Edit received one unrelated image and hallucinated gorillas.
+2. Actor-First mode skipped the official web-reference fetch, so casting
+   fell back to Z-Image-Turbo text sheets invented from wiki memory (the
+   Beast Titan came out as a common gorilla).
+3. Nothing ever validated the manifest profile sheets against the official
+   references that DO exist on disk.
+
+These tests pin the fixes: ``_reindex_picture_refs`` (single-pass global ->
+scene-local remap applied in ``plan_to_manifest``), the system/trailer prompt
+rules, ``vision.reconcile_character_profiles`` (one VLM load, fail-open), and
+the ``ensure -> reconcile -> cast`` ordering with web refs ON by default.
+Everything is mocked: no GPU, no network, no model downloads.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import httpx
+import pytest
+from PIL import Image
+from typer.testing import CliRunner
+
+from studio import cli, comfy, gemini_director, mcp_server, vision, vram
+from studio.config import Settings
+from studio.gemini_director import (
+    GEMINI_SYSTEM_PROMPT,
+    GeminiVideoPlan,
+    plan_to_manifest,
+)
+from studio.prompts import TRAILER_STYLE_RULES
+from studio.schemas import ProjectManifest
+
+# ---------------------------------------------------------------------------
+# Shared fixtures (self-contained: the suite has no cross-file imports)
+# ---------------------------------------------------------------------------
+
+#: The levi_vs_beast global cast: Gemini indexed pictures against THIS list.
+GLOBAL_CHARS = ["Levi Ackerman", "Zeke Yeager", "Beast Titan"]
+
+_PNG = b"\x89PNG\r\n\x1a\n"
+
+
+def make_settings(**overrides: Any) -> Settings:
+    """Settings that never read the repo .env file."""
+    values: dict[str, Any] = {"_env_file": None}
+    values.update(overrides)
+    return Settings(**values)
+
+
+def _manifest_dict(**overrides: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "project_id": "fidelity_ep",
+        "title": "Fidelity Episode",
+        "language": "en",
+        "target_duration_sec": 16.0,
+        "hook_text_overlay": "hook",
+        "caption": "Character-fidelity unit-test reel.",
+        "hashtags": ["fidelity", "aigc", "dark_fantasy"],
+        "music_mood": "dark orchestral",
+        "cta_comment_question": "Who survives?",
+        "voice_instruct": "raspy narrator",
+        "characters": [],
+        "character_profiles": {},
+        "scenes": [
+            {
+                "scene_id": scene_id,
+                "duration_sec": 4.0,
+                "narration_text": f"line {scene_id}",
+                "image_prompt": f"gritty 35mm live-action frame of scene {scene_id}",
+                "motion_prompt": "slow push in",
+                "camera_movement": "static",
+                "sfx_cue": "wind",
+            }
+            for scene_id in range(1, 5)
+        ],
+    }
+    base.update(overrides)
+    return base
+
+
+def _write_project(tmp_path: Path, data: dict[str, Any], *, name: str = "proj") -> Path:
+    project_dir = tmp_path / name
+    (project_dir / "00_refs").mkdir(parents=True, exist_ok=True)
+    (project_dir / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+    return project_dir
+
+
+def _load_manifest(project_dir: Path) -> ProjectManifest:
+    return ProjectManifest.model_validate(
+        json.loads((project_dir / "manifest.json").read_text(encoding="utf-8"))
+    )
+
+
+def _png_bytes() -> bytes:
+    buffer = io.BytesIO()
+    Image.new("RGB", (8, 8), (140, 20, 20)).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _make_comfy_mock(*, view_content: bytes) -> tuple[httpx.Client, dict[str, Any]]:
+    """MockTransport simulating upload/prompt/history/view (test_block2 pattern)."""
+    state: dict[str, Any] = {"uploads": 0, "prompts": 0, "workflows": []}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/upload/image":
+            state["uploads"] += 1
+            return httpx.Response(
+                200,
+                json={"name": f"upload_{state['uploads']}.png", "subfolder": "", "type": "input"},
+            )
+        if path == "/prompt":
+            state["prompts"] += 1
+            state["workflows"].append(json.loads(request.content)["prompt"])
+            return httpx.Response(200, json={"prompt_id": f"pid-{state['prompts']}"})
+        if path.startswith("/history/"):
+            prompt_id = path.rsplit("/", 1)[-1]
+            return httpx.Response(
+                200,
+                json={
+                    prompt_id: {
+                        "outputs": {
+                            "195": {
+                                "images": [
+                                    {"filename": "result.bin", "subfolder": "", "type": "output"}
+                                ]
+                            }
+                        }
+                    }
+                },
+            )
+        if path == "/view":
+            return httpx.Response(200, content=view_content)
+        return httpx.Response(404, json={"error": f"unexpected {path}"})
+
+    return httpx.Client(transport=httpx.MockTransport(handler)), state
+
+
+# ---------------------------------------------------------------------------
+# 1. _reindex_picture_refs — global -> scene-local "Picture N" remap
+# ---------------------------------------------------------------------------
+
+
+def test_reindex_maps_global_picture_index_to_scene_local_one() -> None:
+    """Scene has ONE ref (Beast Titan = global Picture 3): the prompt's
+    "Picture 3" must become "Picture 1" — the renderer uploads ONLY the
+    scene's refs (the gorilla-hallucination root cause)."""
+    assert hasattr(gemini_director, "_reindex_picture_refs")
+    out = gemini_director._reindex_picture_refs(
+        "Picture 3 roars above the rooftops",
+        GLOBAL_CHARS,
+        ["Beast Titan"],
+    )
+    assert out == "Picture 1 roars above the rooftops"
+
+
+def test_reindex_leaves_unresolvable_references_unchanged() -> None:
+    """An out-of-range "Picture 9" cannot be mapped: it stays untouched
+    (never silently dropped or renumbered)."""
+    out = gemini_director._reindex_picture_refs(
+        "Picture 3 roars, Picture 9 is a typo",
+        GLOBAL_CHARS,
+        ["Beast Titan"],
+    )
+    assert out == "Picture 1 roars, Picture 9 is a typo"
+
+
+def test_reindex_two_ref_scene_maps_to_local_order() -> None:
+    """Global ["Levi","Zeke","Beast"], scene ["Zeke","Beast"]: Picture 2 -> 1,
+    Picture 3 -> 2 (scene-local order, not the global one)."""
+    out = gemini_director._reindex_picture_refs(
+        "Picture 2 strikes, Picture 3 blocks",
+        GLOBAL_CHARS,
+        ["Zeke Yeager", "Beast Titan"],
+    )
+    assert out == "Picture 1 strikes, Picture 2 blocks"
+
+
+def test_reindex_is_single_pass_so_swaps_do_not_double_apply() -> None:
+    """Scene ["Levi","Zeke"] against global ["Zeke","Levi"]: Picture 1 -> 2
+    and Picture 2 -> 1 SIMULTANEOUSLY. A naive sequential replace would
+    apply 1->2 then 2->1 back, leaving the swapped prompt wrong."""
+    out = gemini_director._reindex_picture_refs(
+        "Picture 1 attacks, Picture 2 defends",
+        ["Zeke Yeager", "Levi Ackerman"],
+        ["Levi Ackerman", "Zeke Yeager"],
+    )
+    assert out == "Picture 2 attacks, Picture 1 defends"
+
+
+def test_reindex_matches_case_insensitively_and_normalizes_output() -> None:
+    out = gemini_director._reindex_picture_refs(
+        "picture 3 and PICTURE 2 both appear",
+        GLOBAL_CHARS,
+        ["Beast Titan", "Zeke Yeager"],
+    )
+    # local: 1 = Beast Titan (global 3), 2 = Zeke (global 2)
+    assert out == "Picture 1 and Picture 2 both appear"
+
+
+def test_reindex_matches_slugified_scene_refs() -> None:
+    """Scene refs may arrive already slugified (["zeke_yeager"]): matching
+    normalizes BOTH sides with slugify_name."""
+    out = gemini_director._reindex_picture_refs(
+        "Picture 2 lunges",
+        GLOBAL_CHARS,
+        ["zeke_yeager"],
+    )
+    assert out == "Picture 1 lunges"
+
+
+def test_reindex_is_identity_without_scene_refs_or_when_already_local() -> None:
+    prompt = "Picture 1 stands alone"
+    assert gemini_director._reindex_picture_refs(prompt, GLOBAL_CHARS, []) == prompt
+    assert gemini_director._reindex_picture_refs("", GLOBAL_CHARS, ["Beast Titan"]) == ""
+    # Full coverage in the same order -> nothing changes.
+    assert (
+        gemini_director._reindex_picture_refs(
+            prompt, GLOBAL_CHARS, ["Levi Ackerman", "Zeke Yeager", "Beast Titan"]
+        )
+        == prompt
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2. plan_to_manifest applies the reindex + prompt rules
+# ---------------------------------------------------------------------------
+
+
+def _fidelity_plan_dict() -> dict[str, Any]:
+    scenes: list[dict[str, Any]] = []
+    for index in range(1, 9):
+        scene: dict[str, Any] = {
+            "start_sec": 60.0 + (index - 1) * 3.0,
+            "end_sec": 60.0 + index * 3.0,
+            "best_frame_sec": 60.0 + (index - 1) * 3.0 + 1.5,
+            "character_refs": [],
+            "visual_hint": "",
+            "narration_text": "",
+            "subtitle_text": None,
+            "voice_instruct": None,
+            "image_prompt": "empty rooftop at dusk, 35mm",
+            "motion_prompt": "slow push-in, floating dust",
+            "camera_movement": "push_in",
+            "sfx_cue": "wind, distant debris",
+        }
+        if index == 1:
+            # Gemini used the GLOBAL cast index: Levi is character #2 of
+            # ["Eren Yeager", "Levi Ackerman", "Beast Titan"] but the ONLY
+            # ref in this scene (scene-local picture 1).
+            scene["character_refs"] = ["Levi Ackerman"]
+            scene["image_prompt"] = "Picture 2 narrows her eyes over the ruins, 35mm"
+            scene["end_image_prompt"] = "Picture 2 lunges forward, blur of motion"
+        elif index == 2:
+            # Two refs already in global order: scene-local == global, stays.
+            scene["character_refs"] = ["Eren Yeager", "Levi Ackerman"]
+            scene["image_prompt"] = "Picture 1 swings, Picture 2 lands the hit"
+            scene["end_image_prompt"] = ""
+        scenes.append(scene)
+    return {
+        "anime_series": "Attack on Titan",
+        "section_start": "01:00",
+        "section_end": "02:20",
+        "project_id": "fidelity_ep",
+        "title": "Fidelity Episode",
+        "hook_text_overlay": "hook",
+        "caption": "caption",
+        "hashtags": ["aot", "attack_on_titan", "anime"],
+        "music_mood": "dark orchestral",
+        "music_lyrics": "[Instrumental]",
+        "cta_comment_question": "question?",
+        "voice_instruct": "raspy narrator",
+        "characters": ["Eren Yeager", "Levi Ackerman", "Beast Titan"],
+        "character_profiles": [
+            {
+                "name": name,
+                "gender": "male",
+                "age_appearance": "young man",
+                "profile": f"casting sheet for {name}",
+            }
+            for name in ("Eren Yeager", "Levi Ackerman", "Beast Titan")
+        ],
+        "scenes": scenes,
+    }
+
+
+def _fidelity_segments() -> list[dict[str, Any]]:
+    return [
+        {
+            "index": index,
+            "duration_sec": 3.0,
+            "source_clip_path": f"00_source/seg_{index - 1:02d}.mp4",
+            "source_frame_path": f"00_source/frame_{index - 1:02d}.png",
+            "transcript_hint": "",
+        }
+        for index in range(1, 9)
+    ]
+
+
+def test_plan_to_manifest_reindexes_global_picture_refs_to_scene_local() -> None:
+    """The stamped manifest must never carry a global-index "Picture N":
+    scene 1's only ref (Levi, global Picture 2) becomes scene-local
+    Picture 1 in BOTH image_prompt and end_image_prompt."""
+    plan = GeminiVideoPlan.model_validate(_fidelity_plan_dict())
+    manifest = plan_to_manifest(
+        plan,
+        _fidelity_segments(),
+        project_slug="fidelity_ep",
+        language="ja",
+        aspect_ratio="9:16",
+        style_mode="trailer",
+        subtitle_language="en",
+        source_video_path="00_source/source.mp4",
+    )
+    first, second = manifest.scenes[0], manifest.scenes[1]
+    assert "Picture 1 narrows" in first.image_prompt
+    assert "Picture 2" not in first.image_prompt
+    assert first.end_image_prompt == "Picture 1 lunges forward, blur of motion"
+    assert first.character_refs == ["levi_ackerman"]
+    # Scene 2's refs are already in scene-local order: untouched.
+    assert "Picture 1 swings, Picture 2 lands" in second.image_prompt
+    assert second.character_refs == ["eren_yeager", "levi_ackerman"]
+
+
+def test_system_prompt_pins_local_indices_scale_and_literal_rules() -> None:
+    """The Director prompt must forbid the three levi_vs_beast failure
+    patterns: global-index pictures, human+titan shared shots, and literal
+    metaphors ("spinning disc", "vortex ring", "blades wrapped around arm")."""
+    lowered = GEMINI_SYSTEM_PROMPT.lower()
+    assert "picture numbers are local" in lowered
+    assert "never the global cast index" in lowered
+    assert "shot/counter-shot" in lowered
+    assert "one character per scene" in lowered
+    assert "spinning disc" in lowered
+    assert "vortex ring" in lowered
+
+
+def test_trailer_rules_suggest_real_grade_black_lead_and_end_images() -> None:
+    """Trailer mode must steer toward a REAL grade decision, one coherent
+    atmosphere, a climax black-lead breath and Auto-FLF2V end images —
+    the levi run shipped grade_preset=none, empty atmosphere, no end frames."""
+    lowered = TRAILER_STYLE_RULES.lower()
+    assert "amber_epic" in lowered
+    assert "cold_noir" in lowered
+    assert "black_lead_sec: 0.8" in lowered
+    assert "end_image_prompt" in lowered
+
+
+# ---------------------------------------------------------------------------
+# 3. vision.reconcile_character_profiles — VLM audit against official refs
+# ---------------------------------------------------------------------------
+
+
+def _vlm_json(
+    *,
+    discrepancy: bool,
+    traits: str = "pale slim man, black undercut, red eyes",
+    corrected: str = "",
+    gender: str = "male",
+) -> str:
+    return json.dumps(
+        {
+            "apparent_gender": gender,
+            "visual_traits": traits,
+            "discrepancy": discrepancy,
+            "corrected_profile": corrected,
+        }
+    )
+
+
+def test_reconcile_skips_vlm_when_vision_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _write_project(
+        tmp_path,
+        _manifest_dict(
+            characters=["Levi Ackerman"],
+            character_profiles={"levi_ackerman": "stern man with black undercut"},
+        ),
+    )
+    (project / "00_refs" / "levi_ackerman_settei.jpg").write_bytes(_PNG)
+    manifest = _load_manifest(project)
+
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("_load_vlm must not run with vision disabled")
+
+    monkeypatch.setattr(vision, "_load_vlm", _boom)
+    assert hasattr(vision, "reconcile_character_profiles")
+    report = vision.reconcile_character_profiles(
+        project, manifest, settings=make_settings(vision_enabled=False, vision_device="cpu")
+    )
+    assert report == {}
+
+
+def test_reconcile_noop_without_refs_on_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _write_project(
+        tmp_path,
+        _manifest_dict(
+            characters=["Levi Ackerman"],
+            character_profiles={"levi_ackerman": "stern man"},
+        ),
+    )
+    manifest = _load_manifest(project)
+
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("_load_vlm must not run without references")
+
+    monkeypatch.setattr(vision, "_load_vlm", _boom)
+    report = vision.reconcile_character_profiles(
+        project, manifest, settings=make_settings(vision_device="cpu")
+    )
+    assert report == {}
+
+
+def test_reconcile_rewrites_profile_on_discrepancy_and_persists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reference that contradicts the profile sheet (the wiki-memory
+    "gorilla" sheet) rewrites the profile in place, persists the manifest
+    exactly once, and shows the VLM the WRONG sheet it had to correct."""
+    project = _write_project(
+        tmp_path,
+        _manifest_dict(
+            characters=["Levi Ackerman"],
+            character_profiles={"levi_ackerman": "gorilla-like brute, dark fur"},
+        ),
+    )
+    (project / "00_refs" / "levi_ackerman_settei.jpg").write_bytes(_PNG)
+    (project / "00_refs" / "levi_ackerman_1.jpg").write_bytes(_PNG)
+    manifest = _load_manifest(project)
+    responses = [
+        _vlm_json(
+            discrepancy=True,
+            traits="pale slim man, black undercut, red eyes",
+            corrected="pale slim man, black undercut, red eyes, Survey Corps jacket",
+        ),
+        _vlm_json(discrepancy=False, traits="same man, frontal view"),
+    ]
+    prompts: list[str] = []
+
+    def fake_generate(model: Any, processor: Any, path: Any, prompt: str) -> str:
+        prompts.append(prompt)
+        return responses[len(prompts) - 1]
+
+    monkeypatch.setattr(
+        vision, "_load_vlm", lambda model, device: (object(), object())
+    )
+    monkeypatch.setattr(vision, "_generate_for_image", fake_generate)
+    persisted: list[Path] = []
+    monkeypatch.setattr(
+        comfy,
+        "persist_manifest",
+        lambda project_dir, manifest: persisted.append(project_dir),
+    )
+    report = vision.reconcile_character_profiles(
+        project, manifest, settings=make_settings(vision_device="cpu")
+    )
+    assert manifest.character_profiles["levi_ackerman"] == (
+        "pale slim man, black undercut, red eyes, Survey Corps jacket"
+    )
+    assert persisted == [project]
+    assert "gorilla-like brute" in prompts[0]
+    entry = report["levi_ackerman"]
+    assert entry["discrepancy"] == "true"
+    assert entry["original_profile"] == "gorilla-like brute, dark fur"
+    assert entry["corrected_profile"] == manifest.character_profiles["levi_ackerman"]
+
+
+def test_reconcile_keeps_profile_when_references_match(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _write_project(
+        tmp_path,
+        _manifest_dict(
+            characters=["Levi Ackerman"],
+            character_profiles={"levi_ackerman": "pale slim man, black undercut"},
+        ),
+    )
+    (project / "00_refs" / "levi_ackerman_settei.jpg").write_bytes(_PNG)
+    manifest = _load_manifest(project)
+    monkeypatch.setattr(
+        vision, "_load_vlm", lambda model, device: (object(), object())
+    )
+    monkeypatch.setattr(
+        vision,
+        "_generate_for_image",
+        lambda model, processor, path, prompt: _vlm_json(discrepancy=False),
+    )
+    persisted: list[Path] = []
+    monkeypatch.setattr(
+        comfy, "persist_manifest", lambda project_dir, manifest: persisted.append(project_dir)
+    )
+    report = vision.reconcile_character_profiles(
+        project, manifest, settings=make_settings(vision_device="cpu")
+    )
+    assert manifest.character_profiles["levi_ackerman"] == "pale slim man, black undercut"
+    assert persisted == []  # nothing changed -> no persist
+    assert report["levi_ackerman"]["discrepancy"] == "false"
+
+
+def test_reconcile_fails_open_on_unparseable_vlm_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A parser hiccup never rewrites a profile and never raises: the
+    character is reported as matching (fail-open, same discipline as
+    validate_character_ref)."""
+    project = _write_project(
+        tmp_path,
+        _manifest_dict(
+            characters=["Levi Ackerman"],
+            character_profiles={"levi_ackerman": "pale slim man"},
+        ),
+    )
+    (project / "00_refs" / "levi_ackerman_settei.jpg").write_bytes(_PNG)
+    manifest = _load_manifest(project)
+    monkeypatch.setattr(
+        vision, "_load_vlm", lambda model, device: (object(), object())
+    )
+    monkeypatch.setattr(
+        vision, "_generate_for_image", lambda model, processor, path, prompt: "I am not JSON"
+    )
+    persisted: list[Path] = []
+    monkeypatch.setattr(
+        comfy, "persist_manifest", lambda project_dir, manifest: persisted.append(project_dir)
+    )
+    report = vision.reconcile_character_profiles(
+        project, manifest, settings=make_settings(vision_device="cpu")
+    )
+    assert manifest.character_profiles["levi_ackerman"] == "pale slim man"
+    assert persisted == []
+    assert report["levi_ackerman"]["discrepancy"] == "false"
+
+
+def test_reconcile_loads_the_vlm_once_for_every_reference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two characters x two references: ONE _load_vlm call, one VLM pass per
+    reference in deterministic order (settei first, then numbered photos)."""
+    project = _write_project(
+        tmp_path,
+        _manifest_dict(
+            characters=["Levi Ackerman", "Zeke Yeager"],
+            character_profiles={},
+        ),
+    )
+    for name in ("levi_ackerman_settei.jpg", "levi_ackerman_1.jpg", "zeke_yeager_1.jpg", "zeke_yeager_2.jpg"):
+        (project / "00_refs" / name).write_bytes(_PNG)
+    manifest = _load_manifest(project)
+    loads: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        vision,
+        "_load_vlm",
+        lambda model, device: loads.append((model, device)) or (object(), object()),
+    )
+    gens: list[Path] = []
+
+    def fake_generate(model: Any, processor: Any, path: Any, prompt: str) -> str:
+        gens.append(Path(path))
+        return _vlm_json(discrepancy=False, traits="tall pale humanoid, pointed ears")
+
+    monkeypatch.setattr(vision, "_generate_for_image", fake_generate)
+    report = vision.reconcile_character_profiles(
+        project, manifest, settings=make_settings(vision_device="cpu")
+    )
+    assert len(loads) == 1
+    assert [p.name for p in gens] == [
+        "levi_ackerman_settei.jpg",
+        "levi_ackerman_1.jpg",
+        "zeke_yeager_1.jpg",
+        "zeke_yeager_2.jpg",
+    ]
+    assert set(report) == {"levi_ackerman", "zeke_yeager"}
+
+
+def test_reconcile_performs_the_vram_handshake_on_cuda(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Same VRAM discipline as audit_keyframes: on CUDA, Strata is unloaded
+    and ComfyUI freed BEFORE the VLM loads, and the CUDA cache is released
+    after."""
+    project = _write_project(
+        tmp_path,
+        _manifest_dict(
+            characters=["Levi Ackerman"],
+            character_profiles={"levi_ackerman": "stern man"},
+        ),
+    )
+    (project / "00_refs" / "levi_ackerman_settei.jpg").write_bytes(_PNG)
+    manifest = _load_manifest(project)
+    events: list[str] = []
+    monkeypatch.setattr(vision, "unload_strata", lambda **kw: events.append("unload"))
+    monkeypatch.setattr(vision, "free_comfyui", lambda **kw: events.append("free"))
+    monkeypatch.setattr("torch.cuda.empty_cache", lambda: None)
+    monkeypatch.setattr(
+        vision, "_load_vlm", lambda model, device: (object(), object())
+    )
+    monkeypatch.setattr(
+        vision,
+        "_generate_for_image",
+        lambda model, processor, path, prompt: events.append("gen")
+        or _vlm_json(discrepancy=False),
+    )
+    vision.reconcile_character_profiles(
+        project, manifest, settings=make_settings(vision_device="cuda:0")
+    )
+    assert events[:2] == ["unload", "free"]
+    assert "gen" in events
+
+
+# ---------------------------------------------------------------------------
+# 4. Ordering: ensure -> reconcile -> cast (CLI + MCP), web refs ON by default
+# ---------------------------------------------------------------------------
+
+
+def _patch_render_mocks(
+    monkeypatch: pytest.MonkeyPatch, calls: list[tuple]
+) -> None:
+    """Common render mocks: settings, VRAM, client, ensure/reconcile/cast/images."""
+    monkeypatch.setattr(cli, "get_settings", lambda: make_settings())
+    monkeypatch.setattr(cli, "_comfy_preflight", lambda settings: None)
+    monkeypatch.setattr(cli.vram, "unload_strata", lambda **kw: None)
+    monkeypatch.setattr(cli.vram, "free_comfyui", lambda **kw: None)
+    monkeypatch.setattr(
+        comfy, "default_client", lambda: SimpleNamespace(close=lambda: None)
+    )
+
+    def fake_ensure(characters: Any, project: Any, *, client: Any = None, context: str = "") -> list:
+        calls.append(("ensure", list(characters), context))
+        return []
+
+    def fake_reconcile(project: Any, manifest: Any, **kwargs: Any) -> dict:
+        calls.append(("reconcile",))
+        return {}
+
+    def fake_cast(*args: Any, **kwargs: Any) -> list:
+        calls.append(("cast",))
+        return []
+
+    monkeypatch.setattr(cli, "ensure_character_refs", fake_ensure)
+    monkeypatch.setattr(vision, "reconcile_character_profiles", fake_reconcile)
+    monkeypatch.setattr(comfy, "cast_characters", fake_cast)
+    monkeypatch.setattr(comfy, "render_images", lambda *a, **k: calls.append(("images",)) or [])
+
+
+def test_render_cli_defaults_to_fetch_reconcile_cast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Web refs are ON by default: refs for ALL characters (profiled or
+    not) are fetched first, profiles reconciled against them, THEN the
+    cast and the images stage run."""
+    project_dir = _write_project(
+        tmp_path,
+        _manifest_dict(
+            characters=["Levi Ackerman", "Beast Titan"],
+            character_profiles={"levi_ackerman": "pale slim man, black undercut"},
+        ),
+        name="cli_order",
+    )
+    calls: list[tuple] = []
+    _patch_render_mocks(monkeypatch, calls)
+    result = CliRunner().invoke(
+        cli.app,
+        ["render", str(project_dir), "--stage", "images", "--no-unload", "--no-qa"],
+    )
+    assert result.exit_code == 0, result.output
+    assert calls == [
+        ("ensure", ["Levi Ackerman", "Beast Titan"], "Fidelity Episode"),
+        ("reconcile",),
+        ("cast",),
+        ("images",),
+    ]
+
+
+def test_render_cli_no_web_refs_skips_fetch_but_still_reconciles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--no-web-refs opts out of ALL web fetching (not even the profileless
+    subset), but the on-disk references are still reconciled and cast."""
+    project_dir = _write_project(
+        tmp_path,
+        _manifest_dict(characters=["Levi Ackerman"]),
+        name="cli_no_webrefs",
+    )
+    calls: list[tuple] = []
+    _patch_render_mocks(monkeypatch, calls)
+    result = CliRunner().invoke(
+        cli.app,
+        ["render", str(project_dir), "--stage", "images", "--no-unload", "--no-qa", "--no-web-refs"],
+    )
+    assert result.exit_code == 0, result.output
+    assert calls == [("reconcile",), ("cast",), ("images",)]
+
+
+def test_cast_cli_reconciles_before_casting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`studio cast` keeps its contract (refs come from `studio refs` or by
+    hand) but reconciles the profile sheets against them BEFORE casting."""
+    project_dir = _write_project(
+        tmp_path,
+        _manifest_dict(
+            characters=["Levi Ackerman"],
+            character_profiles={"levi_ackerman": "pale slim man"},
+        ),
+        name="cli_cast",
+    )
+    calls: list[tuple] = []
+    monkeypatch.setattr(cli, "get_settings", lambda: make_settings())
+    monkeypatch.setattr(cli, "_comfy_preflight", lambda settings: None)
+    monkeypatch.setattr(cli.vram, "unload_strata", lambda **kw: None)
+    monkeypatch.setattr(cli.vram, "free_comfyui", lambda **kw: None)
+    monkeypatch.setattr(
+        comfy, "default_client", lambda: SimpleNamespace(close=lambda: None)
+    )
+    monkeypatch.setattr(
+        vision,
+        "reconcile_character_profiles",
+        lambda project, manifest, **kw: calls.append(("reconcile",)) or {},
+    )
+    monkeypatch.setattr(
+        comfy, "cast_characters", lambda *a, **kw: calls.append(("cast",)) or []
+    )
+    result = CliRunner().invoke(cli.app, ["cast", str(project_dir), "--no-unload"])
+    assert result.exit_code == 0, result.output
+    assert calls == [("reconcile",), ("cast",)]
+
+
+def test_mcp_render_episode_defaults_to_fetch_reconcile_cast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MCP parity: render_episode fetches web refs by default (web_refs=True),
+    reconciles, then casts and renders — one ordered pipeline."""
+    projects = tmp_path / "projects"
+    project = projects / "ep1"
+    project.mkdir(parents=True)
+    (project / "manifest.json").write_text(
+        json.dumps(
+            _manifest_dict(
+                project_id="ep1",
+                characters=["Levi Ackerman"],
+                character_profiles={"levi_ackerman": "pale slim man"},
+            )
+        ),
+        encoding="utf-8",
+    )
+    calls: list[str] = []
+    monkeypatch.setattr(
+        mcp_server, "get_settings", lambda: make_settings(projects_dir=projects)
+    )
+    monkeypatch.setattr(vram, "check_comfyui_health", lambda **kw: None)
+    monkeypatch.setattr(vram, "unload_strata", lambda **kw: None)
+    monkeypatch.setattr(vram, "free_comfyui", lambda **kw: None)
+    monkeypatch.setattr(
+        comfy, "default_client", lambda: SimpleNamespace(close=lambda: None)
+    )
+    monkeypatch.setattr(
+        mcp_server,
+        "ensure_character_refs",
+        lambda chars, *a, **kw: calls.append("ensure") or [],
+    )
+    monkeypatch.setattr(
+        vision,
+        "reconcile_character_profiles",
+        lambda project, manifest, **kw: calls.append("reconcile") or {},
+    )
+    monkeypatch.setattr(
+        comfy, "cast_characters", lambda *a, **kw: calls.append("cast") or []
+    )
+    monkeypatch.setattr(
+        comfy, "render_images", lambda *a, **kw: calls.append("images") or []
+    )
+    mcp_server.render_episode("ep1", stage="images", no_unload=True, auto_qa=False)
+    assert calls == ["ensure", "reconcile", "cast", "images"]
+
+
+def test_mcp_cast_episode_ensures_refs_reconciles_then_casts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """cast_episode used to cast straight from whatever 00_refs/ held (the
+    Z-Image-only gorilla cast): it must now fetch missing references first,
+    reconcile the profiles, and only then cast."""
+    projects = tmp_path / "projects"
+    project = projects / "ep1"
+    project.mkdir(parents=True)
+    (project / "manifest.json").write_text(
+        json.dumps(
+            _manifest_dict(
+                project_id="ep1",
+                characters=["Levi Ackerman"],
+                character_profiles={"levi_ackerman": "pale slim man"},
+            )
+        ),
+        encoding="utf-8",
+    )
+    calls: list[str] = []
+    monkeypatch.setattr(
+        mcp_server, "get_settings", lambda: make_settings(projects_dir=projects)
+    )
+    monkeypatch.setattr(vram, "check_comfyui_health", lambda **kw: None)
+    monkeypatch.setattr(vram, "unload_strata", lambda **kw: None)
+    monkeypatch.setattr(vram, "free_comfyui", lambda **kw: None)
+    monkeypatch.setattr(
+        comfy, "default_client", lambda: SimpleNamespace(close=lambda: None)
+    )
+    monkeypatch.setattr(
+        mcp_server,
+        "ensure_character_refs",
+        lambda chars, *a, **kw: calls.append("ensure") or [],
+    )
+    monkeypatch.setattr(
+        vision,
+        "reconcile_character_profiles",
+        lambda project, manifest, **kw: calls.append("reconcile") or {},
+    )
+    monkeypatch.setattr(
+        comfy, "cast_characters", lambda *a, **kw: calls.append("cast") or []
+    )
+    summary = mcp_server.cast_episode("ep1", no_unload=True)
+    assert calls == ["ensure", "reconcile", "cast"]
+    assert summary["project_id"] == "ep1"
+
+
+# ---------------------------------------------------------------------------
+# 5. cast_characters hardening — Qwen Edit wins whenever refs exist
+# ---------------------------------------------------------------------------
+
+
+def test_cast_characters_prefers_qwen_edit_over_z_image_when_refs_exist(
+    tmp_path: Path,
+) -> None:
+    """Characterization pin (true today, protected forever): a character
+    WITH references on disk AND a profile sheet casts through Qwen Edit
+    (reference-driven). Z-Image-Turbo text casting is the NO-refs fallback
+    only — the gorilla cast happened because refs were never fetched, not
+    because the Qwen route lost."""
+    project = _write_project(
+        tmp_path,
+        _manifest_dict(
+            characters=["Levi Ackerman"],
+            character_profiles={"levi_ackerman": "pale slim man, black undercut, red eyes"},
+        ),
+        name="cast_pin",
+    )
+    (project / "00_refs" / "levi_ackerman_settei.jpg").write_bytes(_PNG)
+    settings = make_settings(comfyui_url="http://127.0.0.1:9")  # never dialled
+    client, state = _make_comfy_mock(view_content=_png_bytes())
+    results = comfy.cast_characters(
+        project, ["Levi Ackerman"], settings=settings, client=client
+    )
+    assert results[0].status == "cast"
+    assert state["uploads"] == 1
+    assert state["prompts"] == 1
+    assert "Z-Image" not in results[0].detail
+    assert (project / "00_refs" / "levi_ackerman_real.png").is_file()

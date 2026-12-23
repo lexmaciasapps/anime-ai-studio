@@ -922,6 +922,23 @@ def cast(
     if not no_unload:
         console.print("Unloading Strata from VRAM ...")
         vram.unload_strata(settings=settings)
+    # Character fidelity: reconcile the Director's casting sheets against
+    # the official references on disk BEFORE casting (the gorilla cast
+    # shipped a wiki-memory sheet that contradicted the settei sheet).
+    # `studio cast` never fetches web refs itself — references come from
+    # `studio refs` or by hand (contract unchanged).
+    from studio.vision import reconcile_character_profiles
+
+    reconcile_report = reconcile_character_profiles(
+        project_dir, manifest, settings=settings
+    )
+    corrected = [
+        slug for slug, row in reconcile_report.items() if row["discrepancy"] == "true"
+    ]
+    if corrected:
+        console.print(
+            f"Reconciled casting sheets vs official references: {', '.join(corrected)}"
+        )
     client = comfy.default_client()
     try:
         results = comfy.cast_characters(
@@ -1027,15 +1044,16 @@ def render(
             ),
         ),
     ] = False,
-    web_refs: Annotated[
+    no_web_refs: Annotated[
         bool,
         typer.Option(
-            "--web-refs",
+            "--no-web-refs",
             help=(
-                "Fetch web references for ALL characters into 00_refs/ before "
-                "the images stage (manifest title as search context). Useful "
-                "for profileless v2v casts; existing references are never "
-                "overwritten."
+                "Skip the default web-reference fetch. Web refs are ON by "
+                "default: references for ALL characters land in 00_refs/ "
+                "first (manifest title as search context), the casting "
+                "sheets are reconciled against them, and only then are the "
+                "actors cast; existing references are never overwritten."
             ),
         ),
     ] = False,
@@ -1050,12 +1068,28 @@ def render(
     failures = 0
     client = comfy.default_client()
     try:
-        # --web-refs: fetch references for ALL characters BEFORE casting so
-        # the fresh portraits actually reach cast_characters (ordering fix:
-        # this used to run AFTER the cast, too late to influence it).
-        web_refs_active = web_refs and stage in ("all", "images")
+        # Bloque 7 (computed BEFORE the fetch): a healthy v2v project is
+        # driven by the source video — the default web-refs fetch must never
+        # run for it (never auto-download anime refs behind the user's back).
+        v2v_frames_ready = manifest.v2v_mode and all(
+            scene.source_frame_path
+            and (project_dir / scene.source_frame_path).is_file()
+            for scene in manifest.scenes
+        )
+        # Web refs ON by default (character-fidelity fix): fetch references
+        # for ALL characters — profiled or not — BEFORE casting, so the
+        # official references reach BOTH the casting-sheet reconciliation
+        # and cast_characters. The gorilla cast shipped because profiled
+        # characters skipped the fetch and cast from a text-only sheet;
+        # --no-web-refs opts out of ALL fetching.
+        web_refs_active = (
+            not no_web_refs
+            and not v2v_frames_ready
+            and stage in ("all", "images")
+            and bool(manifest.characters)
+        )
         if web_refs_active:
-            console.print("Fetching web references for all characters (--web-refs) ...")
+            console.print("Fetching web references for all characters ...")
             web_ref_results = ensure_character_refs(
                 manifest.characters, project_dir, context=manifest.title
             )
@@ -1063,11 +1097,6 @@ def render(
                 "web-refs", _result_rows(web_ref_results, lambda r: r.name)
             )
         if manifest.characters:
-            v2v_frames_ready = manifest.v2v_mode and all(
-                scene.source_frame_path
-                and (project_dir / scene.source_frame_path).is_file()
-                for scene in manifest.scenes
-            )
             if v2v_frames_ready:
                 # Bloque 7: a healthy v2v project is driven by the source
                 # video — never auto-download anime refs behind the user's
@@ -1099,22 +1128,27 @@ def render(
                         "casting", _result_rows(cast_results, lambda r: r.name)
                     )
             else:
-                # Live-Action Actor-First default: characters whose Director
-                # sheet (character_profiles) exists are cast from TEXT ONLY —
-                # cast_characters renders their studio headshot with
-                # Z-Image-Turbo, so the anime-reference web search is for the
-                # profileless characters only.
-                profileless = [
-                    name
-                    for name in manifest.characters
-                    if not manifest.character_profiles.get(slugify_name(name))
+                # Character fidelity: reconcile the Director's casting
+                # sheets against the official references on disk BEFORE
+                # casting — a wiki-memory sheet (the "gorilla" profile the
+                # levi_vs_beast run shipped) must never reach the portrait
+                # prompt when the settei sheet says otherwise. Fail-open;
+                # one VLM load for every reference of every character.
+                from studio.vision import reconcile_character_profiles
+
+                reconcile_report = reconcile_character_profiles(
+                    project_dir, manifest, settings=settings
+                )
+                corrected = [
+                    slug
+                    for slug, row in reconcile_report.items()
+                    if row["discrepancy"] == "true"
                 ]
-                # web_refs already fetched references for EVERY character —
-                # skip the duplicate profileless subset fetch.
-                if profileless and not web_refs_active:
-                    console.print("Ensuring anime references in 00_refs/ ...")
-                    ref_results = ensure_character_refs(profileless, project_dir)
-                    failures += _print_results("references", _result_rows(ref_results, lambda r: r.name))
+                if corrected:
+                    console.print(
+                        "Reconciled casting sheets vs official references: "
+                        f"{', '.join(corrected)}"
+                    )
                 console.print("Casting characters missing a live-action portrait ...")
                 cast_results = comfy.cast_characters(
                     project_dir,
