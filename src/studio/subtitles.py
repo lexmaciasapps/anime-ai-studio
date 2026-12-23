@@ -147,7 +147,13 @@ def render_subtitles(
             offset += item.eff_dur + item.black_lead_sec
         captions.parent.mkdir(parents=True, exist_ok=True)
         captions.write_text(
-            _render_ass(manifest, settings.subtitle_font, events, show_hook=False),
+            _render_ass(
+                manifest,
+                settings.subtitle_font,
+                events,
+                show_hook=False,
+                cinema_style=True,
+            ),
             encoding="utf-8",
         )
         return captions
@@ -379,15 +385,43 @@ def _render_ass(
     events: list[str],
     *,
     show_hook: bool = True,
+    cinema_style: bool = False,
 ) -> str:
     """Full ``captions.ass`` document: header, styles, hook and caption events.
 
     Canvas and safe-zone geometry follow the manifest's ``aspect_ratio``
     (Bloque 6): 1080x1920 for vertical reels, 1920x1080 for 16:9 widescreen.
     ``show_hook=False`` drops the hook overlay even when the text exists
-    (``manifest.show_hook`` / cinema style).
+    (``manifest.show_hook`` / cinema style). ``cinema_style=True`` swaps the
+    karaoke Captions style for the elegant cinema look: static white text,
+    smaller font, thin border and soft shadow; with the cinematic letterbox
+    the lines sit inside the lower black bar.
     """
     layout = _ass_layout(manifest)
+    if cinema_style:
+        # Cinema: static white lower-thirds — no karaoke highlight, thin
+        # border, soft shadow. On 9:16 the letterbox bars host the lines
+        # (MarginV 480 sits inside the ~656 px lower black bar); without
+        # letterbox they stay low over the frame; 16:9 keeps them tight.
+        if manifest.aspect_ratio == "16:9":
+            cap_size, cap_margin_v = 38, 60
+        elif manifest.letterbox:
+            cap_size, cap_margin_v = 44, 480
+        else:
+            cap_size, cap_margin_v = 44, 160
+        captions_style = (
+            f"Style: Captions,{font},{cap_size},"
+            "&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,"
+            f"0,0,0,0,100,100,0,0,1,2,1,2,60,60,{cap_margin_v},1\n"
+        )
+    else:
+        # Captions: yellow base with cyan active-word karaoke highlight, bold
+        # with a thick border for Buzzy-AI impact (Bloque 4 + 6).
+        captions_style = (
+            f"Style: Captions,{font},{layout.captions_fontsize},"
+            "&H0000FFFF,&H00FFFF00,&H00000000,&H80000000,"
+            f"-1,0,0,0,100,100,0,0,1,4,0,2,60,60,{layout.captions_margin_v},1\n"
+        )
     hook = ""
     if show_hook and manifest.hook_text_overlay.strip():
         hook = (
@@ -408,11 +442,7 @@ def _render_ass(
         + f"Style: Hook,{font},{layout.hook_fontsize},"
         "&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,"
         f"-1,0,0,0,100,100,0,0,1,4,0,8,60,60,{layout.hook_margin_v},1\n"
-        # Captions: yellow base with cyan active-word karaoke highlight, bold
-        # with a thick border for Buzzy-AI impact (Bloque 4 + 6).
-        + f"Style: Captions,{font},{layout.captions_fontsize},"
-        "&H0000FFFF,&H00FFFF00,&H00000000,&H80000000,"
-        f"-1,0,0,0,100,100,0,0,1,4,0,2,60,60,{layout.captions_margin_v},1\n"
+        + captions_style
         + "\n[Events]\n"
         + EVENT_FORMAT
         + "\n"

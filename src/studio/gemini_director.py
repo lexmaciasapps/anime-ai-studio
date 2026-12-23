@@ -193,6 +193,24 @@ class GeminiPlannedScene(BaseModel):
             "keeps the plain I2V clip route."
         ),
     )
+    black_lead_sec: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=2.0,
+        description=(
+            "Optional black-screen lead-in before this shot (seconds): a "
+            "breath of darkness before the cut. 0 keeps a hard cut."
+        ),
+    )
+    fade_in_sec: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=0.5,
+        description=(
+            "Optional fade-in from black over the first seconds of this "
+            "shot. 0 keeps the shot fully visible from frame one."
+        ),
+    )
 
     @model_validator(mode="after")
     def _validate_window(self) -> GeminiPlannedScene:
@@ -260,6 +278,22 @@ class GeminiVideoPlan(BaseModel):
             "One structured casting sheet per character (name, gender, "
             "age_appearance, profile). A plan listing characters MUST ship "
             "one profile per name."
+        ),
+    )
+    grade_preset: Literal["none", "amber_epic", "cold_noir"] = Field(
+        default="none",
+        description=(
+            "Suggested global color grade for the reel (amber_epic: warm "
+            "blockbuster; cold_noir: desaturated teal shadows). 'none' "
+            "defers the choice to the caller."
+        ),
+    )
+    color_atmosphere: str = Field(
+        default="",
+        max_length=120,
+        description=(
+            "Optional global color-atmosphere clause appended to every "
+            "image_prompt (e.g. 'golden hour haze'). Empty = none."
         ),
     )
     scenes: list[GeminiPlannedScene] = Field(
@@ -498,6 +532,16 @@ object.
   character across ALL of its scenes: the TTS re-samples the voice per scene
   and adjacent scenes that drift the gender are a contract violation.
 - project_id: lowercase_snake_case slug.
+
+# CINEMATIC LOOK SUGGESTIONS (OPTIONAL — NEVER FORCED)
+- grade_preset: suggest 'amber_epic' (warm blockbuster grade) or 'cold_noir'
+  (desaturated teal shadows) ONLY when the source's light truly asks for it;
+  'none' is the safe default.
+- color_atmosphere: one short global clause (e.g. 'golden hour haze',
+  'moonlit teal night') appended to every image_prompt; '' keeps prompts clean.
+- Per scene: black_lead_sec (0..2 s) is a breath of black before hard cuts
+  into quiet or revealing shots; fade_in_sec (0..0.5 s) dips in from black at
+  the start of a scene. Keep both at 0 unless the rhythm truly needs them.
 - Reply with the JSON object only: no markdown, no code fences, no
   explanations.
 """
@@ -1080,10 +1124,14 @@ def plan_to_manifest(
     stamped for traceability but do not drive the keyframes). ``--strict-
     v2v`` passes True to pin the Bloque 7 frame-first chain.
 
-    The cinematic-look kwargs (``grade_preset``, ``subtitle_style``,
-    ``show_hook``, ``letterbox``, ``color_atmosphere``) are stamped onto the
-    manifest here (never written by the plan); a non-empty ``color_atmosphere``
-    is ALSO appended to every scene's ``image_prompt`` and the plan's
+    The cinematic-look kwargs (``subtitle_style``, ``show_hook``,
+    ``letterbox``) are stamped onto the manifest here. ``grade_preset`` and
+    ``color_atmosphere`` follow caller-first precedence: an explicit caller
+    value wins; the Gemini plan's own ``grade_preset``/``color_atmosphere``
+    suggestions fill the gap only when the caller left its default ("none" /
+    "" mean no preference). A non-empty ``color_atmosphere`` is ALSO appended
+    to every scene's ``image_prompt``, the plan's per-scene
+    ``black_lead_sec``/``fade_in_sec`` ride through, and the plan's
     ``end_image_prompt`` rides through for the Auto-FLF2V clip route.
     """
     if len(plan.scenes) != len(segments):
@@ -1091,6 +1139,11 @@ def plan_to_manifest(
             f"the source video produced {len(segments)} segments; the Gemini "
             f"plan has {len(plan.scenes)} scenes (one scene per segment)"
         )
+    # Caller-first cinematic look: an explicit caller grade/atmosphere wins;
+    # the Gemini plan's suggestions fill the gap only when the caller left
+    # its default ("none" / "" mean no preference).
+    grade = grade_preset if grade_preset != "none" else plan.grade_preset
+    atmosphere = color_atmosphere.strip() or plan.color_atmosphere.strip()
     stamped: list[dict[str, Any]] = []
     for index, (scene, segment) in enumerate(zip(plan.scenes, segments), start=1):
         stamped.append(
@@ -1100,9 +1153,11 @@ def plan_to_manifest(
                 "narration_text": scene.narration_text,
                 "subtitle_text": scene.subtitle_text,
                 "image_prompt": _with_color_atmosphere(
-                    scene.image_prompt, color_atmosphere
+                    scene.image_prompt, atmosphere
                 ),
                 "end_image_prompt": scene.end_image_prompt,
+                "black_lead_sec": scene.black_lead_sec,
+                "fade_in_sec": scene.fade_in_sec,
                 "negative_prompt": scene.negative_prompt,
                 "motion_prompt": scene.motion_prompt,
                 "camera_movement": scene.camera_movement,
@@ -1162,12 +1217,13 @@ def plan_to_manifest(
         # classic Qwen Edit character path with the cast portraits. True is
         # the --strict-v2v opt-in for the Bloque 7 frame-first chain.
         "v2v_mode": v2v_mode,
-        # Cinematic-look choices (stamped here, never written by the plan).
-        "grade_preset": grade_preset,
+        # Cinematic-look choices: caller-first precedence for grade and
+        # atmosphere (the plan only fills the caller's defaults).
+        "grade_preset": grade,
         "subtitle_style": subtitle_style,
         "show_hook": show_hook,
         "letterbox": letterbox,
-        "color_atmosphere": color_atmosphere.strip(),
+        "color_atmosphere": atmosphere,
         "target_duration_sec": round(sum(scene["duration_sec"] for scene in stamped), 1),
         "source_video_path": source_video_path,
         # The plan is ephemeral: persist the exact source window Gemini

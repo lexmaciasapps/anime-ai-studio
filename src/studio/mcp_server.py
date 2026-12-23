@@ -508,6 +508,16 @@ def render_episode(
     summary: dict[str, list[dict]] = {}
     client = comfy.default_client()
     try:
+        # --web-refs (mirrors the CLI guard): fetch references for ALL
+        # characters BEFORE casting so the fresh portraits actually reach
+        # cast_characters.
+        web_refs_active = web_refs and stage in ("all", "images")
+        if web_refs_active:
+            summary["web_references"] = _asset_rows(
+                ensure_character_refs(
+                    manifest.characters, project_dir, context=manifest.title
+                )
+            )
         # Bloque 7 (mirrors the CLI guard): a healthy v2v project is driven
         # by the source video — never auto-download anime refs behind the
         # user's back. Existing portraits in 00_refs/ join keyframes as
@@ -529,7 +539,9 @@ def render_episode(
                 for name in manifest.characters
                 if not manifest.character_profiles.get(slugify_name(name))
             ]
-            if profileless:
+            # web_refs already fetched references for EVERY character —
+            # skip the duplicate profileless subset fetch.
+            if profileless and not web_refs_active:
                 summary["references"] = _asset_rows(
                     ensure_character_refs(profileless, project_dir)
                 )
@@ -564,12 +576,6 @@ def render_episode(
                         character_profiles=manifest.character_profiles,
                     )
                 )
-        if web_refs and stage in ("all", "images"):
-            summary["web_references"] = _asset_rows(
-                ensure_character_refs(
-                    manifest.characters, project_dir, context=manifest.title
-                )
-            )
         if stage in ("all", "images"):
             raw_image_results = comfy.render_images(
                 project_dir,

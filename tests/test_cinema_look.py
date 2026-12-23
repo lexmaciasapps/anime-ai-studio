@@ -1207,3 +1207,263 @@ def test_mcp_assemble_episode_passes_cinematic_overrides(
     mcp_server.assemble_episode(project="whatever")
     assert calls[0]["grade_preset"] is None
     assert calls[0]["letterbox"] is None
+
+
+# ---------------------------------------------------------------------------
+# S11 — audit fixes on top of a1e5b2e: web-refs ordering, cinema subtitle
+# typography, Gemini cinematic suggestions, subtitle_style=none burn guard.
+# ---------------------------------------------------------------------------
+
+
+def _captions_style_fields(doc: str) -> list[str]:
+    """Split the ``Style: Captions,...`` line of an ASS document on commas."""
+    line = next(l for l in doc.splitlines() if l.startswith("Style: Captions,"))
+    return line.split(",")
+
+
+def _plan_segments(count: int = 8) -> list[dict]:
+    """Minimal on-disk segment stubs for plan_to_manifest (one per scene)."""
+    return [
+        {
+            "duration_sec": 2.0,
+            "source_clip_path": f"00_source/seg_{i:02d}.mp4",
+            "source_frame_path": f"00_source/frame_{i:02d}.png",
+        }
+        for i in range(count)
+    ]
+
+
+# --- Fix 1: --web-refs must fetch references BEFORE casting -----------------
+
+
+def test_render_cli_web_refs_runs_before_casting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--web-refs fetches refs for ALL characters first, then casts; the
+    profileless subset is never re-fetched (web refs already cover it)."""
+    project_dir = write_project(
+        tmp_path, manifest_dict(characters=["Pitou"]), name="cli_webrefs_order"
+    )
+    calls: list[tuple] = []
+
+    def fake_ensure(characters, project, *, client=None, context=""):
+        calls.append(("ensure", list(characters), context))
+        return []
+
+    def fake_cast(project, characters, **kwargs):
+        calls.append(("cast", list(characters)))
+        return []
+
+    monkeypatch.setattr(cli, "get_settings", lambda: make_settings())
+    monkeypatch.setattr(cli, "_comfy_preflight", lambda settings: None)
+    monkeypatch.setattr(
+        comfy, "default_client", lambda: SimpleNamespace(close=lambda: None)
+    )
+    monkeypatch.setattr(cli, "ensure_character_refs", fake_ensure)
+    monkeypatch.setattr(comfy, "cast_characters", fake_cast)
+    monkeypatch.setattr(comfy, "render_images", lambda *a, **k: [])
+    monkeypatch.setattr(cli.vram, "free_comfyui", lambda **kw: None)
+
+    runner = CliRunner()
+    result = runner.invoke(
+        cli.app,
+        ["render", str(project_dir), "--stage", "images", "--no-unload",
+         "--no-qa", "--web-refs"],
+    )
+    assert result.exit_code == 0, result.output
+    # ONE ensure (all characters, title context) BEFORE the cast; no
+    # duplicate profileless fetch afterwards.
+    assert calls == [
+        ("ensure", ["Pitou"], "Cinema Look Test Reel"),
+        ("cast", ["Pitou"]),
+    ]
+
+
+def test_mcp_render_episode_web_refs_runs_before_casting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MCP parity: the web_refs fetch precedes casting and replaces the
+    profileless subset fetch."""
+    from studio import vram
+
+    projects = tmp_path / "projects"
+    project = projects / "webrefs"
+    project.mkdir(parents=True)
+    (project / "manifest.json").write_text(
+        json.dumps(manifest_dict(project_id="webrefs", characters=["Pitou"])),
+        encoding="utf-8",
+    )
+    calls: list[tuple] = []
+
+    def fake_ensure(characters, project_dir, *, client=None, context=""):
+        calls.append(("ensure", list(characters), context))
+        return []
+
+    def fake_cast(project_dir, characters, **kwargs):
+        calls.append(("cast", list(characters)))
+        return []
+
+    monkeypatch.setattr(
+        mcp_server, "get_settings", lambda: make_settings(projects_dir=projects)
+    )
+    monkeypatch.setattr(vram, "check_comfyui_health", lambda **kw: None)
+    monkeypatch.setattr(vram, "unload_strata", lambda **kw: None)
+    monkeypatch.setattr(vram, "free_comfyui", lambda **kw: None)
+    monkeypatch.setattr(
+        comfy, "default_client", lambda: SimpleNamespace(close=lambda: None)
+    )
+    monkeypatch.setattr(mcp_server, "ensure_character_refs", fake_ensure)
+    monkeypatch.setattr(comfy, "cast_characters", fake_cast)
+    monkeypatch.setattr(comfy, "render_images", lambda *a, **k: [])
+    monkeypatch.setattr(comfy, "render_clips", lambda *a, **k: [])
+
+    mcp_server.render_episode("webrefs", stage="images", no_unload=True, web_refs=True)
+    assert calls == [
+        ("ensure", ["Pitou"], "Cinema Look Test Reel"),
+        ("cast", ["Pitou"]),
+    ]
+
+
+# --- Fix 2: cinema subtitle typography --------------------------------------
+
+
+def test_render_ass_cinema_typography_portrait() -> None:
+    """Cinema style: white static text, 44px, thin border, shadow, low margin."""
+    manifest = ProjectManifest.model_validate(manifest_dict())
+    doc = _render_ass(manifest, "DejaVu Sans", [], show_hook=False, cinema_style=True)
+    f = _captions_style_fields(doc)
+    assert f[2] == "44"           # fontsize (9:16)
+    assert f[3] == "&H00FFFFFF"   # primary white
+    assert f[4] == "&H00FFFFFF"   # secondary white (no karaoke highlight)
+    assert f[16] == "2"           # outline
+    assert f[17] == "1"           # shadow
+    assert f[21] == "160"         # marginv (9:16 without letterbox)
+
+
+def test_render_ass_cinema_typography_letterbox_and_landscape() -> None:
+    """Letterbox pushes captions into the lower bar; 16:9 uses 38px / margin 60."""
+    lb = ProjectManifest.model_validate(manifest_dict(letterbox=True))
+    f = _captions_style_fields(
+        _render_ass(lb, "DejaVu Sans", [], show_hook=False, cinema_style=True)
+    )
+    assert f[21] == "480"
+    land = ProjectManifest.model_validate(manifest_dict(aspect_ratio="16:9"))
+    f2 = _captions_style_fields(
+        _render_ass(land, "DejaVu Sans", [], show_hook=False, cinema_style=True)
+    )
+    assert f2[2] == "38"   # smaller font for widescreen
+    assert f2[21] == "60"
+
+
+def test_render_ass_karaoke_typography_unchanged() -> None:
+    """Karaoke keeps the historical yellow/cyan 76px bold look (regression pin)."""
+    manifest = ProjectManifest.model_validate(manifest_dict())
+    doc = _render_ass(manifest, "DejaVu Sans", [], show_hook=True)
+    f = _captions_style_fields(doc)
+    assert f[2] == "76"
+    assert f[3] == "&H0000FFFF"
+    assert f[4] == "&H00FFFF00"
+    assert f[16] == "4"
+    assert f[17] == "0"
+    assert f[21] == "480"
+
+
+# --- Fix 3: Gemini cinematic suggestions ------------------------------------
+
+
+def test_plan_to_manifest_stamps_scene_black_lead_and_fade() -> None:
+    """Per-scene black_lead_sec / fade_in_sec proposed by the plan ride through."""
+    plan_dict = _plan_dict()
+    plan_dict["scenes"][3]["black_lead_sec"] = 0.8
+    plan_dict["scenes"][3]["fade_in_sec"] = 0.2
+    plan = GeminiVideoPlan.model_validate(plan_dict)
+    manifest = plan_to_manifest(
+        plan,
+        _plan_segments(),
+        project_slug="test_plan",
+        language="ja",
+        aspect_ratio="9:16",
+        style_mode="story",
+        subtitle_language="es",
+        source_video_path="00_source/source.mp4",
+    )
+    assert manifest.scenes[3].black_lead_sec == 0.8
+    assert manifest.scenes[3].fade_in_sec == 0.2
+    assert manifest.scenes[0].black_lead_sec == 0.0
+    assert manifest.scenes[0].fade_in_sec == 0.0
+
+
+def test_plan_to_manifest_uses_plan_look_when_caller_default() -> None:
+    """Plan-level grade_preset / color_atmosphere are used when the caller
+    leaves its own defaults ("none" / "")."""
+    plan_dict = _plan_dict()
+    plan_dict["grade_preset"] = "amber_epic"
+    plan_dict["color_atmosphere"] = "golden hour haze"
+    plan = GeminiVideoPlan.model_validate(plan_dict)
+    manifest = plan_to_manifest(
+        plan,
+        _plan_segments(),
+        project_slug="test_plan",
+        language="ja",
+        aspect_ratio="9:16",
+        style_mode="story",
+        subtitle_language="es",
+        source_video_path="00_source/source.mp4",
+    )
+    assert manifest.grade_preset == "amber_epic"
+    assert manifest.color_atmosphere == "golden hour haze"
+    for scene in manifest.scenes:
+        assert scene.image_prompt.endswith("Color atmosphere: golden hour haze.")
+
+
+def test_plan_to_manifest_caller_look_overrides_plan() -> None:
+    """An explicit caller grade_preset / color_atmosphere always wins."""
+    plan_dict = _plan_dict()
+    plan_dict["grade_preset"] = "amber_epic"
+    plan_dict["color_atmosphere"] = "golden hour haze"
+    plan = GeminiVideoPlan.model_validate(plan_dict)
+    manifest = plan_to_manifest(
+        plan,
+        _plan_segments(),
+        project_slug="test_plan",
+        language="ja",
+        aspect_ratio="9:16",
+        style_mode="story",
+        subtitle_language="es",
+        source_video_path="00_source/source.mp4",
+        grade_preset="cold_noir",
+        color_atmosphere="moonlit teal",
+    )
+    assert manifest.grade_preset == "cold_noir"
+    assert manifest.color_atmosphere == "moonlit teal"
+
+
+# --- Fix 4: subtitle_style=none never burns a stale captions.ass ------------
+
+
+def test_render_final_subtitle_style_none_never_burns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """subtitle_style='none' skips the ass burn even with captions.ass on disk."""
+    project_dir = _assemble_project(
+        tmp_path, manifest_overrides={"subtitle_style": "none"}
+    )
+    env = _assemble_env(monkeypatch)
+    render_final(project_dir)
+    graph = _graph_of(env)
+    assert "[vout]" not in graph
+    assert "captions.ass" not in graph
+    # The stale file is left untouched (only the burn is skipped).
+    assert (project_dir / "04_subtitles" / "captions.ass").is_file()
+
+
+def test_render_final_karaoke_still_burns_captions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Control: the default karaoke style still burns captions.ass."""
+    project_dir = _assemble_project(tmp_path)
+    env = _assemble_env(monkeypatch)
+    render_final(project_dir)
+    graph = _graph_of(env)
+    assert "[vout]" in graph
+    assert "captions.ass" in graph

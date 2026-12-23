@@ -1050,6 +1050,18 @@ def render(
     failures = 0
     client = comfy.default_client()
     try:
+        # --web-refs: fetch references for ALL characters BEFORE casting so
+        # the fresh portraits actually reach cast_characters (ordering fix:
+        # this used to run AFTER the cast, too late to influence it).
+        web_refs_active = web_refs and stage in ("all", "images")
+        if web_refs_active:
+            console.print("Fetching web references for all characters (--web-refs) ...")
+            web_ref_results = ensure_character_refs(
+                manifest.characters, project_dir, context=manifest.title
+            )
+            failures += _print_results(
+                "web-refs", _result_rows(web_ref_results, lambda r: r.name)
+            )
         if manifest.characters:
             v2v_frames_ready = manifest.v2v_mode and all(
                 scene.source_frame_path
@@ -1097,7 +1109,9 @@ def render(
                     for name in manifest.characters
                     if not manifest.character_profiles.get(slugify_name(name))
                 ]
-                if profileless:
+                # web_refs already fetched references for EVERY character —
+                # skip the duplicate profileless subset fetch.
+                if profileless and not web_refs_active:
                     console.print("Ensuring anime references in 00_refs/ ...")
                     ref_results = ensure_character_refs(profileless, project_dir)
                     failures += _print_results("references", _result_rows(ref_results, lambda r: r.name))
@@ -1110,14 +1124,6 @@ def render(
                     character_profiles=manifest.character_profiles,
                 )
                 failures += _print_results("casting", _result_rows(cast_results, lambda r: r.name))
-        if web_refs and stage in ("all", "images"):
-            console.print("Fetching web references for all characters (--web-refs) ...")
-            web_ref_results = ensure_character_refs(
-                manifest.characters, project_dir, context=manifest.title
-            )
-            failures += _print_results(
-                "web-refs", _result_rows(web_ref_results, lambda r: r.name)
-            )
         if stage in ("all", "images"):
             console.print("Rendering keyframes (stage: images) ...")
             image_results = comfy.render_images(

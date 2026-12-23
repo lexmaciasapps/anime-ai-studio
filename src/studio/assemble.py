@@ -192,7 +192,9 @@ def render_final(
     preset raises ``ValueError`` listing the available keys. Per-scene
     ``black_lead_sec`` extends the total duration (black screen + delayed
     audio) and ``fade_in_sec`` dips the video in from black; ``burn_subtitles``
-    False skips the captions.ass overlay entirely.
+    False skips the captions.ass overlay entirely — and a manifest declaring
+    ``subtitle_style == "none"`` never burns subtitles, even when a stale
+    captions.ass is still on disk.
     """
     settings = settings or get_settings()
     manifest = load_manifest(project_dir)
@@ -218,7 +220,9 @@ def render_final(
         cinema_grade=cinema_grade,
         grade_preset=preset,
         letterbox=bars,
-        burn_subtitles=burn_subtitles,
+        # subtitle_style "none" is a hard contract: a stale captions.ass on
+        # disk is NEVER burned, whatever the caller's burn_subtitles flag.
+        burn_subtitles=burn_subtitles and manifest.subtitle_style != "none",
     )
     output = project_dir / OUTPUT_SUBDIR / DRAFT_FILENAME
     output.parent.mkdir(parents=True, exist_ok=True)
