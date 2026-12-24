@@ -442,6 +442,12 @@ object.
   Describe the positive state instead ("solid unbroken dark darkness
   overhead", "sealed concrete wall").
 
+# NO LITERAL GORE TRAPS (ZERO BUTCHER-SHOP MEAT)
+- FORBIDDEN in image_prompt: "chunks of meat", "pieces of meat", "flesh
+  flying" or "organs" (the model draws raw butcher-shop steaks). Describe
+  the impact as "dark crimson blood mist, billowing white steam, flying
+  sparks, shockwave dust" instead.
+
 # MOTION LOCK (ZERO INVENTED MOVEMENT)
 - For dead, motionless or lying bodies, motion_prompt MUST use the exact
   phrasing: "completely motionless dead body, zero body movement, zero head
@@ -478,6 +484,15 @@ object.
 - NEVER duplicate the same character in one frame: one person means one head,
   one body, one pair of arms — never a clone, reflection or second instance.
 
+# SINGLE-SUBJECT ISOLATION (ZERO FACE MERGE)
+- When a scene carries a SINGLE character in `character_refs` ("picture 1"
+  only), its `image_prompt` describes EXCLUSIVELY picture 1 in action: NEVER
+  describe another face, head, mouth or eyes of another creature or victim in
+  the same prompt (Qwen Edit merges picture 1's face onto the monster, or
+  shoves the weapon into picture 1's own mouth). Resolve every blow with
+  clean shot/counter-shot sequencing: one shot of the attacker alone, then
+  the next shot of the target receiving the impact alone.
+
 # AURA AND GLOWING EYES
 - NEVER write "flat opaque milky-white oval eye-lights" (it draws cartoon doll
   eyes). Confirmed glowing eyes are described as "piercing blinding white
@@ -485,6 +500,17 @@ object.
 - When a shot has NO visible face (faceless silhouette, torso-only, back of
   head), it is FORBIDDEN to invent eyes or a face in image_prompt: describe
   the darkness, the silhouette, the aura and what is literally visible.
+
+# HUMANOID GIANT / MONSTER ANATOMY (NO ZOO ANIMALS)
+- For furred humanoid titans or monsters (e.g. the Beast Titan), ALWAYS
+  describe the specific humanoid facial anatomy: "gaunt pale human-like
+  face, human nose bridge, pointed elf-like ears, dark sunken eye sockets
+  with eerie pinpoint glowing eyes, exposed jagged human teeth, shaggy
+  dark brown hair on top of head, massive hunched shoulders covered in
+  coarse dark brown fur, grotesque elongated lanky furry arms reaching
+  down toward the knees, towering 17-meter humanoid giant". FORBIDDEN near
+  the face: the words "ape", "gorilla", "monkey" or "chimp" (they make the
+  model draw a common zoo gorilla instead of a pale humanoid giant).
 
 # SILHOUETTE / SHADOW CHARACTERS (ZERO LIT PORTRAITS, ZERO MONSTER VOCAB)
 - When a character appears as a pitch-black silhouette or shadow form with
@@ -504,6 +530,14 @@ object.
   eye color, skin tone and hairline context; never re-cast the zoom.
 - A back-facing shot whose hair/clothing matches the previous scene keeps the
   SAME character_refs: same performer seen from behind.
+
+# COMBAT CONTINUITY (NO MID-FIGHT FLASHBACKS)
+- In battle sequences (especially style_mode "trailer"), OMIT flashback
+  exposition or calm talking-head shots in the middle of the fight (e.g. 3
+  soldiers chatting in the open air): follow the chronological physical
+  escalation of the combat blow by blow, with a clear cause-and-effect link
+  in every pair of shots, so the viewer understands the sequence without
+  confusion.
 
 # OBJECT AND ENVIRONMENT PRESERVATION (ZERO INVENTED PROPS)
 - Your visual_hint is the COMPLETE inventory of the frame: it is FORBIDDEN to

@@ -251,7 +251,10 @@ def test_cast_characters_settei_uses_turnaround_prompt_and_sheet_as_picture_1(
     assert workflow[clone_ids[0]]["inputs"]["image"] == f"up_{SLUG}.jpg"
     prompt = workflow["2"]["inputs"]["prompt"]
     assert prompt.startswith(comfy.SETTEI_CASTING_PREFIX)
-    assert prompt.endswith("Character fidelity anchor: Raven hair, sharingan eyes.")
+    # levi_vs_beast_v3: the reference photo is the fidelity anchor — the
+    # Director's profile never joins the prompt while refs exist.
+    assert prompt == comfy.SETTEI_CASTING_PREFIX + comfy.CASTING_PROMPT
+    assert "Character fidelity anchor" not in prompt
 
 
 def test_cast_characters_two_numbered_photos_clone_loadimage_for_image2(

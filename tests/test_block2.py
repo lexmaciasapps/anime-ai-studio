@@ -1774,13 +1774,16 @@ def test_casting_prompt_is_fully_neutral() -> None:
     skin tone is preserved 'exactly as drawn', never forced pale/fair. The
     framing clause (head-and-shoulders, no hood/hands/weapons over the face)
     came from the levi_vs_beast run where hoods hid the hairstyle and blades
-    blocked the face; it constrains composition, never appearance."""
+    blocked the face; it constrains composition, never appearance. The
+    levi_vs_beast_v3 audit also dropped the "pose," token: it contradicted
+    that clean studio framing (a pose cannot be "kept" while the framing is
+    reset); expression/accessories/clothing fidelity stays."""
     assert comfy.CASTING_PROMPT == (
         "Convert the 2D anime illustration in picture 1 into an ultra-photorealistic "
         "live-action film photograph. Strictly preserve every exact visual detail "
         "shown in picture 1 without adding, altering, or erasing anything: keep the "
         "exact hairstyle and hair color, exact eye color, exact skin tone, "
-        "exact facial expression, pose, accessories, clothing, and any original "
+        "exact facial expression, accessories, clothing, and any original "
         "facial marks exactly as drawn in picture 1. Only replace the 2D flat "
         "cel-shaded drawing style with realistic human skin pores, individual real "
         "hair strands, and natural fabric texture, shot on 85mm cinema lens with "
@@ -1831,7 +1834,7 @@ def test_casting_prompt_erase_overlays_appends_clause_after_base() -> None:
     )
 
 
-def test_cast_injects_fidelity_anchor_and_preserves_25_steps(tmp_path) -> None:
+def test_cast_never_anchors_profile_over_ref_and_preserves_25_steps(tmp_path) -> None:
     project = tmp_path / "proj"
     refs.ensure_refs_dir(project)
     (project / "00_refs" / "ryomen_sukuna.jpg").write_bytes(jpg_bytes())
@@ -1851,7 +1854,10 @@ def test_cast_injects_fidelity_anchor_and_preserves_25_steps(tmp_path) -> None:
     assert sent_plain[positive]["inputs"]["prompt"] == comfy.CASTING_PROMPT
     assert sent_plain[negative]["inputs"]["prompt"] == ""
 
-    # With a character profile: it is appended as the fidelity anchor.
+    # With a character profile (levi_vs_beast_v3 root-cause fix): the reference
+    # photo IS the fidelity anchor. The Director's text sheet NEVER joins the
+    # Qwen Edit prompt while refs exist — "East Asian + undercut" re-cast Levi
+    # as a shaved military soldier over his official photo.
     anchor_project = tmp_path / "proj_anchor"
     refs.ensure_refs_dir(anchor_project)
     (anchor_project / "00_refs" / "ryomen_sukuna.jpg").write_bytes(jpg_bytes())
@@ -1866,9 +1872,9 @@ def test_cast_injects_fidelity_anchor_and_preserves_25_steps(tmp_path) -> None:
     assert results[0].status == "cast"
     sent = state_anchor["workflows"][0]
     positive, negative = comfy.qwen_text_encode_nodes(sent)
-    anchor = f" Character fidelity anchor: {profile}."
-    assert sent[positive]["inputs"]["prompt"].endswith(anchor)
-    assert sent[positive]["inputs"]["prompt"].startswith(comfy.CASTING_PROMPT)
+    assert sent[positive]["inputs"]["prompt"] == comfy.CASTING_PROMPT
+    assert "Character fidelity anchor" not in sent[positive]["inputs"]["prompt"]
+    assert "undercut" not in sent[positive]["inputs"]["prompt"].lower()
     # Negative prompt stays empty so nothing pushes the model to erase tattoos
     # or dye anime hair back to natural colors.
     assert sent[negative]["inputs"]["prompt"] == ""

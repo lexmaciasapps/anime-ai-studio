@@ -38,10 +38,12 @@ import warnings
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import httpx
 import websockets.asyncio.client
+from PIL import Image
 from websockets.exceptions import WebSocketException
 
 from studio.config import Settings, get_settings
@@ -137,13 +139,16 @@ _RENDER_ERRORS = (httpx.HTTPError, OSError, RuntimeError, ValueError, KeyError)
 # whatever the character's ethnicity. The framing clause (head-and-shoulders,
 # no hood/hands/weapons over the face) constrains composition, never
 # appearance — it came from the levi_vs_beast run where hoods hid the
-# hairstyle and blades blocked the face.
+# hairstyle and blades blocked the face. The "pose," fidelity token was
+# dropped in the levi_vs_beast_v3 audit: it contradicted that clean studio
+# framing (a pose cannot be "kept" while hands, weapons and hoods are
+# stripped from the face).
 CASTING_PROMPT = (
     "Convert the 2D anime illustration in picture 1 into an ultra-photorealistic "
     "live-action film photograph. Strictly preserve every exact visual detail "
     "shown in picture 1 without adding, altering, or erasing anything: keep the "
     "exact hairstyle and hair color, exact eye color, exact skin tone, "
-    "exact facial expression, pose, accessories, clothing, and any original "
+    "exact facial expression, accessories, clothing, and any original "
     "facial marks exactly as drawn in picture 1. Only replace the 2D flat "
     "cel-shaded drawing style with realistic human skin pores, individual real "
     "hair strands, and natural fabric texture, shot on 85mm cinema lens with "
@@ -1241,6 +1246,38 @@ def _is_settei_sheet(path: Path) -> bool:
     return path.stem.endswith("_settei")
 
 
+def _normalize_ref_aspect(image_path: Path, *, landscape: bool, dest_dir: Path) -> Path:
+    """Center-crop a horizontal reference to a 3:4 vertical frame (9:16 reels).
+
+    A 16:9 web reference (levi_vs_beast_v3: ``beast_titan.jpg``) fed to
+    ``FluxKontextImageScale`` drags the whole portrait AND every keyframe of a
+    9:16 project horizontal. When the project is 9:16 (``landscape=False``)
+    and the reference is horizontal (``width > height``), crop the CENTER to a
+    3:4 vertical window (``new_w = max(64, round(height * 0.75))``,
+    horizontally centered, full height kept) and save it as a temp PNG in
+    ``dest_dir``; the original file is NEVER mutated. Vertical references,
+    16:9 projects and unreadable images all return ``image_path`` untouched
+    (fail-safe: corrupt references and fake-byte fixtures keep uploading under
+    their original names).
+    """
+    if landscape:
+        return image_path
+    try:
+        with Image.open(image_path) as img:
+            width, height = img.size
+            if width <= height:
+                return image_path
+            new_w = max(64, round(height * 0.75))
+            left = (width - new_w) // 2
+            cropped = img.crop((left, 0, left + new_w, height))
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest = dest_dir / f"{image_path.stem}_vertical.png"
+            cropped.save(dest, format="PNG")
+            return dest
+    except (OSError, ValueError):  # corrupt/non-image reference: keep original
+        return image_path
+
+
 def _casting_prompt(
     refs: list[Path], profile: str = "", *, erase_overlays: bool = False
 ) -> str:
@@ -1470,6 +1507,20 @@ def _project_v2v_mode(project_dir: Path) -> bool:
         return False
 
 
+def _project_landscape(project_dir: Path) -> bool:
+    """True when the project manifest declares a 16:9 aspect (unreadable -> False).
+
+    Drives casting reference normalization: a 9:16 project center-crops
+    horizontal web references to a vertical 3:4 frame before upload (the
+    levi_vs_beast_v3 16:9 beast_titan.jpg dragged every keyframe landscape).
+    The fail-safe False never crops when the manifest cannot be read.
+    """
+    try:
+        return load_manifest(project_dir).aspect_ratio == "16:9"
+    except (OSError, ValueError):
+        return False
+
+
 def _v2v_auto_ref_has_clear_face(
     candidate: Path, name: str, profile: str, settings: Settings
 ) -> bool:
@@ -1528,10 +1579,16 @@ def cast_characters(
     second close-up joins as picture 2); 2-3 multi-angle photos are uploaded
     together with the triangulation prompt (cloned ``LoadImage`` nodes wire
     ``image2``/``image3``); a single photo uses the universal
-    :data:`CASTING_PROMPT` (empty negative prompt). When
-    ``character_profiles[slug]`` is non-empty, it is appended as a ``Character
-    fidelity anchor`` so the fixed visual sheet survives the 2D -> live-action
-    translation. The workflow's 25-step non-turbo path is never modified.
+    :data:`CASTING_PROMPT` (empty negative prompt). The Director's
+    ``character_profiles`` sheet NEVER joins as a ``Character fidelity
+    anchor`` while references exist: the photo itself is the source of truth
+    for hairstyle and face (levi_vs_beast_v3: "East Asian + undercut" re-cast
+    Levi as a shaved military soldier over his official photo). Profiles
+    survive only for the Z-Image text-only fallback (no photo) and the VLM
+    reconciliation gate. In 9:16 projects horizontal references are
+    center-cropped to a vertical 3:4 frame before upload (temp copies only;
+    ``00_refs/`` is never mutated). The workflow's 25-step non-turbo path is
+    never modified.
 
     Bloque 7 hybrid auto-cast: in a ``v2v_mode`` project a character with NO
     references in ``00_refs/`` is cast from its source frames — the best
@@ -1558,6 +1615,10 @@ def cast_characters(
     # erased from the portrait (see _OVERLAY_ERASE_CLAUSE). Computed once:
     # the manifest cannot change mid-cast.
     erase_overlays = _project_v2v_mode(project_dir)
+    # 9:16 projects center-crop horizontal web references to a vertical frame
+    # before upload (levi_vs_beast_v3). Computed once: the manifest cannot
+    # change mid-cast. Fail-safe False when the manifest is unreadable.
+    landscape = _project_landscape(project_dir)
     results: list[CastResult] = []
     try:
         for name in characters:
@@ -1712,27 +1773,38 @@ def cast_characters(
                     )
                 )
                 continue
-            # v2v casting is FAITHFUL (root-cause fix, gon_vs_pitou_v5): the
-            # reference is a frame of the source video and the portrait must
-            # reproduce that person literally, so the Director's text profile
-            # — which carried clothing/androgynous traits that steered Qwen
-            # Edit toward an INVENTED identity (Pitou cast as a man in
-            # shorts) — never joins as a fidelity anchor. Classic casting
-            # keeps the profile anchor.
-            prompt = _casting_prompt(
-                refs,
-                "" if erase_overlays else (character_profiles or {}).get(slug, ""),
-                erase_overlays=erase_overlays,
-            )
+            # The reference photo IS the fidelity anchor (root-cause fix,
+            # levi_vs_beast_v3): the Director's text sheet — which carried
+            # traits like "East Asian + undercut" that re-cast Levi as a
+            # shaved military soldier over his official photo — NEVER joins
+            # the Qwen Edit prompt while references exist. v2v casting stays
+            # faithful for the same reason (gon_vs_pitou_v5: the profile
+            # steered Qwen Edit toward an INVENTED identity, Pitou cast as a
+            # man in shorts). Profiles survive only for the Z-Image no-photo
+            # fallback and the VLM reconciliation gate.
+            prompt = _casting_prompt(refs, "", erase_overlays=erase_overlays)
             # Settei case: the sheet is picture 1 and at most one extra face
             # close-up joins as picture 2. Multi-angle case: every numbered
             # photo (2-3) is uploaded; patch_qwen_edit_workflow clones the
             # LoadImage nodes and wires image2/image3.
             upload_refs = refs[:2] if _is_settei_sheet(refs[0]) else refs
             try:
-                uploaded_images = [
-                    upload_image(client, base_url, ref) for ref in upload_refs
-                ]
+                # 9:16 projects center-crop horizontal references to a vertical
+                # 3:4 frame before upload (levi_vs_beast_v3: the 16:9
+                # beast_titan.jpg dragged scenes 02/05/08/11 landscape through
+                # FluxKontextImageScale). Normalized copies live in a
+                # TemporaryDirectory: 00_refs/ is NEVER mutated.
+                with TemporaryDirectory() as norm_dir:
+                    normalized_refs = [
+                        _normalize_ref_aspect(
+                            ref, landscape=landscape, dest_dir=Path(norm_dir)
+                        )
+                        for ref in upload_refs
+                    ]
+                    uploaded_images = [
+                        upload_image(client, base_url, ref)
+                        for ref in normalized_refs
+                    ]
                 workflow = patch_qwen_edit_workflow(
                     load_workflow(QWEN_WORKFLOW),
                     uploaded_images=uploaded_images,

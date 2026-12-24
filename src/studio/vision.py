@@ -724,7 +724,10 @@ def audit_keyframes(
 #: character name and series context, and judges IDENTITY first
 #: (``same_character`` — a Wiki logo/cosplay sheet is not the character)
 #: plus candidate ``quality_score`` (1-5) so rejected refs can be replaced
-#: by the best same-character web candidate (levi_vs_beast_v2).
+#: by the best same-character web candidate (levi_vs_beast_v2). The v3 audit
+#: showed the bare scale still let a distant action capture (tiny face) win:
+#: the score now explicitly rewards close-ups/busts and penalizes full-body
+#: long shots with tiny/occluded/blurry faces.
 RECONCILE_PROMPT = (
     "You are auditing a live-action casting sheet for the anime character "
     "{name} (series: \"{series}\") against the OFFICIAL character reference "
@@ -737,8 +740,12 @@ RECONCILE_PROMPT = (
     "below. If the sheet contradicts the reference (wrong species or build, "
     "wrong hair, wrong gender, invented traits), set discrepancy=true and "
     "rewrite the sheet from what the image literally shows. Also rate the "
-    "image 1-5 for use as a casting reference (5 = sharp, clear, well-lit "
-    "portrait; 1 = unusable). Reply with ONE single JSON object and nothing "
+    "image 1-5 for use as a casting reference: 5 = a clean, sharp, well-lit "
+    "CLOSE-UP or bust where the facial features are clearly visible; 3-4 = a "
+    "usable medium shot; 1-2 = a full-body long shot where the face is tiny, "
+    "hidden by motion lines or smoke, or blurry (a distant action capture "
+    "never outscores a close face portrait). Reply with ONE single JSON "
+    "object and nothing "
     "else, matching exactly this structure: "
     '{{"same_character": true, "quality_score": 5, "apparent_gender": '
     '"male|female|non_human", "visual_traits": "3-8 short factual traits '

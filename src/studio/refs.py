@@ -62,7 +62,14 @@ _WEB_REF_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
-_WEB_REF_HEADERS = {"User-Agent": _WEB_REF_USER_AGENT}
+#: static.wikia.nocookie.net ALSO 403s requests without a fandom Referer
+#: (levi_vs_beast_v3: the Beast Titan web photo came back 403 Forbidden), so
+#: every download carries Referer + Accept alongside the browser UA.
+_WEB_REF_HEADERS = {
+    "User-Agent": _WEB_REF_USER_AGENT,
+    "Referer": "https://www.fandom.com/",
+    "Accept": "image/avif,image/webp,image/*,*/*;q=0.8",
+}
 
 # Page-based query: never answers HTTP 404 when there is no exact match.
 _ANILIST_CHARACTERS_QUERY = """\
