@@ -115,37 +115,60 @@ def _load_vlm(model_id: str, device: str) -> tuple[Any, Any]:
     return model, processor
 
 
+def _generate_for_images(
+    model: Any,
+    processor: Any,
+    image_paths: list[Path] | tuple[Path, ...],
+    prompt_text_block: str,
+    *,
+    max_new_tokens: int = 256,
+) -> str:
+    """Several images + one prompt block -> one decoded generation.
+
+    Shared chat-template/generation mechanics for every VLM pass: the
+    factual :data:`VISION_PROMPT` descriptions and the auto-QA keyframe
+    audit send a single frame, while the hybrid supervisor
+    (:mod:`studio.supervisor`) sends a ``[portrait_real, source_frame,
+    keyframe]`` triple per scene through ONE inference. One ``image``
+    placeholder per file, then the text block; bfloat16 SDPA model, greedy
+    decode. ``max_new_tokens`` defaults above :data:`MAX_NEW_TOKENS`
+    because supervisor verdicts are longer strict-JSON payloads.
+    """
+    import torch
+    from PIL import Image
+
+    images = [Image.open(path).convert("RGB") for path in image_paths]
+    content: list[dict[str, Any]] = [{"type": "image"} for _ in images]
+    content.append({"type": "text", "text": prompt_text_block})
+    messages = [{"role": "user", "content": content}]
+    prompt_text = processor.apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=True
+    )
+    inputs = processor(text=[prompt_text], images=images, return_tensors="pt")
+    inputs = inputs.to(model.device)
+    with torch.inference_mode():
+        generated = model.generate(
+            **inputs, max_new_tokens=max_new_tokens, do_sample=False
+        )
+    new_tokens = generated[0][inputs.input_ids.shape[1] :]
+    return processor.batch_decode([new_tokens], skip_special_tokens=True)[0].strip()
+
+
 def _generate_for_image(
     model: Any, processor: Any, frame_path: Path, prompt_text_block: str
 ) -> str:
     """One frame + one prompt block -> one decoded generation.
 
-    Shared chat-template/generation mechanics for every VLM pass (the
-    factual :data:`VISION_PROMPT` descriptions and the auto-QA keyframe
-    audit): bfloat16 SDPA model, greedy decode, ``MAX_NEW_TOKENS`` cap.
+    Thin single-image wrapper around :func:`_generate_for_images`, keeping
+    the original ``MAX_NEW_TOKENS`` cap for every single-frame VLM pass.
     """
-    import torch
-    from PIL import Image
-
-    image = Image.open(frame_path).convert("RGB")
-    messages = [
-        {
-            "role": "user",
-            "content": [
-                {"type": "image"},
-                {"type": "text", "text": prompt_text_block},
-            ],
-        }
-    ]
-    prompt_text = processor.apply_chat_template(
-        messages, tokenize=False, add_generation_prompt=True
+    return _generate_for_images(
+        model,
+        processor,
+        [frame_path],
+        prompt_text_block,
+        max_new_tokens=MAX_NEW_TOKENS,
     )
-    inputs = processor(text=[prompt_text], images=[image], return_tensors="pt")
-    inputs = inputs.to(model.device)
-    with torch.inference_mode():
-        generated = model.generate(**inputs, max_new_tokens=MAX_NEW_TOKENS, do_sample=False)
-    new_tokens = generated[0][inputs.input_ids.shape[1] :]
-    return processor.batch_decode([new_tokens], skip_special_tokens=True)[0].strip()
 
 
 def _describe_frame(
@@ -519,26 +542,36 @@ def scene_is_colossal(
 ) -> bool:
     """True when the manifest casts a colossal subject for this scene.
 
-    Mechanical signal only — never a VLM guess: a colossal marker
-    (:data:`_COLOSSAL_MARKER_RE`: titan/giant/colossal/kaiju/17-meter/
-    towering/monstrous giant, case-insensitive) appears in the scene's
-    ``image_prompt`` OR in any ``character_profiles`` entry referenced by
-    ``character_refs``, AND the framing is not a pure face close-up or
-    macro detail (:data:`_NON_SCALE_SHOT_TYPES` — no full-body scale to
-    judge). Used by auto-QA to brief the inspector about the >15 m scale
+    Mechanical signal only — never a VLM guess, and PROFILE-FIRST: when the
+    scene's ``character_refs`` are catalogued in ``character_profiles``,
+    the referenced profiles decide (a colossal marker —
+    :data:`_COLOSSAL_MARKER_RE`: titan/giant/colossal/kaiju/17-meter/
+    towering/monstrous giant, case-insensitive — inside ANY referenced
+    profile) and ``image_prompt`` is deliberately ignored. A human scene
+    whose prompt mentions a colossal prop (``giant ankle``) must never be
+    classified colossal: the levi_vs_beast_v4 scene-08 retry used that
+    prompt-only signal and turned Levi into a 17-meter giant. The bare
+    ``image_prompt`` regex survives ONLY as the uncatalogued fallback
+    (no ``character_refs`` or no slug carries a profile). Colossal scenes
+    also require a framing with full-body scale to judge: pure face
+    close-ups and macro details (:data:`_NON_SCALE_SHOT_TYPES`) are always
+    False. Used by auto-QA to brief the inspector about the >15 m scale
     expectation and to suppress ``broken_scale`` false positives on normal
     human shots.
     """
     if (scene.shot_type or "") in _NON_SCALE_SHOT_TYPES:
         return False
-    if _COLOSSAL_MARKER_RE.search(scene.image_prompt or ""):
-        return True
     if character_profiles:
-        for slug in scene.character_refs:
-            profile = character_profiles.get(slug, "")
-            if _COLOSSAL_MARKER_RE.search(profile):
-                return True
-    return False
+        referenced_profiles = [
+            profile
+            for slug in scene.character_refs
+            if (profile := character_profiles.get(slug))
+        ]
+        if referenced_profiles:
+            return any(
+                _COLOSSAL_MARKER_RE.search(profile) for profile in referenced_profiles
+            )
+    return bool(_COLOSSAL_MARKER_RE.search(scene.image_prompt or ""))
 
 
 def _audit_scene_context(

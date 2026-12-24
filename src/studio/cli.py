@@ -13,7 +13,7 @@ from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
-from studio import comfy, tiktok, vram
+from studio import comfy, supervisor, tiktok, vram
 from studio.assemble import render_final
 from studio.config import get_settings
 from studio.director import (
@@ -1051,6 +1051,19 @@ def render(
             ),
         ),
     ] = False,
+    supervise: Annotated[
+        bool,
+        typer.Option(
+            "--supervise",
+            help=(
+                "Run the hybrid visual supervisor after the images stage: "
+                "keyframes are verified against the cast identity portraits "
+                "and the script (Gemini when GEMINI_API_KEY is set, local "
+                "Qwen3-VL otherwise) and mismatched scenes are auto-fixed "
+                "and re-rendered."
+            ),
+        ),
+    ] = False,
     no_refs: Annotated[
         bool,
         typer.Option(
@@ -1235,6 +1248,46 @@ def render(
                         )
                 else:
                     console.print("Auto-QA: skipped (no new keyframes rendered).")
+            # Hybrid visual supervisor: the second quality gate — keyframe
+            # identity vs the 00_refs cast portraits, story vs the script
+            # ground truth and objective sanity. Mismatched scenes get their
+            # image_prompt rewritten (color atmosphere preserved), are marked
+            # needs_redo and are re-rendered one by one BEFORE any clip
+            # spends GPU time on a defective keyframe. Single --scene runs
+            # skip it: a targeted re-render is already deliberate.
+            if supervise and scene is None:
+                console.print("Supervisor: hybrid visual supervision ...")
+                sup_result = supervisor.supervise_keyframes(
+                    project_dir,
+                    manifest,
+                    settings=settings,
+                    client=client,
+                    no_unload=no_unload,
+                )
+                sup_backend = sup_result.get("backend", "?")
+                sup_fixed = sup_result.get("fixed_scenes", [])
+                sup_issues = sup_result.get("issues", [])
+                if sup_backend == "skipped":
+                    console.print(
+                        "[yellow]Supervisor: skipped (no backend available).[/yellow]"
+                    )
+                elif sup_fixed:
+                    console.print(
+                        f"[green]Supervisor ({sup_backend}): fixed "
+                        f"{len(sup_fixed)} scene(s) "
+                        f"({', '.join(f'{s:02d}' for s in sup_fixed)}) — "
+                        "re-rendered.[/green]"
+                    )
+                elif sup_issues:
+                    console.print(
+                        f"[yellow]Supervisor ({sup_backend}): {len(sup_issues)} "
+                        "issue(s) reported (no fix applied).[/yellow]"
+                    )
+                else:
+                    console.print(
+                        f"[green]Supervisor ({sup_backend}): all keyframes "
+                        "match.[/green]"
+                    )
         if stage in ("all", "clips"):
             console.print(f"Rendering clips (stage: clips, backend: {backend}) ...")
             clip_results = comfy.render_clips(
@@ -1331,6 +1384,126 @@ def audit(
         )
     else:
         console.print(f"[green]All {len(verdicts)} keyframe(s) passed.[/green]")
+
+
+@app.command()
+def supervise(
+    project_dir: Annotated[
+        Path,
+        typer.Argument(exists=True, file_okay=False, help="Project directory (with manifest.json)."),
+    ],
+    local_only: Annotated[
+        bool,
+        typer.Option(
+            "--local-only",
+            help="Skip Gemini: run the local Qwen3-VL supervisor directly.",
+        ),
+    ] = False,
+    no_fix: Annotated[
+        bool,
+        typer.Option(
+            "--no-fix",
+            help="Report the issues without rewriting prompts or re-rendering.",
+        ),
+    ] = False,
+    no_unload: Annotated[
+        bool,
+        typer.Option("--no-unload", help="Skip the Strata VRAM unload handshake."),
+    ] = False,
+) -> None:
+    """Hybrid visual supervisor: verify keyframes against cast identities and the script.
+
+    Gemini (route B) supervises the episode through labeled contact sheets
+    (keyframes ``S01..``, cast ``REF: <slug>``, optional source frames) when
+    ``GEMINI_API_KEY`` is set; ANY API failure (429/503/quota/auth) or the
+    missing key falls back to the local Qwen3-VL supervisor (route A), which
+    compares ``[portrait_real, source_frame, keyframe]`` per scene in one
+    inference. Mismatched scenes get their ``image_prompt`` rewritten (the
+    identity pinned to the REF portrait, the ``Color atmosphere:`` suffix
+    preserved), are marked ``needs_redo`` and are re-rendered one by one —
+    only the flagged scenes spend GPU time. ``--local-only`` forces route A,
+    ``--no-fix`` is a pure inspection (no ComfyUI client, no VRAM handshake).
+    """
+    manifest = _load_manifest(project_dir)
+    settings = get_settings()
+    use_gemini = False if local_only else None
+    auto_fix = not no_fix
+    client = None
+    if auto_fix:
+        _comfy_preflight(settings)
+        if not no_unload:
+            console.print("Unloading Strata from VRAM ...")
+            vram.unload_strata(settings=settings)
+        client = comfy.default_client()
+    try:
+        result = supervisor.supervise_keyframes(
+            project_dir,
+            manifest,
+            settings=settings,
+            use_gemini=use_gemini,
+            auto_fix=auto_fix,
+            no_unload=no_unload,
+            client=client,
+        )
+    except Exception as exc:  # CLI boundary: report, don't traceback
+        console.print(f"[red]Supervisor failed: {escape(str(exc))}[/red]")
+        raise typer.Exit(code=1) from exc
+    finally:
+        # VRAM is handed back even on halfway failure (same rule as render).
+        if client is not None:
+            client.close()
+        if auto_fix:
+            console.print("Freeing ComfyUI memory ...")
+            vram.free_comfyui(settings=settings)
+    backend = result.get("backend", "?")
+    if backend == "skipped":
+        console.print(
+            "[yellow]Supervisor: nothing to supervise (no keyframes on disk, "
+            "or no vision backend available).[/yellow]"
+        )
+        return
+    issues = result.get("issues", [])
+    table = Table(title=f"Visual supervisor ({backend})")
+    table.add_column("scene")
+    table.add_column("defect")
+    table.add_column("reason", max_width=72)
+    table.add_column("fix")
+    for issue in issues:
+        table.add_row(
+            f"scene {issue['scene_id']:02d}",
+            f"[red]{issue['defect']}[/red]",
+            escape(str(issue.get("reason", ""))),
+            "rewritten" if issue.get("fixed_image_prompt") else "none",
+        )
+    console.print(table)
+    fixed = result.get("fixed_scenes", [])
+    retried = result.get("retried", [])
+    if fixed:
+        console.print(
+            f"[green]{len(fixed)} scene(s) fixed and re-rendered: "
+            f"{', '.join(f'{s:02d}' for s in fixed)}.[/green]"
+        )
+    elif issues:
+        console.print(
+            f"[yellow]{len(issues)} issue(s) reported; no fix applied "
+            "(--no-fix or no corrected prompt).[/yellow]"
+        )
+    else:
+        console.print(
+            "[green]All keyframes match the cast identities and the script.[/green]"
+        )
+    if retried:
+        retry_table = Table(title="Supervisor re-renders")
+        retry_table.add_column("scene")
+        retry_table.add_column("status")
+        retry_table.add_column("detail", max_width=72)
+        for row in retried:
+            retry_table.add_row(
+                f"scene {row['scene_id']:02d}",
+                row.get("status", "?"),
+                escape(str(row.get("detail", ""))),
+            )
+        console.print(retry_table)
 
 
 @app.command()
@@ -1711,6 +1884,16 @@ def build(
             ),
         ),
     ] = False,
+    supervise: Annotated[
+        bool,
+        typer.Option(
+            "--supervise",
+            help=(
+                "Run the hybrid visual supervisor after the images stage "
+                "(see 'studio render --supervise')."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Run everything pending in order: render -> foley -> music -> tts -> subtitles -> assemble."""
     render(
@@ -1723,6 +1906,7 @@ def build(
         vace=vace,
         backend=backend,
         no_qa=no_qa,
+        supervise=supervise,
     )
     if stop_after_images:
         console.print(

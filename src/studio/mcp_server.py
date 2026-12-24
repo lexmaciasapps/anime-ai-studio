@@ -16,7 +16,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from studio import comfy, tiktok, vram
+from studio import comfy, supervisor, tiktok, vram
 from studio.assemble import render_final
 from studio.comfy import load_manifest
 from studio.config import get_settings
@@ -766,6 +766,56 @@ def audit_episode(
             else "all audited keyframes passed"
         ),
     }
+
+
+@server.tool()
+def supervise_episode(
+    project: str,
+    auto_fix: bool = True,
+    use_gemini: bool | None = None,
+    no_unload: bool = False,
+) -> dict:
+    """Hybrid visual supervisor: verify keyframes against cast identities + the script.
+
+    Gemini (route B) supervises the episode through labeled contact sheets
+    (keyframes ``S01..``, cast ``REF: <slug>``, optional source frames) when
+    ``GEMINI_API_KEY`` is set; ANY API failure (429/503/quota/auth) or the
+    missing key falls back to the local Qwen3-VL supervisor (route A), which
+    compares ``[portrait_real, source_frame, keyframe]`` per scene. With
+    ``auto_fix=True`` (default) mismatched scenes get their ``image_prompt``
+    rewritten (color atmosphere preserved, seed cleared), are marked
+    ``needs_redo`` and are re-rendered one by one: ComfyUI is health-checked
+    first and its memory freed afterwards. ``use_gemini=False`` forces the
+    local route, ``auto_fix=False`` is a pure inspection (no ComfyUI client,
+    no VRAM handshake). Returns ``{"project_id", "backend", "issues",
+    "fixed_scenes", "retried"}``; ``backend`` is ``gemini``, ``local_vlm``
+    or ``skipped`` (no keyframes on disk / no backend available).
+    """
+    project_dir = _resolve_project_dir(project)
+    settings = get_settings()
+    manifest = load_manifest(project_dir)
+    client = None
+    if auto_fix:
+        vram.check_comfyui_health(settings=settings)
+        client = comfy.default_client()
+    try:
+        result = supervisor.supervise_keyframes(
+            project_dir,
+            manifest,
+            settings=settings,
+            auto_fix=auto_fix,
+            use_gemini=use_gemini,
+            no_unload=no_unload,
+            client=client,
+        )
+    finally:
+        # Same rule as render_episode: the client closes and VRAM is freed
+        # even on halfway failure.
+        if client is not None:
+            client.close()
+        if auto_fix:
+            vram.free_comfyui(settings=settings)
+    return {"project_id": manifest.project_id, **result}
 
 
 @server.tool()
