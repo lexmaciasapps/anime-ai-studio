@@ -31,7 +31,7 @@ import pytest
 from PIL import Image
 from typer.testing import CliRunner
 
-from studio import cli, comfy, gemini_director, mcp_server, vision, vram
+from studio import cli, comfy, gemini_director, mcp_server, refs, vision, vram
 from studio.config import Settings
 from studio.gemini_director import (
     GEMINI_SYSTEM_PROMPT,
@@ -620,6 +620,185 @@ def test_reconcile_performs_the_vram_handshake_on_cuda(
     )
     assert events[:2] == ["unload", "free"]
     assert "gen" in events
+
+
+def test_reconcile_prompt_pins_identity_and_quality_keys() -> None:
+    """The reconcile prompt carries the identity judge (same_character), the
+    candidate quality gate (quality_score) and the character/series context
+    so the VLM knows WHO it is auditing."""
+    prompt = vision.RECONCILE_PROMPT
+    assert "same_character" in prompt
+    assert "quality_score" in prompt
+    assert "{name}" in prompt
+    assert "{series}" in prompt
+    assert "{profile}" in prompt
+
+
+def test_reconcile_rejects_wrong_reference_and_refetches_candidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """levi_vs_beast_v2: a Wiki logo/cosplay sheet was accepted as the
+    character reference. The VLM now judges identity (same_character); a
+    False verdict rejects the sheet, deletes it (never the *_real.png
+    portrait) and re-fetches web candidates, keeping the best
+    same-character one."""
+    project = _write_project(
+        tmp_path,
+        _manifest_dict(
+            characters=["Levi Ackerman"],
+            character_profiles={"levi_ackerman": "pale slim man, black undercut"},
+        ),
+    )
+    refs_dir = project / "00_refs"
+    (refs_dir / "levi_ackerman_settei.jpg").write_bytes(_PNG)
+    (refs_dir / "levi_ackerman_real.png").write_bytes(_PNG)  # portrait: never deleted
+    manifest = _load_manifest(project)
+    # VLM replies in order: (1) settei -> wrong character, (2) candidate A
+    # -> same character, mediocre score, (3) candidate B -> same character,
+    # best score AND a profile correction.
+    responses = [
+        json.dumps(
+            {
+                "same_character": False,
+                "apparent_gender": "male",
+                "visual_traits": "anime logo collage",
+                "discrepancy": False,
+                "corrected_profile": "",
+            }
+        ),
+        json.dumps(
+            {
+                "same_character": True,
+                "quality_score": 2,
+                "apparent_gender": "male",
+                "visual_traits": "blurry distant shot",
+                "discrepancy": False,
+                "corrected_profile": "",
+            }
+        ),
+        json.dumps(
+            {
+                "same_character": True,
+                "quality_score": 5,
+                "apparent_gender": "male",
+                "visual_traits": "slim soldier, black undercut",
+                "discrepancy": True,
+                "corrected_profile": "pale slim man, black undercut, Survey Corps jacket",
+            }
+        ),
+    ]
+    prompts: list[str] = []
+
+    def fake_generate(model: Any, processor: Any, path: Any, prompt: str) -> str:
+        prompts.append(prompt)
+        return responses[len(prompts) - 1]
+
+    monkeypatch.setattr(
+        vision, "_load_vlm", lambda model, device: (object(), object())
+    )
+    monkeypatch.setattr(vision, "_generate_for_image", fake_generate)
+    cand_a = tmp_path / "cand_a.jpg"
+    cand_b = tmp_path / "cand_b.jpg"
+    cand_a.write_bytes(_PNG)
+    cand_b.write_bytes(_PNG)
+    fetched: list[dict[str, Any]] = []
+
+    def fake_candidates(
+        name: str,
+        *,
+        context: str = "",
+        max_candidates: int = 3,
+        client: Any = None,
+        dest_dir: Path,
+    ) -> list[Path]:
+        fetched.append({"name": name, "context": context, "dest_dir": dest_dir})
+        return [cand_a, cand_b]
+
+    monkeypatch.setattr(refs, "search_web_ref_candidates", fake_candidates)
+    persisted: list[Path] = []
+    monkeypatch.setattr(
+        comfy,
+        "persist_manifest",
+        lambda project_dir, manifest: persisted.append(project_dir),
+    )
+    report = vision.reconcile_character_profiles(
+        project, manifest, settings=make_settings(vision_device="cpu")
+    )
+    # wrong sheet deleted; the cast portrait is never touched
+    assert not (refs_dir / "levi_ackerman_settei.jpg").exists()
+    assert (refs_dir / "levi_ackerman_real.png").is_file()
+    # the best candidate (quality 5) was copied to <slug>.jpg
+    assert (refs_dir / "levi_ackerman.jpg").is_file()
+    # the winning candidate carried a correction -> profile refined + persisted
+    assert manifest.character_profiles["levi_ackerman"] == (
+        "pale slim man, black undercut, Survey Corps jacket"
+    )
+    assert persisted == [project]
+    entry = report["levi_ackerman"]
+    assert entry["rejected_wrong_ref"] == "true"
+    assert entry["discrepancy"] == "true"
+    assert entry["corrected_profile"] == manifest.character_profiles["levi_ackerman"]
+    assert entry["observed_traits"] == "slim soldier, black undercut"
+    # the prompt carried the character name and the series context
+    assert "Levi Ackerman" in prompts[0]
+    # context: no anime_series on the manifest -> title fallback
+    assert fetched[0]["name"] == "Levi Ackerman"
+    assert fetched[0]["context"] == "Fidelity Episode"
+
+
+def test_reconcile_rejected_ref_leaves_no_reference_when_candidates_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """All web candidates also fail the identity judge: 00_refs/ is left
+    empty for the slug (a wrong sheet is worse than none) and the profile
+    is untouched (nothing to persist)."""
+    project = _write_project(
+        tmp_path,
+        _manifest_dict(
+            characters=["Levi Ackerman"],
+            character_profiles={"levi_ackerman": "pale slim man"},
+        ),
+    )
+    (project / "00_refs" / "levi_ackerman_settei.jpg").write_bytes(_PNG)
+    manifest = _load_manifest(project)
+    responses = [
+        json.dumps({"same_character": False, "visual_traits": "wiki logo",
+                    "discrepancy": False, "corrected_profile": ""}),
+        json.dumps({"same_character": False, "quality_score": 1,
+                    "visual_traits": "cosplay photo", "discrepancy": False,
+                    "corrected_profile": ""}),
+    ]
+    calls: list[str] = []
+
+    def fake_generate(model: Any, processor: Any, path: Any, prompt: str) -> str:
+        calls.append(prompt)
+        return responses[len(calls) - 1]
+
+    monkeypatch.setattr(
+        vision, "_load_vlm", lambda model, device: (object(), object())
+    )
+    monkeypatch.setattr(vision, "_generate_for_image", fake_generate)
+    cand_x = tmp_path / "cand_x.jpg"
+    cand_x.write_bytes(_PNG)
+    monkeypatch.setattr(
+        refs, "search_web_ref_candidates", lambda name, **kw: [cand_x]
+    )
+    persisted: list[Path] = []
+    monkeypatch.setattr(
+        comfy,
+        "persist_manifest",
+        lambda project_dir, manifest: persisted.append(project_dir),
+    )
+    report = vision.reconcile_character_profiles(
+        project, manifest, settings=make_settings(vision_device="cpu")
+    )
+    assert not (project / "00_refs" / "levi_ackerman_settei.jpg").exists()
+    assert not (project / "00_refs" / "levi_ackerman.jpg").exists()
+    assert manifest.character_profiles["levi_ackerman"] == "pale slim man"
+    assert persisted == []  # nothing changed -> no persist
+    assert report["levi_ackerman"]["rejected_wrong_ref"] == "true"
+    assert report["levi_ackerman"]["discrepancy"] == "false"
+    assert report["levi_ackerman"]["corrected_profile"] == "pale slim man"
 
 
 # ---------------------------------------------------------------------------

@@ -312,6 +312,7 @@ def test_system_prompt_pins_hard_rules_and_section_selection() -> None:
         "hiragana/katakana ONLY, never kanji",
         "SCRIPT LOCK",
         "Never invent characters that do not appear in the source",
+        "camera tracks the subject keeping them centered in frame",
     ):
         assert needle in GEMINI_SYSTEM_PROMPT, needle
 

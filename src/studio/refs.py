@@ -14,8 +14,10 @@ never reach the pipeline.
 from __future__ import annotations
 
 import io
+import re
 import warnings
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from pathlib import Path
 
 import httpx
@@ -53,6 +55,13 @@ _WEB_REF_MIN_LUMA = 10.0
 _WEB_REF_MAX_LUMA = 248.0
 #: Only the first N search results are tried (each download costs a request).
 _WEB_SEARCH_MAX_RESULTS = 6
+#: Browser User-Agent sent with every DuckDuckGo image search: the endpoint
+#: silently rate-limits obvious bot UAs (zero results, no error).
+_WEB_REF_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
+_WEB_REF_HEADERS = {"User-Agent": _WEB_REF_USER_AGENT}
 
 # Page-based query: never answers HTTP 404 when there is no exact match.
 _ANILIST_CHARACTERS_QUERY = """\
@@ -62,6 +71,13 @@ query ($name: String) {
       name {
         full
         native
+        alternative
+      }
+      media {
+        title {
+          romaji
+          english
+        }
       }
       image {
         large
@@ -107,9 +123,10 @@ def ensure_character_refs(
     search. Every download is verified with Pillow; web-search hits must also
     pass the quality filter.
 
-    ``context`` carries short series-title keywords (e.g. "Hunter x Hunter")
-    for the web-search step: ambiguous names ("Kite") must never search alone
-    when the series is known. It is ignored by the curated API sources.
+    ``context`` carries short series-title keywords (e.g. "Hunter x Hunter"):
+    ambiguous names ("Kite") must never search alone when the series is
+    known, and the AniList identity gate cross-checks candidate media titles
+    against it. The Safebooru and Jikan steps ignore it.
     """
     refs_dir = ensure_refs_dir(project_dir)
     owns_client = client is None
@@ -171,7 +188,7 @@ def _ensure_one(
         if result is not None:
             return result
     for source, fetch in (
-        ("anilist", _fetch_anilist_image_url),
+        ("anilist", lambda n, c: _fetch_anilist_image_url(n, c, context=context)),
         ("jikan", _fetch_jikan_image_url),
     ):
         try:
@@ -241,7 +258,8 @@ def _fetch_safebooru_settei_url(name: str, client: httpx.Client) -> str | None:
     The tag is the slug-normalized character name (``"Itachi Uchiha"`` ->
     ``itachi_uchiha``); ``model_sheet`` is tried first, then ``settei``. A
     non-JSON response (Safebooru error pages) raises ``ValueError`` so the
-    caller falls through cleanly to the next source.
+    caller falls through cleanly to the next source; a 200 with an EMPTY body
+    (rate limit, empty tag) is a silent skip — never a loud parse error.
     """
     tag = slugify_name(name)
     for suffix in _SAFEBOORU_TAG_SUFFIXES:
@@ -253,6 +271,10 @@ def _fetch_safebooru_settei_url(name: str, client: httpx.Client) -> str | None:
         )
         response = client.get(url)
         response.raise_for_status()
+        if not response.text.strip():
+            # Rate-limited/empty tag: an empty body means "nothing here",
+            # not a parse failure worth warning about.
+            return None
         payload = response.json()
         posts = payload if isinstance(payload, list) else [payload]
         candidates: list[tuple[int, str]] = []
@@ -314,15 +336,21 @@ def _try_jikan_pictures(
 def _fetch_jikan_picture_urls(name: str, client: httpx.Client) -> list[str]:
     """Jikan v4: character search -> mal_id -> up to 3 distinct picture URLs.
 
-    Empty when the character is not found or has no pictures. The explicit
-    20.0s timeout matches the search endpoint (Jikan is slow but tolerant).
+    Empty when the character is not found (or only wrong-character entries
+    match the name gate :func:`_jikan_entry_matches`) or has no pictures.
+    The explicit 20.0s timeout matches the search endpoint (Jikan is slow
+    but tolerant).
     """
     response = client.get(JIKAN_CHARACTERS_URL, params={"q": name}, timeout=20.0)
     response.raise_for_status()
     entries = response.json().get("data") or []
     mal_id = None
     for entry in entries:
-        if isinstance(entry, dict) and entry.get("mal_id"):
+        if (
+            isinstance(entry, dict)
+            and entry.get("mal_id")
+            and _jikan_entry_matches(name, entry)
+        ):
             mal_id = entry["mal_id"]
             break
     if mal_id is None:
@@ -344,10 +372,13 @@ def _fetch_jikan_picture_urls(name: str, client: httpx.Client) -> list[str]:
 
 
 def _anilist_search_terms(name: str) -> list[str]:
-    """Search ladder for one character: full name, then last word, then first word.
+    """Search ladder for one character: full name, then given name only.
 
-    ``"Ryomen Sukuna"`` -> ``["Ryomen Sukuna", "Sukuna", "Ryomen"]`` (duplicates
-    removed; single-word names are searched once).
+    ``"Ryomen Sukuna"`` -> ``["Ryomen Sukuna", "Ryomen"]`` (duplicates
+    removed; single-word names are searched once). Surname-only retries were
+    removed: a bare-surname search is exactly what surfaces same-series
+    strangers (the levi_vs_beast_v2 defect accepted "Mikasa Ackerman" for
+    "Levi Ackerman").
     """
     words = name.split()
     if not words:
@@ -355,17 +386,122 @@ def _anilist_search_terms(name: str) -> list[str]:
     if len(words) == 1:
         return [words[0]]
     unique: list[str] = []
-    for term in (name, words[-1], words[0]):
+    for term in (name, words[0]):
         if term not in unique:
             unique.append(term)
     return unique
 
 
-def _fetch_anilist_image_url(name: str, client: httpx.Client) -> str | None:
+def _anilist_name_matches(target: str, candidate: str) -> bool:
+    """Strict identity gate: does ``candidate`` name the SAME character?
+
+    AniList/Jikan search happily returns same-series strangers: the
+    levi_vs_beast_v2 defect accepted "Mikasa Ackerman" for "Levi Ackerman"
+    because the surnames matched. Here the GIVEN name is a hard gate, and
+    only then may surnames differ slightly (``SequenceMatcher`` ratio >= 0.6,
+    which admits real spelling variants — "Zeke Jaeger" for "Zeke Yeager"
+    scores 0.667 — while a shared surname alone is never identity). A
+    single-token candidate counts only when it is the target's given name
+    (truncated entries like "Levi"); a single-word target is ambiguous and
+    matches exactly only.
+    """
+    target_words = [w for w in re.split(r"\s+", target.strip().lower()) if w]
+    candidate_words = [w for w in re.split(r"\s+", candidate.strip().lower()) if w]
+    if not target_words or not candidate_words:
+        return False
+    if target_words == candidate_words:
+        return True
+    if len(candidate_words) == 1 and candidate_words[0] == target_words[0]:
+        return True  # truncated entry: "Levi" for target "Levi Ackerman"
+    if len(target_words) == 1:
+        return False  # ambiguous single-word target: exact match only (above)
+    if target_words[0] not in candidate_words:
+        return False  # different given name: never the same character
+    return any(
+        SequenceMatcher(None, target_words[1], word).ratio() >= 0.6
+        for word in candidate_words[1:]
+    )
+
+
+def _media_matches_context(entry: dict, context: str) -> bool:
+    """Does the entry's media title overlap the series ``context`` tokens?
+
+    Guards against same-name characters from other franchises. Context/title
+    tokens drop single letters ("x" in "Hunter x Hunter") and pure digits
+    ("2011"); a title passes when it contains enough context tokens (2+ for a
+    multi-word context, 1 for a single word). Both payload shapes are read:
+    AniList GraphQL nests the titles under ``title``, flattened fixtures keep
+    ``romaji``/``english`` directly on the item. Entries without ``media`` and
+    empty contexts FAIL OPEN (legacy payloads/mocks must not regress).
+    """
+    context_tokens = [
+        token
+        for token in re.split(r"[^a-z0-9]+", context.lower())
+        if len(token) > 1 and not token.isdigit()
+    ]
+    if not context_tokens:
+        return True
+    media = entry.get("media")
+    if not isinstance(media, list) or not media:
+        return True  # no media info: fail open
+    needed = 2 if len(context_tokens) > 1 else 1
+    for item in media:
+        if not isinstance(item, dict):
+            continue
+        title_sources = [item]
+        title = item.get("title")
+        if isinstance(title, dict):
+            title_sources.append(title)
+        for source in title_sources:
+            for key in ("romaji", "english"):
+                title_text = source.get(key)
+                if not isinstance(title_text, str):
+                    continue
+                title_tokens = {
+                    token
+                    for token in re.split(r"[^a-z0-9]+", title_text.lower())
+                    if len(token) > 1 and not token.isdigit()
+                }
+                shared = sum(1 for token in context_tokens if token in title_tokens)
+                if shared >= needed:
+                    return True
+    return False
+
+
+def _jikan_entry_matches(target: str, entry: dict) -> bool:
+    """Name gate for one Jikan search entry (True when usable).
+
+    Jikan search can return a same-series stranger; the strict identity gate
+    (:func:`_anilist_name_matches`) rejects it. Parenthetical nicknames are
+    stripped and "Family, Given" inverted order normalized. Entries without
+    a usable ``name`` FAIL OPEN (sparse payloads and legacy mocks must not
+    regress).
+    """
+    raw = entry.get("name")
+    if not isinstance(raw, str) or not raw.strip():
+        return True
+    name = re.sub(r"\([^)]*\)", " ", raw).strip()
+    if not name:
+        return True
+    if "," in name:  # "Family, Given" inverted order
+        first, _, second = name.partition(",")
+        first, second = first.strip(), second.strip()
+        if first and second:
+            name = f"{second} {first}"
+    return _anilist_name_matches(target, name)
+
+
+def _fetch_anilist_image_url(
+    name: str, client: httpx.Client, *, context: str = ""
+) -> str | None:
     """AniList GraphQL ``Page { characters(search: $name) }`` first large image.
 
-    An empty page for the full name automatically retries with the last word
-    (e.g. "Sukuna") and then the first word (e.g. "Ryomen"). Network or timeout
+    An empty page for the full name retries with the given name (e.g.
+    "Ryomen"). Every candidate entry must pass the strict identity gate
+    (:func:`_anilist_name_matches` over ``full``/``native``/``alternative``)
+    and — when a series ``context`` is known — the media-title overlap check
+    (:func:`_media_matches_context`): a same-series-but-different character
+    (the levi_vs_beast_v2 defect) is never accepted. Network or timeout
     errors propagate so the caller falls through cleanly to Jikan.
     """
     for term in _anilist_search_terms(name):
@@ -382,6 +518,22 @@ def _fetch_anilist_image_url(name: str, client: httpx.Client) -> str | None:
         for character in characters:
             if not isinstance(character, dict):
                 continue
+            name_field = character.get("name")
+            name_field = name_field if isinstance(name_field, dict) else {}
+            alternative = name_field.get("alternative")
+            names = [
+                value
+                for value in (
+                    name_field.get("full"),
+                    name_field.get("native"),
+                    *(alternative if isinstance(alternative, list) else []),
+                )
+                if isinstance(value, str) and value
+            ]
+            if not any(_anilist_name_matches(name, value) for value in names):
+                continue  # same-series stranger: never the target character
+            if not _media_matches_context(character, context):
+                continue  # same name, different franchise
             image = character.get("image") or {}
             url = image.get("large")
             if isinstance(url, str) and url:
@@ -390,7 +542,11 @@ def _fetch_anilist_image_url(name: str, client: httpx.Client) -> str | None:
 
 
 def _fetch_jikan_image_url(name: str, client: httpx.Client) -> str | None:
-    """Jikan API v4 ``/characters?q=<name>`` first result with a large image."""
+    """Jikan API v4 ``/characters?q=<name>`` first result with a large image.
+
+    Only entries passing the name gate (:func:`_jikan_entry_matches`) count:
+    a same-series stranger is never the target character.
+    """
     # Explicit 20.0s timeout: Jikan is slow but tolerant; a short timeout here
     # would abort the fallback chain on otherwise valid responses.
     response = client.get(JIKAN_CHARACTERS_URL, params={"q": name}, timeout=20.0)
@@ -402,6 +558,8 @@ def _fetch_jikan_image_url(name: str, client: httpx.Client) -> str | None:
     for entry in entries:
         if not isinstance(entry, dict):
             continue
+        if not _jikan_entry_matches(name, entry):
+            continue  # same-series stranger: never the target character
         images = (entry.get("images") or {}).get("jpg") or {}
         url = images.get("large_image_url")
         if isinstance(url, str) and url:
@@ -443,6 +601,104 @@ def _passes_ref_quality_filter(data: bytes) -> bool:
     return _WEB_REF_MIN_LUMA <= luma <= _WEB_REF_MAX_LUMA
 
 
+def _is_fandom_url(url: str) -> bool:
+    """True when the URL belongs to a fandom/wiki host (preferred source)."""
+    lowered = url.lower()
+    return "static.wikia.nocookie.net" in lowered or "fandom.com" in lowered
+
+
+def _web_candidate_urls(name: str, context: str) -> list[str]:
+    """Deduped image URLs from two web searches, fandom hosts first.
+
+    Query 1 combines the character name, the first words of the series
+    context and ``wiki fandom anime`` — a bare name search is exactly what
+    returns wrong characters; Query 2 is the classic :func:`_web_search_query`
+    ladder. Fandom-hosted images merge before everything else (the most
+    character-accurate source); per-query search failures warn and continue,
+    so one flaky engine never kills the whole ladder.
+    """
+    seen: set[str] = set()
+    fandom: list[str] = []
+    others: list[str] = []
+
+    def _collect(query: str) -> None:
+        if not query.strip():
+            return
+        try:
+            from ddgs import DDGS  # lazy: web fallback only
+
+            results = DDGS().images(
+                query,
+                max_results=_WEB_SEARCH_MAX_RESULTS,
+                headers=_WEB_REF_HEADERS,
+            )
+        except Exception as exc:  # noqa: BLE001 -- ddgs errors, import failure, net...
+            warnings.warn(f"web image search failed for '{query}': {exc}", stacklevel=3)
+            return
+        for result in results or []:
+            if not isinstance(result, dict):
+                continue
+            url = result.get("image") or result.get("url")
+            if not isinstance(url, str) or not url or url in seen:
+                continue
+            seen.add(url)
+            (fandom if _is_fandom_url(url) else others).append(url)
+
+    _collect(
+        " ".join(
+            part
+            for part in (name, " ".join(context.split()[:4]), "wiki fandom anime")
+            if part
+        )
+    )
+    _collect(_web_search_query(name, context))
+    return fandom + others
+
+
+def search_web_ref_candidates(
+    name: str,
+    *,
+    context: str = "",
+    max_candidates: int = 3,
+    client: httpx.Client | None = None,
+    dest_dir: Path,
+) -> list[Path]:
+    """Download up to ``max_candidates`` quality-checked web images for ``name``.
+
+    Public candidate source for the VLM identity reconciliation
+    (:mod:`studio.vision`): unlike the curated API ladder, these images are
+    NOT trusted — the caller judges them. Returns the saved paths in
+    ``dest_dir`` (``cand_0.jpg``...), empty when nothing survives the quality
+    filter. Owns and closes ``client`` when it is not supplied.
+    """
+    urls = _web_candidate_urls(name, context)[:max_candidates]
+    owns_client = client is None
+    client = client or httpx.Client(timeout=15.0, follow_redirects=True)
+    saved: list[Path] = []
+    try:
+        for url in urls:
+            try:
+                response = client.get(url)
+                response.raise_for_status()
+                data = response.content
+                _verify_image_bytes(data)
+                if not _passes_ref_quality_filter(data):
+                    continue
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                dest = dest_dir / f"cand_{len(saved)}.jpg"
+                dest.write_bytes(data)
+                saved.append(dest)
+            except (httpx.HTTPError, OSError, ValueError) as exc:
+                warnings.warn(
+                    f"web image download failed for '{name}': {exc}", stacklevel=2
+                )
+                continue
+    finally:
+        if owns_client:
+            client.close()
+    return saved
+
+
 def _try_web_image_search(
     name: str,
     context: str,
@@ -452,28 +708,17 @@ def _try_web_image_search(
 ) -> RefResult | None:
     """Last-resort DuckDuckGo web image search -> ``<slug>.jpg``; None if unusable.
 
-    Queries ``"<name> <context> anime official character"`` (:func:`_web_search_query`)
-    and downloads the first of the first :data:`_WEB_SEARCH_MAX_RESULTS` results
-    that passes Pillow verify AND :func:`_passes_ref_quality_filter`. The
-    ``ddgs`` import is lazy: the package is only needed when every curated API
-    source failed, and unit tests mock this function (or ``DDGS``) instead of
-    hitting the network.
+    Runs two searches (:func:`_web_candidate_urls`: a fandom-targeted query
+    first, then the classic ``"<name> <context> anime official character"``
+    ladder) and downloads the first of the first :data:`_WEB_SEARCH_MAX_RESULTS`
+    merged candidates that passes Pillow verify AND
+    :func:`_passes_ref_quality_filter`. The ``ddgs`` import is lazy: the
+    package is only needed when every curated API source failed, and unit
+    tests mock this function (or ``DDGS``) instead of hitting the network.
     """
-    query = _web_search_query(name, context)
-    try:
-        from ddgs import DDGS  # lazy: web fallback only
-
-        results = DDGS().images(query)
-    except Exception as exc:  # noqa: BLE001 -- ddgs errors, import failure, net...
-        warnings.warn(f"web image search failed for '{name}': {exc}", stacklevel=2)
-        return None
+    candidates = _web_candidate_urls(name, context)
     dest = refs_dir / f"{slug}.jpg"
-    for result in results[:_WEB_SEARCH_MAX_RESULTS]:
-        if not isinstance(result, dict):
-            continue
-        url = result.get("image") or result.get("url")
-        if not isinstance(url, str) or not url:
-            continue
+    for url in candidates[:_WEB_SEARCH_MAX_RESULTS]:
         try:
             response = client.get(url)
             response.raise_for_status()

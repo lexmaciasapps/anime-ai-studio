@@ -458,6 +458,9 @@ object.
   MUST use "standing completely rigid and upright, legs straight, feet
   planted firmly on the stone floor, zero body bending" (otherwise the
   render crouches or hunches forward).
+- For fast-action or aerial-flight scenes, motion_prompt MUST use the exact
+  phrasing "camera tracks the subject keeping them centered in frame"
+  (otherwise the render lets the subject drift out of frame mid-maneuver).
 - Narrated scenes keep their mouth closed unless the character is visibly
   shouting the line (the video render never lip-syncs fake speech).
 

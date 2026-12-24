@@ -506,9 +506,13 @@ def test_assemble_foley_layer_replaces_entire_synthetic_bed(
     env.assemble.render_final(project_dir)
     cmd = env.ffmpeg_calls[0]
     graph = cmd[cmd.index("-filter_complex") + 1]
-    # The foley bed exists, trimmed to 0.65 and delayed onto each scene start.
+    # The foley bed exists, trimmed to 0.45 and delayed onto each scene start.
     assert "[foleybed]" in graph
-    assert "volume=0.65," in graph
+    assert "volume=0.45," in graph
+    assert "volume=0.65," not in graph  # the old loud gain must not leak
+    # The foley bed is spectrally shaped before the mix: no sub rumble below
+    # 40 Hz, no hiss above 10 kHz (MMAudio foley carries both).
+    assert "highpass=f=40,lowpass=f=10000," in graph
     # Scenes are 5.0s each: foley 2/3/4 start at 5s/10s/15s.
     assert "adelay=5000:all=1" in graph
     assert "adelay=10000:all=1" in graph
@@ -520,6 +524,14 @@ def test_assemble_foley_layer_replaces_entire_synthetic_bed(
     assert "[sfxbed]" not in graph
     # 3-way final mix: voice + ducked music + foley bed.
     assert "[ca_mix][ducked][foleybed]amix=inputs=3" in graph
+
+
+def test_foley_volume_is_quiet_gain() -> None:
+    """MMAudio foley sits UNDER the voice: 0.45 (the old 0.65 fought the
+    narration in the levi_vs_beast mix)."""
+    from studio import assemble as assemble_module
+
+    assert assemble_module.FOLEY_VOLUME == 0.45
 
 
 def test_assemble_without_foley_keeps_synthetic_whooshes(

@@ -25,6 +25,8 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -718,22 +720,32 @@ def audit_keyframes(
 #: against the manifest's casting sheet and answers with a single JSON
 #: object. The current sheet rides the prompt so a wrong sheet (the
 #: wiki-memory "gorilla" profile the levi_vs_beast run shipped) is shown
-#: to the model that has to correct it.
+#: to the model that has to correct it. The prompt also carries the
+#: character name and series context, and judges IDENTITY first
+#: (``same_character`` — a Wiki logo/cosplay sheet is not the character)
+#: plus candidate ``quality_score`` (1-5) so rejected refs can be replaced
+#: by the best same-character web candidate (levi_vs_beast_v2).
 RECONCILE_PROMPT = (
-    "You are auditing a live-action casting sheet against the OFFICIAL "
-    "character reference image shown. Describe ONLY what is literally "
-    "visible in the image (build, apparent gender, face, hair, eyes, skin, "
-    "distinguishing marks, non-human traits) and compare it with the current "
-    "profile sheet below. If the sheet contradicts the reference (wrong "
-    "species or build, wrong hair, wrong gender, invented traits), set "
-    "discrepancy=true and rewrite the sheet from what the image literally "
-    "shows. Reply with ONE single JSON object and nothing else, matching "
-    "exactly this structure: "
-    '{{"apparent_gender": "male|female|non_human", "visual_traits": "3-8 '
-    'short factual traits literally visible in the image", "discrepancy": '
-    "false, \"corrected_profile\": \"\"}} — corrected_profile holds the "
-    "rewritten sheet ONLY when discrepancy is true, empty string otherwise. "
-    "Judge ONLY the reference image; never guess beyond what is literally "
+    "You are auditing a live-action casting sheet for the anime character "
+    "{name} (series: \"{series}\") against the OFFICIAL character reference "
+    "image shown. FIRST judge identity: does the image actually show "
+    "{name} and nobody else (same_character)? A Wiki logo, collage, cosplay "
+    "photo, or a different character is NOT a valid reference even if it "
+    "looks official. THEN describe ONLY what is literally visible in the "
+    "image (build, apparent gender, face, hair, eyes, skin, distinguishing "
+    "marks, non-human traits) and compare it with the current profile sheet "
+    "below. If the sheet contradicts the reference (wrong species or build, "
+    "wrong hair, wrong gender, invented traits), set discrepancy=true and "
+    "rewrite the sheet from what the image literally shows. Also rate the "
+    "image 1-5 for use as a casting reference (5 = sharp, clear, well-lit "
+    "portrait; 1 = unusable). Reply with ONE single JSON object and nothing "
+    "else, matching exactly this structure: "
+    '{{"same_character": true, "quality_score": 5, "apparent_gender": '
+    '"male|female|non_human", "visual_traits": "3-8 short factual traits '
+    'literally visible in the image", "discrepancy": false, '
+    '"corrected_profile": ""}} — corrected_profile holds the rewritten '
+    "sheet ONLY when discrepancy is true, empty string otherwise. Judge "
+    "ONLY the reference image; never guess beyond what is literally "
     "visible.\n"
     "CURRENT PROFILE SHEET:\n{profile}"
 )
@@ -756,6 +768,18 @@ def _parse_reconcile_response(text: str) -> dict[str, Any] | None:
     return None
 
 
+def _candidate_quality_score(verdict: dict[str, Any]) -> int:
+    """Integer ``quality_score`` of one candidate verdict (missing/invalid -> 0).
+
+    Booleans are rejected explicitly (``True`` is an ``int`` subclass): a
+    missing or malformed score must never outrank a real 1-5 rating.
+    """
+    raw = verdict.get("quality_score")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return 0
+    return int(raw)
+
+
 def reconcile_character_profiles(
     project_dir: Path,
     manifest: ProjectManifest,
@@ -775,11 +799,24 @@ def reconcile_character_profiles(
     that HAS refs on disk and compares it with the sheet: a discrepancy
     with a non-empty ``corrected_profile`` rewrites
     ``manifest.character_profiles[slug]`` in place and persists the
-    manifest exactly once. Unparseable VLM answers FAIL OPEN (the sheet is
-    kept). Returns ``{slug: {"original_profile", "corrected_profile",
-    "discrepancy", "observed_traits"}}`` for the audited characters; a
-    no-op ``{}`` when vision is disabled or no character has references.
+    manifest exactly once.
+
+    The same VLM pass judges IDENTITY first (``same_character``): a Wiki
+    logo, cosplay sheet or same-series stranger (the levi_vs_beast_v2
+    defect) is rejected — every ref of the slug is deleted (never the cast
+    ``*_real.*`` portrait, which :func:`find_character_refs` excludes by
+    construction) and untrusted web candidates from
+    :func:`studio.refs.search_web_ref_candidates` are judged with the SAME
+    loaded VLM and the SAME prompt; the highest ``quality_score``
+    same-character candidate is copied in as ``<slug>.jpg``. A wrong sheet
+    is worse than none: when every candidate also fails identity,
+    ``00_refs/`` is left empty for the slug. Unparseable VLM answers FAIL
+    OPEN (the sheet is kept). Returns ``{slug: {"original_profile",
+    "corrected_profile", "discrepancy", "observed_traits",
+    "rejected_wrong_ref"}}`` for the audited characters; a no-op ``{}``
+    when vision is disabled or no character has references.
     """
+    from studio import refs as refs_module  # lazy: heavy module
     from studio.comfy import persist_manifest  # lazy: heavy module
     from studio.config import get_settings
     from studio.refs import find_character_refs
@@ -788,14 +825,15 @@ def reconcile_character_profiles(
     settings = settings or get_settings()
     if not settings.vision_enabled:
         return {}
-    targets: list[tuple[str, str, list[Path]]] = []
+    targets: list[tuple[str, str, str, list[Path]]] = []
     for name in manifest.characters:
         slug = slugify_name(name)
         refs = find_character_refs(project_dir / "00_refs", slug)
         if refs:
-            targets.append((slug, manifest.character_profiles.get(slug, ""), refs))
+            targets.append((slug, name, manifest.character_profiles.get(slug, ""), refs))
     if not targets:
         return {}
+    series = manifest.anime_series or manifest.title
 
     uses_cuda = settings.vision_device.startswith("cuda")
     if uses_cuda:
@@ -808,23 +846,58 @@ def reconcile_character_profiles(
     report: dict[str, dict[str, str]] = {}
     changed = False
     try:
-        for slug, profile, refs in targets:
+        for slug, name, profile, refs in targets:
             observed: list[str] = []
             discrepancy = False
             corrected = ""
+            rejected = False
+            prompt = RECONCILE_PROMPT.format(
+                name=name,
+                series=series,
+                profile=profile.strip() or "(no profile sheet yet)",
+            )
             for ref in refs:
                 verdict = _parse_reconcile_response(
-                    _generate_for_image(
-                        model,
-                        processor,
-                        ref,
-                        RECONCILE_PROMPT.format(
-                            profile=profile.strip() or "(no profile sheet yet)"
-                        ),
-                    )
+                    _generate_for_image(model, processor, ref, prompt)
                 )
                 if verdict is None:
                     continue  # fail-open: an unparseable answer never rewrites
+                if verdict.get("same_character", True) is False:
+                    rejected = True
+                    # Wrong character on disk (Wiki logo/cosplay/same-series
+                    # stranger): drop every ref of the slug and re-fetch
+                    # untrusted web candidates, judged with the SAME loaded
+                    # VLM and the SAME prompt.
+                    for stale in refs:
+                        stale.unlink(missing_ok=True)
+                    with tempfile.TemporaryDirectory() as cand_dir:
+                        candidates = refs_module.search_web_ref_candidates(
+                            name, context=series, dest_dir=Path(cand_dir)
+                        )
+                        best: tuple[int, Path, dict[str, Any]] | None = None
+                        for cand in candidates:
+                            cand_verdict = _parse_reconcile_response(
+                                _generate_for_image(model, processor, cand, prompt)
+                            )
+                            if cand_verdict is None:
+                                continue
+                            if cand_verdict.get("same_character", True) is False:
+                                continue  # another wrong face: never a candidate
+                            score = _candidate_quality_score(cand_verdict)
+                            if best is None or score > best[0]:
+                                best = (score, cand, cand_verdict)
+                        if best is not None:
+                            _, winner_path, winner = best
+                            shutil.copy2(
+                                winner_path, project_dir / "00_refs" / f"{slug}.jpg"
+                            )
+                            traits = str(winner.get("visual_traits", "")).strip()
+                            observed = [traits] if traits else []
+                            candidate = str(winner.get("corrected_profile", "")).strip()
+                            if winner.get("discrepancy") and candidate:
+                                discrepancy = True
+                                corrected = candidate
+                    break  # the ref set was replaced by the candidate winner
                 traits = str(verdict.get("visual_traits", "")).strip()
                 if traits:
                     observed.append(traits)
@@ -837,6 +910,7 @@ def reconcile_character_profiles(
                 "corrected_profile": corrected or profile,
                 "discrepancy": "true" if discrepancy else "false",
                 "observed_traits": "; ".join(observed),
+                "rejected_wrong_ref": "true" if rejected else "false",
             }
             if discrepancy:
                 manifest.character_profiles[slug] = corrected

@@ -134,7 +134,10 @@ _RENDER_ERRORS = (httpx.HTTPError, OSError, RuntimeError, ValueError, KeyError)
 # 100% neutral after real GPU tests: no trap words (hair colors, skin tones,
 # tattoos, glasses) the model could paint onto characters that lack them;
 # original marks and skin tone are preserved "exactly as drawn in picture 1",
-# whatever the character's ethnicity.
+# whatever the character's ethnicity. The framing clause (head-and-shoulders,
+# no hood/hands/weapons over the face) constrains composition, never
+# appearance — it came from the levi_vs_beast run where hoods hid the
+# hairstyle and blades blocked the face.
 CASTING_PROMPT = (
     "Convert the 2D anime illustration in picture 1 into an ultra-photorealistic "
     "live-action film photograph. Strictly preserve every exact visual detail "
@@ -144,7 +147,10 @@ CASTING_PROMPT = (
     "facial marks exactly as drawn in picture 1. Only replace the 2D flat "
     "cel-shaded drawing style with realistic human skin pores, individual real "
     "hair strands, and natural fabric texture, shot on 85mm cinema lens with "
-    "crisp neutral lighting."
+    "crisp neutral lighting. Frame as a clean forward-facing head-and-shoulders "
+    "casting portrait with full hair clearly visible (no hood covering the hair), "
+    "no hands blocking the face, and no weapons or blades held in front of the "
+    "face or neck."
 )
 
 # Settei casting prefix: when the first reference is an official studio

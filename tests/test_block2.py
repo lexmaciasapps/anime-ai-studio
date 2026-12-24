@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import json
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -462,8 +463,10 @@ def test_anilist_is_preferred_source(tmp_path) -> None:
         img.verify()
 
 
-def test_anilist_retries_full_name_then_last_word(tmp_path) -> None:
-    """Empty result for 'Ryomen Sukuna' -> automatic retry with 'Sukuna'."""
+def test_anilist_retries_full_name_then_given_name(tmp_path) -> None:
+    """Empty result for 'Ryomen Sukuna' -> automatic retry with the GIVEN
+    name 'Ryomen'. The ladder never retries a bare surname: a surname-only
+    search is exactly what returns the wrong character."""
     project = _make_project(tmp_path)
     data = jpg_bytes()
     queries: list[str] = []
@@ -482,9 +485,13 @@ def test_anilist_retries_full_name_then_last_word(tmp_path) -> None:
                         "Page": {
                             "characters": [
                                 {
+                                    "name": {
+                                        "full": "Ryomen Sukuna",
+                                        "native": "",
+                                    },
                                     "image": {
                                         "large": "https://s4.anilist.co/file/char/2/large.jpg"
-                                    }
+                                    },
                                 }
                             ]
                         }
@@ -495,7 +502,195 @@ def test_anilist_retries_full_name_then_last_word(tmp_path) -> None:
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
     results = refs.ensure_character_refs(["Ryomen Sukuna"], project, client=client)
-    assert queries == ["Ryomen Sukuna", "Sukuna"]
+    assert queries == ["Ryomen Sukuna", "Ryomen"]
+    assert results[0].status == "downloaded"
+    assert results[0].source == "anilist"
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_anilist_rejects_wrong_character_with_same_surname(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """levi_vs_beast_v2 root cause: a same-series but DIFFERENT character
+    ('Mikasa Ackerman' for 'Levi Ackerman') was accepted on the shared
+    surname. The name gate rejects it and the ladder moves on."""
+    project = _make_project(tmp_path)
+    monkeypatch.setattr(refs, "_try_web_image_search", lambda *a, **kw: None)
+    anilist_queries: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "graphql.anilist.co":
+            body = json.loads(request.content)
+            anilist_queries.append(body["variables"]["name"])
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "Page": {
+                            "characters": [
+                                {
+                                    "name": {"full": "Mikasa Ackerman", "native": ""},
+                                    "image": {
+                                        "large": "https://s4.anilist.co/file/char/wrong.jpg"
+                                    },
+                                }
+                            ]
+                        }
+                    }
+                },
+            )
+        return httpx.Response(200, content=b"not-an-image")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    results = refs.ensure_character_refs(["Levi Ackerman"], project, client=client)
+    # Both ladder terms were queried; the wrong character was never used.
+    assert anilist_queries == ["Levi Ackerman", "Levi"]
+    assert results[0].status == "failed"
+    assert not (project / "00_refs" / "levi_ackerman.jpg").exists()
+
+
+def test_anilist_accepts_spelling_variant_surname(tmp_path) -> None:
+    """'Zeke Jaeger' satisfies the 'Zeke Yeager' target: the surname gate is
+    fuzzy (0.667 >= 0.6) so real spelling variants still resolve."""
+    project = _make_project(tmp_path)
+    data = jpg_bytes()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "graphql.anilist.co":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "Page": {
+                            "characters": [
+                                {
+                                    "name": {"full": "Zeke Jaeger", "native": ""},
+                                    "image": {
+                                        "large": "https://s4.anilist.co/file/char/zeke.jpg"
+                                    },
+                                }
+                            ]
+                        }
+                    }
+                },
+            )
+        return httpx.Response(200, content=data)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    results = refs.ensure_character_refs(["Zeke Yeager"], project, client=client)
+    assert results[0].status == "downloaded"
+    assert results[0].source == "anilist"
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_anilist_rejects_entry_from_a_different_series(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The name matches but the media titles do not overlap the series
+    context: a same-name character from another franchise is rejected."""
+    project = _make_project(tmp_path)
+    monkeypatch.setattr(refs, "_try_web_image_search", lambda *a, **kw: None)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "graphql.anilist.co":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "Page": {
+                            "characters": [
+                                {
+                                    "name": {"full": "Levi Ackerman", "native": ""},
+                                    "media": [{"romaji": "Naruto", "english": ""}],
+                                    "image": {
+                                        "large": "https://s4.anilist.co/file/char/wrong.jpg"
+                                    },
+                                }
+                            ]
+                        }
+                    }
+                },
+            )
+        return httpx.Response(200, content=b"not-an-image")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    results = refs.ensure_character_refs(
+        ["Levi Ackerman"], project, client=client, context="Attack on Titan"
+    )
+    assert results[0].status == "failed"
+    assert not (project / "00_refs" / "levi_ackerman.jpg").exists()
+
+
+def test_anilist_accepts_entry_when_series_context_matches(tmp_path) -> None:
+    """Same series context -> the media check passes and the image is used."""
+    project = _make_project(tmp_path)
+    data = jpg_bytes()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "graphql.anilist.co":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "Page": {
+                            "characters": [
+                                {
+                                    "name": {"full": "Levi Ackerman", "native": ""},
+                                    "media": [
+                                        {"romaji": "Attack on Titan", "english": ""}
+                                    ],
+                                    "image": {
+                                        "large": "https://s4.anilist.co/file/char/levi.jpg"
+                                    },
+                                }
+                            ]
+                        }
+                    }
+                },
+            )
+        return httpx.Response(200, content=data)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    results = refs.ensure_character_refs(
+        ["Levi Ackerman"], project, client=client, context="Attack on Titan"
+    )
+    assert results[0].status == "downloaded"
+    assert results[0].source == "anilist"
+
+
+def test_anilist_matches_alternative_names(tmp_path) -> None:
+    """The name gate also checks the 'alternative' spelling list (AniList
+    stores alternate spellings there)."""
+    project = _make_project(tmp_path)
+    data = jpg_bytes()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "graphql.anilist.co":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "Page": {
+                            "characters": [
+                                {
+                                    "name": {
+                                        "full": "",
+                                        "native": "",
+                                        "alternative": ["Ryomen Sukuna"],
+                                    },
+                                    "image": {
+                                        "large": "https://s4.anilist.co/file/char/alt.jpg"
+                                    },
+                                }
+                            ]
+                        }
+                    }
+                },
+            )
+        return httpx.Response(200, content=data)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    results = refs.ensure_character_refs(["Ryomen Sukuna"], project, client=client)
     assert results[0].status == "downloaded"
     assert results[0].source == "anilist"
 
@@ -541,11 +736,39 @@ def test_jikan_fallback_when_anilist_has_no_character(tmp_path) -> None:
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
     results = refs.ensure_character_refs(["Ryomen Sukuna"], project, client=client)
-    # full name + last-word + first-word fallbacks all came back empty
-    assert anilist_queries == ["Ryomen Sukuna", "Sukuna", "Ryomen"]
+    # full name + given-name fallbacks all came back empty
+    assert anilist_queries == ["Ryomen Sukuna", "Ryomen"]
     assert results[0].status == "downloaded"
     assert results[0].source == "jikan"
     assert (project / "00_refs" / "ryomen_sukuna.jpg").is_file()
+
+
+def test_jikan_entry_matches_name_gate_and_fail_open() -> None:
+    """Jikan search can return a same-series but different character; the
+    name gate rejects it. Missing names fail OPEN (legacy mocks and sparse
+    payloads must not regress)."""
+    # fail-open: no name at all
+    assert refs._jikan_entry_matches("Levi Ackerman", {}) is True
+    assert refs._jikan_entry_matches("Levi Ackerman", {"name": ""}) is True
+    # exact / truncated / spelling-variant
+    assert refs._jikan_entry_matches("Levi Ackerman", {"name": "Levi Ackerman"}) is True
+    assert refs._jikan_entry_matches("Levi Ackerman", {"name": "Levi"}) is True
+    assert refs._jikan_entry_matches("Zeke Yeager", {"name": "Zeke Jaeger"}) is True
+    # wrong character
+    assert (
+        refs._jikan_entry_matches("Levi Ackerman", {"name": "Mikasa Ackerman"}) is False
+    )
+    # "Family, Given" inverted order is normalized
+    assert refs._jikan_entry_matches("Eren Yeager", {"name": "Yeager, Eren"}) is True
+    # parenthetical nicknames are stripped before matching
+    assert (
+        refs._jikan_entry_matches("Levi Ackerman", {"name": "Levi (Scouts) Ackerman"})
+        is True
+    )
+    assert (
+        refs._jikan_entry_matches("Levi Ackerman", {"name": "Mikasa (Young) Ackerman"})
+        is False
+    )
 
 
 @pytest.mark.filterwarnings("ignore::UserWarning")
@@ -604,17 +827,32 @@ def _ref_image_bytes(width: int, height: int, color: tuple[int, int, int] = (120
 
 
 class _FakeDDGS:
-    """Stand-in for ``ddgs.DDGS``: records queries, replays canned results."""
+    """Stand-in for ``ddgs.DDGS``: records queries, replays canned results.
 
-    def __init__(self, results: list[dict[str, Any]], error: Exception | None = None) -> None:
+    ``responses`` maps an exact query to its result list (per-query replies);
+    without it every query replays ``results``. ``call_kwargs`` records the
+    keyword arguments of every ``images()`` call (User-Agent assertions).
+    """
+
+    def __init__(
+        self,
+        results: list[dict[str, Any]],
+        error: Exception | None = None,
+        responses: dict[str, list[dict[str, Any]]] | None = None,
+    ) -> None:
         self._results = results
         self._error = error
+        self._responses = responses
         self.queries: list[str] = []
+        self.call_kwargs: list[dict[str, Any]] = []
 
     def images(self, query: str, **kwargs: Any) -> list[dict[str, Any]]:
         self.queries.append(query)
+        self.call_kwargs.append(kwargs)
         if self._error is not None:
             raise self._error
+        if self._responses is not None:
+            return list(self._responses.get(query, []))
         return list(self._results)
 
 
@@ -677,7 +915,12 @@ def test_web_image_search_downloads_first_result_passing_quality(
     assert result.source == "web"
     dest = project / "00_refs" / "kite.jpg"
     assert dest.read_bytes() == good
-    assert fake.queries == ["Kite Hunter x Hunter anime official character"]
+    # Two searches run: the fandom-targeted query first, then the generic
+    # ladder query; both replays merge deduped (fandom-first) before download.
+    assert fake.queries == [
+        "Kite Hunter x Hunter wiki fandom anime",
+        "Kite Hunter x Hunter anime official character",
+    ]
 
 
 def test_web_image_search_returns_none_when_no_result_is_usable(
@@ -704,6 +947,9 @@ def test_web_image_search_returns_none_when_no_result_is_usable(
     result = refs._try_web_image_search("Kite", "", "kite", project / "00_refs", client)
     assert result is None
     assert not (project / "00_refs" / "kite.jpg").exists()
+    # Empty context: the fandom query stays clean (no double space) and the
+    # generic ladder query keeps its shape.
+    assert fake.queries == ["Kite wiki fandom anime", "Kite anime official character"]
 
 
 def test_web_image_search_only_tries_first_six_results(
@@ -772,8 +1018,12 @@ def test_ensure_character_refs_ladder_ends_in_web_search_with_context(
     assert results[0].status == "downloaded"
     assert results[0].source == "web"
     assert (project / "00_refs" / "kite.jpg").read_bytes() == good
-    # The ambiguous name never searched alone: the series context joined it.
-    assert fake.queries == ["Kite Hunter x Hunter anime official character"]
+    # The ambiguous name never searched alone: the series context joined it
+    # in BOTH queries (fandom-targeted first, then the generic ladder).
+    assert fake.queries == [
+        "Kite Hunter x Hunter wiki fandom anime",
+        "Kite Hunter x Hunter anime official character",
+    ]
 
 
 @pytest.mark.filterwarnings("ignore::UserWarning")
@@ -790,6 +1040,193 @@ def test_ensure_character_refs_failure_detail_lists_web_search(
     results = refs.ensure_character_refs(["Ryomen Sukuna"], project, client=client)
     assert results[0].status == "failed"
     assert "web search" in results[0].detail
+
+
+def test_safebooru_empty_body_is_a_silent_skip(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 200 with an EMPTY body (rate limit, empty tag) must not warn or
+    crash: the ladder simply moves to the next source. Previously
+    ``response.json()`` raised JSONDecodeError and warned loudly."""
+    project = _make_project(tmp_path)
+    monkeypatch.setattr(refs, "_try_web_image_search", lambda *a, **kw: None)
+    seen_hosts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_hosts.append(request.url.host)
+        if request.url.host == "safebooru.org":
+            return httpx.Response(200, content=b"")
+        return httpx.Response(200, json={"data": {"Page": {"characters": []}}})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        results = refs.ensure_character_refs(["Ryomen Sukuna"], project, client=client)
+    assert "safebooru.org" in seen_hosts
+    assert results[0].status == "failed"
+    assert not [w for w in caught if "safebooru" in str(w.message).lower()]
+
+
+@pytest.mark.parametrize(
+    ("target", "candidate", "expected"),
+    [
+        ("Levi Ackerman", "Levi Ackerman", True),
+        ("Ryomen Sukuna", "Ryomen Sukuna", True),
+        # the levi_vs_beast_v2 defect: shared surname is NOT identity
+        ("Levi Ackerman", "Mikasa Ackerman", False),
+        # truncated single-token candidate = same given name
+        ("Levi Ackerman", "Levi", True),
+        # fuzzy surname covers real spelling variants (yeager/jaeger 0.667)
+        ("Zeke Yeager", "Zeke Jaeger", True),
+        # different given name fails even with a variant surname
+        ("Eren Jaeger", "Zeke Yeager", False),
+        # a titan alias is not a character name
+        ("Beast Titan", "Zeke Jaeger", False),
+        # single-word targets are ambiguous: exact only
+        ("Levi", "Levi", True),
+        ("Levi", "Levi Ackerman", False),
+        # fuzzy surname typo tolerance
+        ("Hisoka Morrow", "Hisoka Morow", True),
+        # missing names fail closed on AniList
+        ("", "Levi Ackerman", False),
+        ("Levi Ackerman", "", False),
+    ],
+)
+def test_anilist_name_matches_strict_identity(
+    target: str, candidate: str, expected: bool
+) -> None:
+    assert refs._anilist_name_matches(target, candidate) is expected
+
+
+@pytest.mark.parametrize(
+    ("context", "titles", "expected"),
+    [
+        # empty context fails open (unknown series, legacy callers)
+        ("", ["Attack on Titan"], True),
+        ("Attack on Titan", ["Attack on Titan"], True),
+        # punctuation-insensitive token overlap
+        ("Hunter x Hunter", ["HUNTER×HUNTER (Anime)"], True),
+        # unrelated series rejected
+        ("Fidelity Episode", ["Attack on Titan"], False),
+        # pure-digit and single-letter tokens never count as title signal
+        ("Hunter x Hunter 2011", ["Hunter x Hunter"], True),
+        ("Attack on Titan 2013", ["Naruto"], False),
+    ],
+)
+def test_media_matches_context_title_overlap(
+    context: str, titles: list[str], expected: bool
+) -> None:
+    entry = {"media": [{"romaji": t, "english": ""} for t in titles]}
+    assert refs._media_matches_context(entry, context) is expected
+
+
+def test_media_matches_context_fails_open_without_media() -> None:
+    # legacy mocks / unknown entry shapes keep the pre-strict behavior
+    assert refs._media_matches_context({}, "Attack on Titan") is True
+
+
+def test_search_web_ref_candidates_prefers_fandom_and_dedupes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two queries run (fandom-targeted first, then the generic ladder
+    query); results merge deduped with fandom URLs first; usable hits are
+    saved as cand_0..cand_N and returned as paths."""
+    q1 = "Kite Hunter x Hunter wiki fandom anime"
+    q2 = "Kite Hunter x Hunter anime official character"
+    fake = _FakeDDGS(
+        [],
+        responses={
+            q1: [
+                {"image": "https://img.example/generic_b.jpg"},
+                {"image": "https://static.wikia.nocookie.net/fandom_a.jpg"},
+            ],
+            q2: [
+                {"image": "https://img.example/generic_d.jpg"},
+                {"image": "https://static.wikia.nocookie.net/fandom_a.jpg"},
+                {"image": "https://img.example/generic_b.jpg"},
+            ],
+        },
+    )
+    monkeypatch.setattr("ddgs.DDGS", lambda: fake)
+    contents = {
+        "fandom_a": _ref_image_bytes(300, 400, (100, 100, 100)),
+        "generic_b": _ref_image_bytes(300, 400, (140, 140, 140)),
+        "generic_d": _ref_image_bytes(300, 400, (160, 160, 160)),
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        for key, content in contents.items():
+            if key in request.url.path:
+                return httpx.Response(200, content=content)
+        return httpx.Response(404)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    dest = tmp_path / "cands"
+    dest.mkdir()
+    paths = refs.search_web_ref_candidates(
+        "Kite", context="Hunter x Hunter", client=client, dest_dir=dest
+    )
+    assert fake.queries == [q1, q2]
+    assert [p.name for p in paths] == ["cand_0.jpg", "cand_1.jpg", "cand_2.jpg"]
+    assert all(p.parent == dest for p in paths)
+    # fandom first (stable), then query order preserved, duplicates dropped
+    assert paths[0].read_bytes() == contents["fandom_a"]
+    assert paths[1].read_bytes() == contents["generic_b"]
+    assert paths[2].read_bytes() == contents["generic_d"]
+
+
+def test_search_web_ref_candidates_caps_at_max_candidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    good = _ref_image_bytes(300, 400)
+    fake = _FakeDDGS([{"image": f"https://img.example/r{i}.jpg"} for i in range(5)])
+    monkeypatch.setattr("ddgs.DDGS", lambda: fake)
+    client = httpx.Client(
+        transport=httpx.MockTransport(lambda r: httpx.Response(200, content=good))
+    )
+    dest = tmp_path / "cands"
+    dest.mkdir()
+    paths = refs.search_web_ref_candidates(
+        "Kite", client=client, dest_dir=dest, max_candidates=2
+    )
+    assert [p.name for p in paths] == ["cand_0.jpg", "cand_1.jpg"]
+
+
+def test_search_web_ref_candidates_returns_empty_when_nothing_usable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = _FakeDDGS([{"image": "https://img.example/broken.jpg"}])
+    monkeypatch.setattr("ddgs.DDGS", lambda: fake)
+    client = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda r: httpx.Response(200, content=b"not-an-image")
+        )
+    )
+    dest = tmp_path / "cands"
+    dest.mkdir()
+    assert refs.search_web_ref_candidates("Kite", client=client, dest_dir=dest) == []
+
+
+def test_web_search_sends_a_browser_user_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DuckDuckGo rate-limits bot UAs: every images() call carries a real
+    browser User-Agent header."""
+    fake = _FakeDDGS([{"image": "https://img.example/r0.jpg"}])
+    monkeypatch.setattr("ddgs.DDGS", lambda: fake)
+    client = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda r: httpx.Response(200, content=_ref_image_bytes(300, 400))
+        )
+    )
+    dest = tmp_path / "cands"
+    dest.mkdir()
+    refs.search_web_ref_candidates("Kite", client=client, dest_dir=dest)
+    assert fake.queries  # at least one query ran
+    assert len(fake.call_kwargs) == len(fake.queries)
+    for kwargs in fake.call_kwargs:
+        ua = kwargs.get("headers", {}).get("User-Agent", "")
+        assert "Mozilla" in ua, f"missing browser User-Agent: {kwargs!r}"
 
 
 # ---------------------------------------------------------------------------
@@ -1243,7 +1680,10 @@ def test_casting_prompt_is_fully_neutral() -> None:
     """The universal casting prompt is 100% neutral (verbatim contract): no trap
     words the model could paint onto characters that lack them (hair colors,
     skin tones, tattoos, glasses) — flexible ethnicity means the portrait's own
-    skin tone is preserved 'exactly as drawn', never forced pale/fair."""
+    skin tone is preserved 'exactly as drawn', never forced pale/fair. The
+    framing clause (head-and-shoulders, no hood/hands/weapons over the face)
+    came from the levi_vs_beast run where hoods hid the hairstyle and blades
+    blocked the face; it constrains composition, never appearance."""
     assert comfy.CASTING_PROMPT == (
         "Convert the 2D anime illustration in picture 1 into an ultra-photorealistic "
         "live-action film photograph. Strictly preserve every exact visual detail "
@@ -1253,7 +1693,10 @@ def test_casting_prompt_is_fully_neutral() -> None:
         "facial marks exactly as drawn in picture 1. Only replace the 2D flat "
         "cel-shaded drawing style with realistic human skin pores, individual real "
         "hair strands, and natural fabric texture, shot on 85mm cinema lens with "
-        "crisp neutral lighting."
+        "crisp neutral lighting. Frame as a clean forward-facing head-and-shoulders "
+        "casting portrait with full hair clearly visible (no hood covering the hair), "
+        "no hands blocking the face, and no weapons or blades held in front of the "
+        "face or neck."
     )
     lowered = comfy.CASTING_PROMPT.lower()
     for trap in ("pink", "white", "pale", "tattoo", "ink marking", "glasses"):

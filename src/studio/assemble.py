@@ -65,8 +65,10 @@ CUT_WHOOSH_LEAD = 0.18
 #: the voice and never repetitive; spaced boundaries in ``_sfx_events``.
 WHOOSH_VOLUME = 0.18
 IMPACT_VOLUME = 0.9
-#: Bloque 6: MMAudio foley sits between the voice and the music bed.
-FOLEY_VOLUME = 0.65
+#: Bloque 6: MMAudio foley sits between the voice and the music bed. Quiet
+#: gain (was 0.65 — the old level fought the narration in the levi_vs_beast
+#: mix): foley textures support the scene, they never compete with the voice.
+FOLEY_VOLUME = 0.45
 #: Bloque 6: subtle voice clarity chain (presence lift, rumble cut).
 VOICE_CLARITY_FILTERS = "highpass=f=85,equalizer=f=3000:t=q:w=1.5:g=2.0"
 #: Bloque 6: 35mm Seedance-style grade applied before the subtitle burn.
@@ -557,9 +559,11 @@ def _append_foley_branch(
 
     Each scene's foley is volume-trimmed to ``FOLEY_VOLUME``, limited to the
     scene's effective duration and delayed to the scene's CONTENT start (after
-    any black lead), then summed into one ``[foleybed]`` stream. Scenes
-    without foley contribute silence, so the bed length always matches the
-    reel. Returns ``None`` when no scene has a foley track on disk.
+    any black lead), then summed into one ``[foleybed]`` stream that is
+    spectrally shaped before the mix (``highpass=f=40,lowpass=f=10000``:
+    MMAudio foley carries sub rumble and hiss alike, both fight the voice).
+    Scenes without foley contribute silence, so the bed length always matches
+    the reel. Returns ``None`` when no scene has a foley track on disk.
     """
     labels: list[str] = []
     offset = 0.0
@@ -583,6 +587,7 @@ def _append_foley_branch(
     filters.append(
         f"{mixed}amix=inputs={len(labels)}:duration=longest:normalize=0,"
         f"atrim=duration={total:.3f},"
+        f"highpass=f=40,lowpass=f=10000,"
         f"aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=mono[foleybed]"
     )
     return idx + len(labels), "foleybed"
