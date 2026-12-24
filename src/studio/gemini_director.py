@@ -512,6 +512,30 @@ object.
   the face: the words "ape", "gorilla", "monkey" or "chimp" (they make the
   model draw a common zoo gorilla instead of a pale humanoid giant).
 
+# COLOSSAL SCALE REALISM (GIANTS / TITANS / KAIJU)
+- Image models do NOT understand numeric measurements: a bare "17-meter" or
+  "towering" adjective alone still renders a HUMAN-SCALE body (~1.70 m) with
+  human clothing and knee-high grass (the levi_vs_beast_v4 Beast Titan wide
+  shots). EVERY medium or wide shot of a giant/titan/kaiju MUST carry ALL
+  FOUR of these ingredients in image_prompt:
+  1. Extreme low angle: "extreme worm's-eye low-angle shot looking steeply
+     upward from ground level" — NEVER eye-level, NEVER a neutral framing.
+  2. At least TWO miniature scale anchors, e.g. "tiny miniature pine trees
+     and distant treetops reaching only to its ankles", "tiny birds
+     scattering past its colossal shoulders", "low mist and thick
+     atmospheric haze wrapping around its massive waist and legs".
+  3. Colossal proportions when the canon is a bare titan: "proportionally
+     small head set into colossal hunched fur-covered shoulders, massive
+     bare muscular barrel torso, impossibly long lanky furry arms reaching
+     down toward the knees, completely unclothed giant anatomy". A titan
+     NEVER wears skirts, loincloths, pants or tunics unless the canon shows
+     clothing.
+  4. ZERO micro-vegetation next to the body: NEVER write "grassy plain",
+     "blades of grass", "pebbles" or "cracked mud" near the giant's knees
+     or hands (they scale the body down to human height). Use instead
+     "vast distant plain far below, tiny forest canopy at the bottom edge,
+     towering mountain-sized dust plumes".
+
 # SILHOUETTE / SHADOW CHARACTERS (ZERO LIT PORTRAITS, ZERO MONSTER VOCAB)
 - When a character appears as a pitch-black silhouette or shadow form with
   NO lit face or clothing (e.g. Adult Gon), NEVER list that character in

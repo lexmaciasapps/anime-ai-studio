@@ -16,9 +16,10 @@ cache are released in a ``finally`` block so the next GPU stage never
 inherits VRAM.
 
 The module also owns the auto-QA pass (:func:`audit_keyframes`): one VLM
-load audits every generated keyframe for four objective defects (stray
-person, extra person, doll/laser eyes, burned-in text) and marks failures
-``needs_redo`` so ``studio build`` / ``render_episode`` smart-retry them.
+load audits every generated keyframe for five objective defects (stray
+person, extra person, doll/laser eyes, burned-in text, broken colossal
+scale) and marks failures ``needs_redo`` so ``studio build`` /
+``render_episode`` smart-retry them.
 """
 
 from __future__ import annotations
@@ -421,7 +422,7 @@ def validate_character_ref(
 
 
 # ---------------------------------------------------------------------------
-# Auto-QA: keyframe audit (four objective defects, one VLM load for all frames)
+# Auto-QA: keyframe audit (five objective defects, one VLM load for all frames)
 # ---------------------------------------------------------------------------
 
 #: The defect vocabulary the QC inspector must answer with — and nothing else.
@@ -431,13 +432,14 @@ AUDIT_DEFECTS = (
     "extra_person",
     "doll_or_laser_eyes",
     "burned_text",
+    "broken_scale",
 )
 
-#: Strict QC prompt for the keyframe audit: four OBJECTIVE defects only, one
+#: Strict QC prompt for the keyframe audit: five OBJECTIVE defects only, one
 #: short JSON verdict per frame. The scene brief (allowed headcount, faceless
-#: expectation, Bloque 8 ground truth) is prepended per scene by
-#: :func:`_audit_scene_context` so the inspector never has to guess how many
-#: people the frame may contain.
+#: expectation, colossal-scale expectation, Bloque 8 ground truth) is
+#: prepended per scene by :func:`_audit_scene_context` so the inspector never
+#: has to guess how many people the frame may contain.
 AUDIT_PROMPT = (
     "You are a strict quality-control inspector for live-action film "
     "keyframes. Inspect this single generated frame and reply with ONE single "
@@ -445,8 +447,8 @@ AUDIT_PROMPT = (
     '{"pass": true, "defect": "none", "reason": "short sentence"} or '
     '{"pass": false, "defect": "<defect name>", "reason": "short sentence"}. '
     "The defect field must be exactly one of: none, stray_person, "
-    "extra_person, doll_or_laser_eyes, burned_text. "
-    "Check these four objective defects: "
+    "extra_person, doll_or_laser_eyes, burned_text, broken_scale. "
+    "Check these five objective defects: "
     "stray_person — the scene brief allows ZERO people, yet a person, a doll "
     "or a human silhouette appears; "
     "extra_person — the scene brief allows exactly one person, yet 2 or more "
@@ -455,7 +457,12 @@ AUDIT_PROMPT = (
     "doll_or_laser_eyes — a normal human face shows oversized Pixar/anime "
     "doll eyes, or light rays/lasers shoot from the eyes; "
     "burned_text — corrupted or burned-in subtitle text at the bottom edge of "
-    "the frame. "
+    "the frame; "
+    "broken_scale — the scene brief declares a colossal subject (titan, "
+    "giant or kaiju taller than ~15 meters) and the frame renders it at "
+    "HUMAN scale (~1.70 m), in human clothing, or standing in normal-height "
+    "grass/ground-level vegetation instead of towering with worm's-eye "
+    "perspective and tiny scale anchors. "
     "Judge ONLY what is literally visible; never invent defects. If none of "
     "the defects is visible, answer pass=true with defect 'none'."
 )
@@ -489,13 +496,64 @@ def scene_is_faceless(scene: Scene, faceless_markers: tuple[str, ...]) -> bool:
     return (scene.shot_type or "") in _FACELESS_SHOT_TYPES
 
 
-def _audit_scene_context(scene: Scene, faceless_markers: tuple[str, ...]) -> str:
+#: Word-boundary regex (case-insensitive) deciding mechanically whether a
+#: scene casts a colossal subject: the levi_vs_beast_v4 wide shots of the
+#: Beast Titan rendered at HUMAN scale (~1.70 m, loincloth, knee-high grass)
+#: and auto-QA approved them because it never audited scale. Any of these
+#: markers in ``image_prompt`` OR in a referenced ``character_profiles``
+#: entry means the frame must read as a >15 m giant.
+_COLOSSAL_MARKER_RE = re.compile(
+    r"\b(titan|giant|colossal|kaiju|17-meter|towering|monstrous\s+giant)\b",
+    re.IGNORECASE,
+)
+
+#: Shot framings with no full-body scale to judge: even on a colossal
+#: subject, a pure face close-up or macro detail can never carry
+#: ``broken_scale`` (there is no ground line, no vegetation, no full
+#: silhouette to compare against the giant's true height).
+_NON_SCALE_SHOT_TYPES = ("face_portrait", "macro_detail")
+
+
+def scene_is_colossal(
+    scene: Scene, character_profiles: dict[str, str] | None = None
+) -> bool:
+    """True when the manifest casts a colossal subject for this scene.
+
+    Mechanical signal only — never a VLM guess: a colossal marker
+    (:data:`_COLOSSAL_MARKER_RE`: titan/giant/colossal/kaiju/17-meter/
+    towering/monstrous giant, case-insensitive) appears in the scene's
+    ``image_prompt`` OR in any ``character_profiles`` entry referenced by
+    ``character_refs``, AND the framing is not a pure face close-up or
+    macro detail (:data:`_NON_SCALE_SHOT_TYPES` — no full-body scale to
+    judge). Used by auto-QA to brief the inspector about the >15 m scale
+    expectation and to suppress ``broken_scale`` false positives on normal
+    human shots.
+    """
+    if (scene.shot_type or "") in _NON_SCALE_SHOT_TYPES:
+        return False
+    if _COLOSSAL_MARKER_RE.search(scene.image_prompt or ""):
+        return True
+    if character_profiles:
+        for slug in scene.character_refs:
+            profile = character_profiles.get(slug, "")
+            if _COLOSSAL_MARKER_RE.search(profile):
+                return True
+    return False
+
+
+def _audit_scene_context(
+    scene: Scene,
+    faceless_markers: tuple[str, ...],
+    character_profiles: dict[str, str] | None = None,
+) -> str:
     """Mechanical, manifest-derived facts the QC inspector needs per frame.
 
     The allowed headcount comes from ``character_refs`` (never from the VLM's
     own guess), the faceless expectation from every faceless signal (prompt /
     ``visual_hint`` markers, ``has_clear_face`` metadata, ``shot_type`` — see
-    :func:`scene_is_faceless`), and the Bloque 8 ground truth from
+    :func:`scene_is_faceless`), the colossal-scale expectation from
+    :func:`scene_is_colossal` (image_prompt markers or the referenced
+    ``character_profiles`` entries), and the Bloque 8 ground truth from
     ``visual_hint`` when present. With ZERO
     character refs the Bloque 8 hint decides between a truly empty shot
     (stray_person applies) and an anonymous-extras shot (the extras are
@@ -529,6 +587,17 @@ def _audit_scene_context(scene: Scene, faceless_markers: tuple[str, ...]) -> str
         lines.append(
             "- This is a faceless/dark-silhouette shot: NO normal human face "
             "is expected, so doll_or_laser_eyes does not apply."
+        )
+    if scene_is_colossal(scene, character_profiles):
+        lines.append(
+            "- This frame casts a COLOSSAL subject (titan/giant/kaiju, taller "
+            "than ~15 meters): the giant MUST read as colossal — extreme "
+            "worm's-eye low-angle perspective looking steeply upward, the "
+            "head far above the clouds/treetops, with tiny miniature scale "
+            "anchors (trees reaching only to the ankles, tiny birds, low mist "
+            "around the waist). A ~1.70 m human-sized figure, human clothing "
+            "on a bare titan, or knee-high grass/ground-level vegetation "
+            "beside the body is broken_scale."
         )
     if scene.visual_hint:
         lines.append(f"- Source-frame ground truth: {scene.visual_hint}")
@@ -570,7 +639,10 @@ def _parse_audit_response(text: str) -> dict[str, Any]:
 
 
 def _apply_audit_exemptions(
-    verdict: dict[str, Any], scene: Scene, faceless_markers: tuple[str, ...]
+    verdict: dict[str, Any],
+    scene: Scene,
+    faceless_markers: tuple[str, ...],
+    character_profiles: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Manifest-derived exemptions over a FAILING VLM verdict (false-positive
     hardening).
@@ -578,10 +650,12 @@ def _apply_audit_exemptions(
     The inspector sometimes contradicts the mechanical scene facts the audit
     brief already carries (:func:`_audit_scene_context`): a ``stray_person``
     on a shot the manifest says has cast characters or Bloque 8 extras, an
-    ``extra_person`` on a shot whose headcount is not exactly 1, or
+    ``extra_person`` on a shot whose headcount is not exactly 1,
     ``doll_or_laser_eyes`` on a faceless shot where the eye lights are the
-    INTENDED flares (the scene_08 sabotage). Those verdicts are false
-    positives: suppress them (``pass=True``, ``defect="none"``, the
+    INTENDED flares (the scene_08 sabotage), or ``broken_scale`` on a shot
+    the manifest never casts as colossal (a normal human close-up has no
+    full-body scale to judge — :func:`scene_is_colossal`). Those verdicts are
+    false positives: suppress them (``pass=True``, ``defect="none"``, the
     suppression noted in ``reason``) so auto-QA never burns a smart retry on
     a frame that matches the brief. Real defects on matching shots are never
     touched.
@@ -604,6 +678,11 @@ def _apply_audit_exemptions(
         )
     elif defect == "doll_or_laser_eyes" and scene_is_faceless(scene, faceless_markers):
         suppressed_by = "the shot is faceless: the eye lights are the intended flares"
+    elif defect == "broken_scale" and not scene_is_colossal(scene, character_profiles):
+        suppressed_by = (
+            "the manifest casts no colossal subject for this shot "
+            "(no full-body giant scale to judge)"
+        )
     if not suppressed_by:
         return verdict
     return {
@@ -620,12 +699,13 @@ def _audit_one_frame(
     frame_path: Path,
     scene: Scene,
     faceless_markers: tuple[str, ...],
+    character_profiles: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """One keyframe -> one QC verdict dict (``scene_id``/``pass``/``defect``/``reason``)."""
-    context = _audit_scene_context(scene, faceless_markers)
+    context = _audit_scene_context(scene, faceless_markers, character_profiles)
     text = _generate_for_image(model, processor, frame_path, f"{context}\n\n{AUDIT_PROMPT}")
     parsed = _apply_audit_exemptions(
-        _parse_audit_response(text), scene, faceless_markers
+        _parse_audit_response(text), scene, faceless_markers, character_profiles
     )
     return {"scene_id": scene.scene_id, **parsed}
 
@@ -643,11 +723,12 @@ def audit_keyframes(
 
     One VLM load (single VRAM handshake, same discipline as
     :func:`describe_frames`) reviews every ``01_images/scene_XX.png`` on
-    disk against four objective defects (:data:`AUDIT_DEFECTS`): a stray
+    disk against five objective defects (:data:`AUDIT_DEFECTS`): a stray
     person in an empty scene, an extra person/body, doll/laser eyes on a
-    normal face, or burned-in bottom text. Each scene gets a short JSON
-    verdict; failed scenes are marked ``image_status = "needs_redo"`` and
-    the manifest is persisted so the next render stage re-draws exactly
+    normal face, burned-in bottom text, or broken scale on a colossal
+    subject (a titan rendered at human height). Each scene gets a short
+    JSON verdict; failed scenes are marked ``image_status = "needs_redo"``
+    and the manifest is persisted so the next render stage re-draws exactly
     those scenes. Returns one dict per audited scene, in scene order:
     ``{"scene_id", "pass", "defect", "reason"}``.
 
@@ -694,7 +775,12 @@ def audit_keyframes(
     try:
         for scene, path in targets:
             verdict = _audit_one_frame(
-                model, processor, path, scene, _FACELESS_SHOT_MARKERS
+                model,
+                processor,
+                path,
+                scene,
+                _FACELESS_SHOT_MARKERS,
+                manifest.character_profiles,
             )
             results.append(verdict)
             if not verdict["pass"]:

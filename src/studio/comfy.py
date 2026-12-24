@@ -2146,10 +2146,20 @@ def _render_one_image(
                     "(run studio refs and studio cast)"
                 )
             uploaded_images.append(upload_image(client, base_url, ref_path))
+        # Actor-First QA fix: the classic character route used to inject ONLY
+        # scene.image_prompt, so a qa_retry reinforcement routed through
+        # qa_note (which the v2v pure-translation prompt appends) was
+        # silently lost here — the retry re-rendered with the ORIGINAL prompt
+        # and the defect came back (levi_vs_beast_v4 broken_scale). The
+        # reinforcement now rides on top of the scene prompt; image_prompt
+        # itself is never mutated.
+        prompt = scene.image_prompt
+        if qa_note.strip():
+            prompt = f"{prompt}{qa_note}"
         workflow = patch_qwen_edit_workflow(
             load_workflow(QWEN_WORKFLOW),
             uploaded_images=uploaded_images,
-            prompt=scene.image_prompt,
+            prompt=prompt,
             # Live-Action Actor-First default: the classic character route
             # shares the v2v safe negative — keyframes must come out
             # photorealistic 35mm, never 2D/anime/lineart (the old empty
@@ -2350,6 +2360,12 @@ _QA_DEFECT_REINFORCEMENTS = {
     "burned_text": (
         ", completely clean bottom frame edge with uninterrupted floor surface"
     ),
+    "broken_scale": (
+        ", extreme worm's-eye low-angle shot looking steeply upward, "
+        "towering 17-meter colossal silhouette with tiny miniature trees at "
+        "the bottom edge for scale, thick atmospheric haze around massive "
+        "waist, proportionally tiny head on colossal shoulders"
+    ),
 }
 
 
@@ -2384,10 +2400,12 @@ def qa_retry_keyframes(
 
     Per failed scene: ``stray_person`` clears ``character_refs`` (pure empty
     environment route); the other defects route their positive reinforcement
-    through ``qa_note`` (:data:`_QA_DEFECT_REINFORCEMENTS`), which the
-    pure-translation v2v prompt appends verbatim — the old concatenation into
-    ``image_prompt`` was silently lost because that text is never injected
-    anymore — except the doll-eyes reinforcement, which is SKIPPED on faceless
+    through ``qa_note`` (:data:`_QA_DEFECT_REINFORCEMENTS`), which BOTH the
+    pure-translation v2v prompt AND the Actor-First character route append
+    verbatim — the old concatenation into ``image_prompt`` was silently lost
+    because that text is never injected anymore, and the Actor-First branch
+    used to drop ``qa_note`` entirely (levi_vs_beast_v4 broken_scale retry)
+    — except the doll-eyes reinforcement, which is SKIPPED on faceless
     shots (:func:`_qa_reinforcement_is_destructive`): demanding human eyes on
     a faceless silhouette destroys the shot; every failed scene gets a fresh
     ``seed`` (the old seed reproduced the defect) and is re-rendered exactly
