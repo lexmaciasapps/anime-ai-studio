@@ -66,19 +66,22 @@ CUT_WHOOSH_LEAD = 0.18
 WHOOSH_VOLUME = 0.18
 IMPACT_VOLUME = 0.9
 #: Bloque 6: MMAudio foley sits between the voice and the music bed. Quiet
-#: gain (was 0.65 — the old level fought the narration in the levi_vs_beast
-#: mix): foley textures support the scene, they never compete with the voice.
-FOLEY_VOLUME = 0.45
+#: gain (0.65 -> 0.45 -> 0.22: the MiniMax H3 foley still saturated and hummed
+#: over the music and voice in the levi_vs_beast_v4 draft audit): foley
+#: textures support the scene, they never compete with the voice.
+FOLEY_VOLUME = 0.22
 #: Bloque 6: subtle voice clarity chain (presence lift, rumble cut).
 VOICE_CLARITY_FILTERS = "highpass=f=85,equalizer=f=3000:t=q:w=1.5:g=2.0"
 #: Bloque 6: 35mm Seedance-style grade applied before the subtitle burn.
 CINEMA_GRADE_FILTERS = (
     "eq=contrast=1.05:saturation=0.92,vignette=PI/5,noise=alls=2:allf=t+u"
 )
-#: Cinematic color-grade presets (35mm-style equivalents), applied AFTER the
-#: Bloque 6 grade and BEFORE the subtitle burn. Keys are validated at
-#: assembly time (not by the schema) so old manifests with arbitrary values
-#: keep loading unchanged; "none" is the historical plain look.
+#: Cinematic color-grade presets (35mm-style equivalents), applied INSTEAD OF
+#: the Bloque 6 grade and BEFORE the subtitle burn (stacking both would
+#: double-contrast the image and crush the shadows — levi_vs_beast_v4 audit).
+#: Keys are validated at assembly time (not by the schema) so old manifests
+#: with arbitrary values keep loading unchanged; "none" is the historical
+#: plain look.
 GRADE_PRESETS: dict[str, str] = {
     "none": "",
     # Warm golden epic: lifted amber shadows, hot midtones, protected highs.
@@ -87,9 +90,10 @@ GRADE_PRESETS: dict[str, str] = {
         "colorbalance=rs=0.05:gs=0.01:bs=-0.05:rm=0.09:gm=0.03:bm=-0.07:"
         "rh=0.04:gh=0.01:bh=-0.03"
     ),
-    # Cool desaturated noir: crushed saturation, blue-shifted shadows, hard contrast.
+    # Cool noir: the softened eq (gamma lift) keeps shadow detail — the old
+    # hard eq crushed them to black — while the cold colorbalance stays.
     "cold_noir": (
-        "eq=contrast=1.12:saturation=0.55:brightness=-0.02,"
+        "eq=contrast=1.04:saturation=0.72:brightness=0.02:gamma=1.08,"
         "colorbalance=rs=-0.04:gs=-0.01:bs=0.08:rm=-0.05:gm=-0.02:bm=0.07:"
         "rh=-0.03:gh=-0.01:bh=0.04"
     ),
@@ -533,15 +537,16 @@ def _build_graph(
     )
     filters.append("[mixed]loudnorm=I=-14:TP=-1.5:LRA=11[mixout]")
     video_out = "[cv]"
-    # Cinematic look: the Bloque 6 grade and the optional preset chain
-    # together, before the subtitle burn, so grain and vignette never touch
-    # the text. "none" + cinema_grade=False keeps the historical plain path.
-    grade_filters = CINEMA_GRADE_FILTERS if cinema_grade else ""
+    # Cinematic look, before the subtitle burn so grain and vignette never
+    # touch the text. A preset REPLACES the Bloque 6 grade (never stacks: two
+    # contrast curves in series crushed the shadows to black in the
+    # levi_vs_beast_v4 audit); "none" + cinema_grade=True keeps the Bloque 6
+    # grade alone, and cinema_grade=False + "none" is the plain path.
     preset_filters = GRADE_PRESETS.get(grade_preset, "")
-    if grade_filters and preset_filters:
-        grade_filters = f"{grade_filters},{preset_filters}"
-    elif preset_filters:
+    if preset_filters:
         grade_filters = preset_filters
+    else:
+        grade_filters = CINEMA_GRADE_FILTERS if cinema_grade else ""
     if grade_filters:
         filters.append(f"[cv]{grade_filters}[cgrade]")
         video_out = "[cgrade]"
@@ -560,8 +565,10 @@ def _append_foley_branch(
     Each scene's foley is volume-trimmed to ``FOLEY_VOLUME``, limited to the
     scene's effective duration and delayed to the scene's CONTENT start (after
     any black lead), then summed into one ``[foleybed]`` stream that is
-    spectrally shaped before the mix (``highpass=f=40,lowpass=f=10000``:
-    MMAudio foley carries sub rumble and hiss alike, both fight the voice).
+    spectrally shaped before the mix (``highpass=f=120,lowpass=f=4500`` plus
+    ``alimiter=limit=0.8``: the MiniMax H3 foley hums in the sub-graves and
+    hisses like steam in the piercing highs — the narrow band keeps it under
+    the voice and the limiter stops it saturating the mix).
     Scenes without foley contribute silence, so the bed length always matches
     the reel. Returns ``None`` when no scene has a foley track on disk.
     """
@@ -587,7 +594,7 @@ def _append_foley_branch(
     filters.append(
         f"{mixed}amix=inputs={len(labels)}:duration=longest:normalize=0,"
         f"atrim=duration={total:.3f},"
-        f"highpass=f=40,lowpass=f=10000,"
+        f"highpass=f=120,lowpass=f=4500,alimiter=limit=0.8,"
         f"aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=mono[foleybed]"
     )
     return idx + len(labels), "foleybed"

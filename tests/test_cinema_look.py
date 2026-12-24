@@ -516,7 +516,7 @@ def test_grade_preset_constants() -> None:
         "rh=0.04:gh=0.01:bh=-0.03"
     )
     assert GRADE_PRESETS["cold_noir"] == (
-        "eq=contrast=1.12:saturation=0.55:brightness=-0.02,"
+        "eq=contrast=1.04:saturation=0.72:brightness=0.02:gamma=1.08,"
         "colorbalance=rs=-0.04:gs=-0.01:bs=0.08:rm=-0.05:gm=-0.02:bm=0.07:"
         "rh=-0.03:gh=-0.01:bh=0.04"
     )
@@ -525,15 +525,34 @@ def test_grade_preset_constants() -> None:
     )
 
 
-def test_render_final_grade_preset_chains_after_cinema_grade(
+def test_render_final_grade_preset_replaces_cinema_grade(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A preset REPLACES the Bloque 6 grade instead of chaining after it: two
+    contrast curves in series double-contrasted the image and crushed the
+    shadows to black (levi_vs_beast_v4 draft audit)."""
     project_dir = _assemble_project(tmp_path)
     env = _assemble_env(monkeypatch)
     render_final(project_dir, grade_preset="amber_epic")
     graph = _graph_of(env)
-    assert f"[cv]{CINEMA_GRADE_FILTERS},{GRADE_PRESETS['amber_epic']}[cgrade]" in graph
+    assert f"[cv]{GRADE_PRESETS['amber_epic']}[cgrade]" in graph
+    assert CINEMA_GRADE_FILTERS not in graph  # no double contrast
     assert "[cgrade]ass=" in graph  # grade runs BEFORE the subtitle burn
+
+
+def test_render_final_cold_noir_does_not_stack_cinema_grade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """cold_noir with the default cinema_grade=True runs ALONE: the softened
+    eq keeps the shadow detail and the cold colorbalance survives."""
+    project_dir = _assemble_project(tmp_path)
+    env = _assemble_env(monkeypatch)
+    render_final(project_dir, grade_preset="cold_noir")
+    graph = _graph_of(env)
+    assert f"[cv]{GRADE_PRESETS['cold_noir']}[cgrade]" in graph
+    assert CINEMA_GRADE_FILTERS not in graph  # no double contrast
+    assert "eq=contrast=1.04:saturation=0.72:brightness=0.02:gamma=1.08" in graph
+    assert "colorbalance=rs=-0.04" in graph  # the cold balance is preserved
 
 
 def test_render_final_preset_without_cinema_grade(

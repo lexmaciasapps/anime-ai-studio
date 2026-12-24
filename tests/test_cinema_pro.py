@@ -506,13 +506,17 @@ def test_assemble_foley_layer_replaces_entire_synthetic_bed(
     env.assemble.render_final(project_dir)
     cmd = env.ffmpeg_calls[0]
     graph = cmd[cmd.index("-filter_complex") + 1]
-    # The foley bed exists, trimmed to 0.45 and delayed onto each scene start.
+    # The foley bed exists, trimmed to 0.22 and delayed onto each scene start.
     assert "[foleybed]" in graph
-    assert "volume=0.45," in graph
+    assert "volume=0.22," in graph
     assert "volume=0.65," not in graph  # the old loud gain must not leak
-    # The foley bed is spectrally shaped before the mix: no sub rumble below
-    # 40 Hz, no hiss above 10 kHz (MMAudio foley carries both).
-    assert "highpass=f=40,lowpass=f=10000," in graph
+    assert "volume=0.45," not in graph  # the levi_vs_beast_v4 gain must not leak
+    # The foley bed is spectrally shaped before the mix: the MiniMax H3 foley
+    # hums in the sub-graves and hisses like steam in the piercing highs, so
+    # the band narrows to 120 Hz - 4.5 kHz and alimiter=0.8 stops the bed
+    # saturating the voice/music mix.
+    assert "highpass=f=120,lowpass=f=4500,alimiter=limit=0.8," in graph
+    assert "highpass=f=40,lowpass=f=10000," not in graph  # old wide band gone
     # Scenes are 5.0s each: foley 2/3/4 start at 5s/10s/15s.
     assert "adelay=5000:all=1" in graph
     assert "adelay=10000:all=1" in graph
@@ -527,11 +531,12 @@ def test_assemble_foley_layer_replaces_entire_synthetic_bed(
 
 
 def test_foley_volume_is_quiet_gain() -> None:
-    """MMAudio foley sits UNDER the voice: 0.45 (the old 0.65 fought the
-    narration in the levi_vs_beast mix)."""
+    """MMAudio foley sits UNDER the voice: 0.22 (0.65 fought the narration in
+    the levi_vs_beast mix; 0.45 still saturated/hummed over the MiniMax H3
+    foley in the levi_vs_beast_v4 draft audit)."""
     from studio import assemble as assemble_module
 
-    assert assemble_module.FOLEY_VOLUME == 0.45
+    assert assemble_module.FOLEY_VOLUME == 0.22
 
 
 def test_assemble_without_foley_keeps_synthetic_whooshes(
