@@ -223,36 +223,66 @@ def test_h3_clip_prompt_appends_audio_clause_from_sfx_cue() -> None:
         motion_prompt="slow push-in on the face", sfx_cue="heavy rain, distant thunder"
     )
     assert comfy._h3_clip_prompt(scene) == (
-        "slow push-in on the face. Audio: heavy rain, distant thunder."
+        "slow push-in on the face. Audio: heavy rain, distant thunder, "
+        "diegetic foley and ambient sound effects only, no spoken dialogue, "
+        "no voice, no background music."
     )
 
 
 def test_h3_clip_prompt_keeps_an_existing_trailing_period() -> None:
     scene = _scene(motion_prompt="slow push-in.", sfx_cue="wind")
-    assert comfy._h3_clip_prompt(scene) == "slow push-in. Audio: wind."
+    assert comfy._h3_clip_prompt(scene) == (
+        "slow push-in. Audio: wind, diegetic foley and ambient sound effects "
+        "only, no spoken dialogue, no voice, no background music."
+    )
 
 
 def test_h3_clip_prompt_falls_back_to_image_prompt_when_motion_missing() -> None:
     scene = _raw_scene(motion_prompt="", sfx_cue="")
-    assert comfy._h3_clip_prompt(scene) == make_scene()["image_prompt"]
+    assert comfy._h3_clip_prompt(scene) == (
+        make_scene()["image_prompt"]
+        + ". Audio: subtle realistic ambient sound effects only, "
+        "no spoken dialogue, no voice, no background music."
+    )
 
 
 def test_h3_clip_prompt_whitespace_motion_falls_back_to_image_prompt() -> None:
     # Whitespace long enough to pass the schema min_length constraints:
     # strip() makes it "missing" for the prompt builder.
     scene = _scene(motion_prompt="           ", sfx_cue="   ")
-    assert comfy._h3_clip_prompt(scene) == make_scene()["image_prompt"]
+    assert comfy._h3_clip_prompt(scene) == (
+        make_scene()["image_prompt"]
+        + ". Audio: subtle realistic ambient sound effects only, "
+        "no spoken dialogue, no voice, no background music."
+    )
 
 
-def test_h3_clip_prompt_without_sfx_is_visual_only() -> None:
+def test_h3_clip_prompt_without_sfx_appends_the_ambient_guard() -> None:
+    # Even without a scene sfx_cue the native audio track needs the
+    # anti-dialogue/anti-music guard (H3 always renders an audio track).
     scene = _scene(sfx_cue="   ")
-    assert comfy._h3_clip_prompt(scene) == "Slow push-in on the face as rain droplets fall"
+    assert comfy._h3_clip_prompt(scene) == (
+        "Slow push-in on the face as rain droplets fall. Audio: subtle "
+        "realistic ambient sound effects only, no spoken dialogue, no voice, "
+        "no background music."
+    )
 
 
 def test_h3_clip_prompt_without_any_prompt_raises() -> None:
     scene = _raw_scene(motion_prompt="", image_prompt="")
     with pytest.raises(ValueError, match="scene 1"):
         comfy._h3_clip_prompt(scene)
+
+
+def test_h3_clip_prompt_never_duplicates_the_audio_clause() -> None:
+    # A visual direction that ALREADY carries an "audio:" clause (the
+    # Director sometimes writes one) must pass through untouched: appending
+    # a second "Audio:" would double the guard and confuse H3.
+    scene = _scene(
+        motion_prompt="slow push-in, audio: rain on metal only",
+        sfx_cue="heavy rain, distant thunder",
+    )
+    assert comfy._h3_clip_prompt(scene) == "slow push-in, audio: rain on metal only"
 
 
 # ---------------------------------------------------------------------------
@@ -269,12 +299,14 @@ def test_patch_h3_sets_the_prompt_on_both_i2v_nodes() -> None:
 
 
 def test_patch_h3_pins_sizes_and_prunes_selector_and_orphans() -> None:
+    # 720 is NOT a multiple of 32 (H3 crashes otherwise): the patcher rounds
+    # it to the nearest multiple (round(720/32)*32 = 704); 1280 is exact.
     patched = _patch_h3(width=720, height=1280)
     # The base pass takes literal ints; the refine pass keeps its math link.
     sized = [
         node_id
         for node_id in comfy.find_nodes_by_class(patched, "MiniMaxH3ImageToVideo")
-        if patched[node_id]["inputs"]["width"] == 720
+        if patched[node_id]["inputs"]["width"] == 704
         and patched[node_id]["inputs"]["height"] == 1280
     ]
     assert len(sized) == 1
@@ -284,8 +316,8 @@ def test_patch_h3_pins_sizes_and_prunes_selector_and_orphans() -> None:
         for node_id in comfy.find_nodes_by_class(patched, "ComfyMathExpression")
         if isinstance(patched[node_id]["inputs"].get("values.a"), int)
     }
-    assert math_sizes == {720, 1280}
-    # The refine upscale factor is flattened to 1.0.
+    assert math_sizes == {704, 1280}
+    # The fast route flattens the upscale factor to 1.0.
     factor = comfy.find_nodes_by_title(patched, "Float (upscale factor)")
     assert len(factor) == 1
     assert patched[factor[0]]["inputs"]["value"] == 1.0
@@ -296,6 +328,52 @@ def test_patch_h3_pins_sizes_and_prunes_selector_and_orphans() -> None:
     # The save node and the LoadImage survive the prune.
     assert comfy.find_nodes_by_class(patched, "SaveVideo") == ["92"]
     assert comfy.find_nodes_by_class(patched, "LoadImage") == ["114"]
+
+
+def test_patch_h3_hq_enables_latent_upscale_with_factor_1_5() -> None:
+    # The workflow's native two-pass cascade: the HQ route switches the
+    # latent upscale ON (factor 1.5 -> ~704x1280 refine pass); the fast
+    # route (default) keeps it OFF (factor 1.0).
+    hq = comfy.patch_minimax_h3_workflow(
+        _h3_workflow(),
+        image="kf.png",
+        motion_prompt="slow push-in",
+        width=480,
+        height=864,
+        duration_sec=2.5,
+        seed=7,
+        hq=True,
+    )
+    upscale = comfy.find_nodes_by_title(hq, "Boolean (enable latent upscale)")
+    assert len(upscale) == 1
+    assert hq[upscale[0]]["inputs"]["value"] is True
+    factor = comfy.find_nodes_by_title(hq, "Float (upscale factor)")
+    assert len(factor) == 1
+    assert hq[factor[0]]["inputs"]["value"] == 1.5
+    turbo = comfy.find_nodes_by_title(hq, "Boolean (Turbo mode)")
+    assert turbo and hq[turbo[0]]["inputs"]["value"] is False
+    # Fast route (default): upscale OFF, factor flattened, turbo ON.
+    fast = _patch_h3()
+    assert fast[upscale[0]]["inputs"]["value"] is False
+    assert fast[factor[0]]["inputs"]["value"] == 1.0
+    assert fast[turbo[0]]["inputs"]["value"] is True
+
+
+def test_resolve_h3_clip_size_defaults_are_32_multiples() -> None:
+    # 480x864 is ~0.41 MP and EXACT in multiples of 32 for 9:16; 16:9
+    # transposes the pair (no explicit CLI width/height needed). The base
+    # size is hq-independent: the HQ route scales it via latent upscale.
+    manifest = ProjectManifest.model_validate(make_manifest())
+    assert comfy._resolve_h3_clip_size(manifest, None, None) == (480, 864)
+    landscape = manifest.model_copy(update={"aspect_ratio": "16:9"})
+    assert comfy._resolve_h3_clip_size(landscape, None, None) == (864, 480)
+
+
+def test_resolve_h3_clip_size_rounds_explicit_values_to_32_multiples() -> None:
+    manifest = ProjectManifest.model_validate(make_manifest())
+    # 720 -> round(720/32)*32 = 704; 1280 is exact; a tiny value floors at 64.
+    assert comfy._resolve_h3_clip_size(manifest, 720, 1280) == (704, 1280)
+    assert comfy._resolve_h3_clip_size(manifest, 32, 16) == (64, 64)
 
 
 def test_patch_h3_wires_duration_seed_and_turbo_switch() -> None:
@@ -504,7 +582,11 @@ def test_render_clips_h3_hq_disables_turbo_and_fast_enables_it(
     )
     turbo = comfy.find_nodes_by_title(state["workflows"][0], "Boolean (Turbo mode)")
     assert state["workflows"][0][turbo[0]]["inputs"]["value"] is True
-    # HQ route: turbo OFF (20 steps, full quality).
+    upscale = comfy.find_nodes_by_title(state["workflows"][0], "Boolean (enable latent upscale)")
+    assert state["workflows"][0][upscale[0]]["inputs"]["value"] is False
+    factor = comfy.find_nodes_by_title(state["workflows"][0], "Float (upscale factor)")
+    assert state["workflows"][0][factor[0]]["inputs"]["value"] == 1.0
+    # HQ route: turbo OFF (20 steps, full quality), latent upscale ON at 1.5x.
     project_hq, manifest_hq = _clips_project(tmp_path, name="hq")
     client_hq, state_hq = make_comfy_mock(view_content=b"mp4-bytes")
     comfy.render_clips(
@@ -515,8 +597,92 @@ def test_render_clips_h3_hq_disables_turbo_and_fast_enables_it(
         scene=1,
         hq=True,
     )
-    turbo_hq = comfy.find_nodes_by_title(state_hq["workflows"][0], "Boolean (Turbo mode)")
-    assert state_hq["workflows"][0][turbo_hq[0]]["inputs"]["value"] is False
+    workflow_hq = state_hq["workflows"][0]
+    turbo_hq = comfy.find_nodes_by_title(workflow_hq, "Boolean (Turbo mode)")
+    assert workflow_hq[turbo_hq[0]]["inputs"]["value"] is False
+    upscale_hq = comfy.find_nodes_by_title(workflow_hq, "Boolean (enable latent upscale)")
+    assert workflow_hq[upscale_hq[0]]["inputs"]["value"] is True
+    factor_hq = comfy.find_nodes_by_title(workflow_hq, "Float (upscale factor)")
+    assert workflow_hq[factor_hq[0]]["inputs"]["value"] == 1.5
+
+
+def test_render_clips_h3_default_sizes_are_32_multiples(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without explicit width/height the H3 route renders at its native
+    ~0.41 MP size — 480x864 (9:16) / 864x480 (16:9) — both exact multiples
+    of 32, so no CLI override is needed to avoid the H3 size crash."""
+    monkeypatch.setattr(comfy.subprocess, "run", fake_ffmpeg_success)
+    project, manifest = _clips_project(tmp_path, name="size916")
+    client, state = make_comfy_mock(view_content=b"mp4-bytes")
+    comfy.render_clips(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+    )
+    workflow = state["workflows"][0]
+    # The base pass takes literal ints (the refine pass keeps its math link);
+    # the refine math chain is pinned to the same base size.
+    sizes = {
+        (workflow[node_id]["inputs"]["width"], workflow[node_id]["inputs"]["height"])
+        for node_id in comfy.find_nodes_by_class(workflow, "MiniMaxH3ImageToVideo")
+        if isinstance(workflow[node_id]["inputs"]["width"], int)
+    }
+    assert sizes == {(480, 864)}
+    math_sizes = {
+        workflow[node_id]["inputs"]["values.a"]
+        for node_id in comfy.find_nodes_by_class(workflow, "ComfyMathExpression")
+        if isinstance(workflow[node_id]["inputs"].get("values.a"), int)
+    }
+    assert math_sizes == {480, 864}
+    # 16:9 transposes the pair.
+    project_land, manifest_land = _clips_project(tmp_path, name="size169")
+    manifest_land.aspect_ratio = "16:9"
+    client_land, state_land = make_comfy_mock(view_content=b"mp4-bytes")
+    comfy.render_clips(
+        project_land,
+        manifest_land,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client_land,
+        scene=1,
+    )
+    workflow_land = state_land["workflows"][0]
+    sizes_land = {
+        (workflow_land[node_id]["inputs"]["width"], workflow_land[node_id]["inputs"]["height"])
+        for node_id in comfy.find_nodes_by_class(workflow_land, "MiniMaxH3ImageToVideo")
+        if isinstance(workflow_land[node_id]["inputs"]["width"], int)
+    }
+    assert sizes_land == {(864, 480)}
+
+
+def test_render_clips_vace_route_takes_precedence_over_auto_h3(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An explicit ``--vace`` opt-in on a v2v project keeps the Wan VACE
+    source-segment route even though the H3 workflow JSON is installed and
+    the backend is "auto" (H3 cannot consume the source segment)."""
+    project, manifest = _clips_project(tmp_path, name="vace")
+    manifest.v2v_mode = True
+    scene = manifest.scenes[0]
+    segment = project / "00_source" / "seg_01.mp4"
+    segment.parent.mkdir(parents=True, exist_ok=True)
+    segment.write_bytes(b"source-segment")
+    scene.source_clip_path = "00_source/seg_01.mp4"
+    client, state = make_comfy_mock(view_content=b"mp4-bytes")
+    results = comfy.render_clips(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+        use_vace=True,
+    )
+    assert results[0].status == "rendered"
+    assert "(vace)" in results[0].detail
+    workflow = state["workflows"][0]
+    assert comfy.find_nodes_by_class(workflow, "MiniMaxH3ImageToVideo") == []
 
 
 def test_render_clips_explicit_wan_backend_ignores_the_installed_h3(
@@ -637,6 +803,32 @@ def test_build_skips_foley_when_h3_backend_is_active(
     )
     cli.build(project, stage_all=False, no_unload=False)
     assert calls == ["render", "tts", "subtitles", "assemble"]
+
+
+def test_build_vace_route_keeps_the_foley_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``build --vace`` on a v2v project keeps the Wan VACE route (clips come
+    from source segments, no native audio): the H3-active foley skip must NOT
+    fire, so MMAudio foley still runs."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "manifest.json").write_text(
+        json.dumps(make_manifest(v2v_mode=True)), encoding="utf-8"
+    )
+    calls: list[str] = []
+    _patch_build_steps(monkeypatch, calls)
+    monkeypatch.setattr(
+        comfy, "minimax_h3_workflow_path", lambda: Path("workflows/minimax_h3_fl2va_api.json")
+    )
+    monkeypatch.setattr(
+        comfy, "vace_workflow_path", lambda: Path("workflows/wan_vace_v2v_api.json")
+    )
+    monkeypatch.setattr(
+        comfy, "mmaudio_workflow_path", lambda: Path("workflows/mmaudio_api.json")
+    )
+    cli.build(project, stage_all=False, no_unload=False, vace=True)
+    assert calls == ["render", "foley", "tts", "subtitles", "assemble"]
 
 
 def test_build_wan_backend_keeps_the_foley_step(
@@ -773,6 +965,61 @@ def test_mcp_render_episode_uses_the_series_context_for_refs(
     monkeypatch.setattr(comfy, "render_images", lambda *a, **kw: [])
     mcp_server.render_episode("ep1", stage="images", no_unload=True, auto_qa=False)
     assert captured["context"] == "Attack on Titan"
+
+
+def test_mcp_render_episode_passes_video_backend_to_render_clips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MCP ``render_episode`` exposes the clip backend (Bloque 9 parity with
+    the CLI ``--backend``): "wan" must reach ``comfy.render_clips``."""
+    projects = tmp_path / "projects"
+    project = projects / "ep1"
+    project.mkdir(parents=True)
+    (project / "manifest.json").write_text(
+        json.dumps(make_manifest(project_id="ep1", characters=[])), encoding="utf-8"
+    )
+    captured: dict[str, Any] = {}
+
+    def fake_render_clips(*args: Any, **kwargs: Any) -> list:
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr(
+        mcp_server, "get_settings", lambda: make_settings(projects_dir=projects)
+    )
+    monkeypatch.setattr(vram, "check_comfyui_health", lambda **kw: None)
+    monkeypatch.setattr(vram, "free_comfyui", lambda **kw: None)
+    monkeypatch.setattr(
+        comfy, "default_client", lambda: SimpleNamespace(close=lambda: None)
+    )
+    monkeypatch.setattr(comfy, "render_clips", fake_render_clips)
+    mcp_server.render_episode(
+        "ep1", stage="clips", video_backend="wan", no_unload=True, auto_qa=False
+    )
+    assert captured["video_backend"] == "wan"
+
+
+def test_mcp_render_episode_rejects_invalid_video_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    projects = tmp_path / "projects"
+    project = projects / "ep1"
+    project.mkdir(parents=True)
+    (project / "manifest.json").write_text(
+        json.dumps(make_manifest(project_id="ep1", characters=[])), encoding="utf-8"
+    )
+    monkeypatch.setattr(
+        mcp_server, "get_settings", lambda: make_settings(projects_dir=projects)
+    )
+    monkeypatch.setattr(vram, "check_comfyui_health", lambda **kw: None)
+    monkeypatch.setattr(vram, "free_comfyui", lambda **kw: None)
+    monkeypatch.setattr(
+        comfy, "default_client", lambda: SimpleNamespace(close=lambda: None)
+    )
+    with pytest.raises(ValueError, match="video_backend"):
+        mcp_server.render_episode(
+            "ep1", stage="clips", video_backend="sora", no_unload=True, auto_qa=False
+        )
 
 
 def test_mcp_cast_episode_uses_the_series_context_for_refs(

@@ -74,6 +74,13 @@ WAN_HEIGHT = 1024
 WAN_HQ_WIDTH = 720
 WAN_HQ_HEIGHT = 1280
 
+# MiniMax H3 native clip size (~0.41 MP): exact multiples of 32 for 9:16 —
+# H3 crashes on any size that is not a multiple of 32. 16:9 transposes the
+# pair (864x480). The HQ route scales this base through the workflow's
+# native latent upscale (factor 1.5), so the base stays hq-independent.
+H3_WIDTH = 480
+H3_HEIGHT = 864
+
 #: Bloque 7: Wan VACE v2v clip sizes. 9:16 stays 544x960 (fast) / 720x1280
 #: (HQ); 16:9 transposes the pair (960x544 / 1280x720).
 VACE_WIDTH = 544
@@ -743,9 +750,12 @@ def patch_minimax_h3_workflow(
     and a refine pass that re-denoises a latent-upscaled version. The
     ``ResolutionSelector`` picks the size for the base pass and feeds the
     refine upscale math; this patcher BYPASSES it: the base pass takes literal
-    width/height ints, the refine math chain is pinned to the same base size
-    with the upscale factor flattened to 1.0 (the refine pass runs at base
-    size), and the now-orphaned selector/helper nodes are pruned.
+    width/height ints (normalized to multiples of 32 — H3 crashes on any
+    other size), and the refine math chain is pinned to the same base size.
+    ``hq`` drives the cascade's native latent upscale: HQ switches it ON at
+    factor 1.5 (~704x1280 refine pass), the fast route keeps it OFF (factor
+    flattened to 1.0, refine runs at base size); the now-orphaned
+    selector/helper nodes are pruned.
 
     ``duration_sec`` pins the "Float (duration)" primitive (the workflow math
     derives the frame count from it), ``seed`` pins the ``RandomNoise`` seed,
@@ -768,6 +778,12 @@ def patch_minimax_h3_workflow(
     for node_id in i2v_nodes:
         patched[node_id]["inputs"]["prompt"] = motion_prompt
 
+    # H3 requires sizes that are EXACT multiples of 32 (any other size
+    # crashes the backend): normalize both passes to the nearest multiple,
+    # floored at 64.
+    width = max(64, round(int(width) / 32) * 32)
+    height = max(64, round(int(height) / 32) * 32)
+
     # Size bypass: the base pass (its width link points at the ResolutionSelector)
     # takes literal ints; the refine pass keeps its math link but the math is
     # pinned to the base size, so the whole cascade renders at the requested size.
@@ -782,9 +798,15 @@ def patch_minimax_h3_workflow(
             math_id = _link_target(patched[node_id]["inputs"].get(key))
             if math_id is not None and math_id in patched:
                 patched[math_id]["inputs"]["values.a"] = int(size)
+    # Two-pass cascade control: the HQ route switches the workflow's NATIVE
+    # latent upscale ON (factor 1.5 -> ~704x1280 refine pass); the fast route
+    # keeps it OFF (factor flattened to 1.0, refine runs at base size).
     factor_ids = find_nodes_by_title(patched, "Float (upscale factor)")
     if len(factor_ids) == 1:
-        patched[factor_ids[0]]["inputs"]["value"] = 1.0
+        patched[factor_ids[0]]["inputs"]["value"] = 1.5 if hq else 1.0
+    upscale_ids = find_nodes_by_title(patched, "Boolean (enable latent upscale)")
+    if len(upscale_ids) == 1:
+        patched[upscale_ids[0]]["inputs"]["value"] = bool(hq)
 
     duration_ids = find_nodes_by_title(patched, "Float (duration)")
     if len(duration_ids) != 1:
@@ -2587,11 +2609,16 @@ def _h3_clip_prompt(scene: Scene) -> str:
     """The MiniMax H3 clip prompt: visual direction + native-audio clause.
 
     H3 renders the clip's stereo audio track in the SAME pass as the video,
-    so the scene's ``sfx_cue`` rides the same prompt as an ``Audio: ...``
-    clause (there is no separate foley model to feed). The visual part
-    prefers ``motion_prompt`` and falls back to ``image_prompt`` when the
-    motion field is empty/whitespace; a scene with NEITHER fails loudly —
-    the ValueError is caught per-scene by ``_RENDER_ERRORS`` as "failed".
+    so the prompt always carries an ``Audio: ...`` clause with an explicit
+    anti-dialogue/anti-music guard (no separate foley model to feed). The
+    scene's ``sfx_cue`` becomes the concrete sound content; without one the
+    clause falls back to generic ambience. A visual direction that ALREADY
+    carries its own ``audio:`` clause (the Director sometimes writes one)
+    passes through untouched — appending a second ``Audio:`` would double
+    the guard and confuse H3. The visual part prefers ``motion_prompt`` and
+    falls back to ``image_prompt`` when the motion field is empty/whitespace;
+    a scene with NEITHER fails loudly — the ValueError is caught per-scene
+    by ``_RENDER_ERRORS`` as "failed".
     """
     visual = (scene.motion_prompt or "").strip() or (scene.image_prompt or "").strip()
     if not visual:
@@ -2599,12 +2626,21 @@ def _h3_clip_prompt(scene: Scene) -> str:
             f"scene {scene.scene_id} has neither motion_prompt nor image_prompt "
             "— MiniMax H3 needs a visual direction to animate"
         )
-    sfx = (scene.sfx_cue or "").strip()
-    if not sfx:
+    if "audio:" in visual.lower():
         return visual
     if not visual.endswith("."):
         visual += "."
-    return f"{visual} Audio: {sfx.rstrip('.')}."
+    sfx = (scene.sfx_cue or "").strip()
+    if sfx:
+        return (
+            f"{visual} Audio: {sfx.rstrip('.')},"
+            " diegetic foley and ambient sound effects only,"
+            " no spoken dialogue, no voice, no background music."
+        )
+    return (
+        f"{visual} Audio: subtle realistic ambient sound effects only,"
+        " no spoken dialogue, no voice, no background music."
+    )
 
 
 def _render_one_clip_h3(
@@ -2677,6 +2713,32 @@ def _resolve_clip_size(
     return width or default_width, height or default_height
 
 
+def _resolve_h3_clip_size(
+    manifest: ProjectManifest,
+    width: int | None,
+    height: int | None,
+) -> tuple[int, int]:
+    """Resolve the MiniMax H3 clip size: explicit values win (rounded to the
+    nearest multiple of 32, floored at 64), else the H3 native defaults —
+    480x864 (~0.41 MP) for 9:16, transposed 864x480 for 16:9.
+
+    H3 requires sizes that are EXACT multiples of 32 (any other size crashes
+    the backend), so even explicit CLI values are normalized here. The base
+    size is hq-independent: the HQ route scales it through the workflow's
+    native latent upscale (factor 1.5 -> ~704x1280).
+    """
+    if manifest.aspect_ratio == "16:9":
+        default_width, default_height = H3_HEIGHT, H3_WIDTH
+    else:
+        default_width, default_height = H3_WIDTH, H3_HEIGHT
+    resolved_width = width if width is not None else default_width
+    resolved_height = height if height is not None else default_height
+    return (
+        max(64, round(resolved_width / 32) * 32),
+        max(64, round(resolved_height / 32) * 32),
+    )
+
+
 def render_clips(
     project_dir: Path,
     manifest: ProjectManifest,
@@ -2732,14 +2794,20 @@ def render_clips(
         )
     # Backend resolution: "auto" prefers MiniMax H3 when its workflow JSON is
     # installed; an explicit "minimax_h3" without the JSON warns and degrades
-    # to Wan instead of failing the whole render.
+    # to Wan instead of failing the whole render. The Bloque 7 VACE route is
+    # an explicit opt-in that H3 cannot serve (it consumes the source segment,
+    # which H3 never sees): when --vace is active on a v2v project with the
+    # VACE workflow installed, VACE wins and H3 stays out of the way.
     h3_installed = minimax_h3_workflow_path() is not None
     if video_backend == "minimax_h3" and not h3_installed:
         warnings.warn(
             f"MiniMax H3 workflow not installed ({MINIMAX_H3_WORKFLOW}); "
             "falling back to the Wan 2.2 routes"
         )
-    route_h3 = h3_installed and video_backend != "wan"
+    vace_route_available = (
+        use_vace and manifest.v2v_mode and vace_workflow_path() is not None
+    )
+    route_h3 = h3_installed and video_backend != "wan" and not vace_route_available
     selected = {
         candidate.scene_id
         for candidate in select_scenes(
@@ -2747,6 +2815,9 @@ def render_clips(
         )
     }
     clip_width, clip_height = _resolve_clip_size(manifest, width, height, hq)
+    # H3 has its own size contract: native ~0.41 MP defaults (480x864 / 864x480),
+    # any explicit value normalized to a multiple of 32.
+    h3_width, h3_height = _resolve_h3_clip_size(manifest, width, height)
     # Wan 2.2 I2V is the default route. Bloque 7's VACE route is an explicit
     # opt-in (CLI ``--vace``): when the manifest is in v2v_mode and the VACE
     # workflow is installed, scenes whose source segment is on disk animate
@@ -2754,9 +2825,7 @@ def render_clips(
     # I2V route. Scenes with an end keyframe instead take the First-Last-Frame
     # route when the VACE route is not active. The MiniMax H3 backend replaces
     # both Wan routes when active.
-    route_vace = (
-        use_vace and manifest.v2v_mode and vace_workflow_path() is not None and not route_h3
-    )
+    route_vace = vace_route_available and not route_h3
     route_flf2v = flf2v_workflow_path() is not None and not route_h3
     vace_width, vace_height = _resolve_vace_clip_size(manifest, width, height, hq)
     owns_client = client is None
@@ -2825,8 +2894,8 @@ def render_clips(
                         end_image,
                         settings,
                         client,
-                        clip_width,
-                        clip_height,
+                        h3_width,
+                        h3_height,
                         hq,
                     )
                 except _RENDER_ERRORS as exc:

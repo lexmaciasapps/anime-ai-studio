@@ -470,6 +470,7 @@ def render_episode(
     scene: int | None = None,
     hq: bool = True,
     use_vace: bool = False,
+    video_backend: str = "auto",
     auto_qa: bool = True,
     no_refs: bool = False,
     web_refs: bool = True,
@@ -482,6 +483,10 @@ def render_episode(
     ``hq`` selects the Bloque 6 cinema-quality clip route (Wan 20 steps,
     CFG 3.5, no 4-step LoRAs); ``use_vace`` opts a v2v project into the Wan
     VACE source-segment route (the safe default is Wan 2.2 I2V).
+    ``video_backend`` picks the clip backend: "auto" (default) prefers
+    MiniMax H3 FL2VA when its workflow JSON is installed, "wan" pins the
+    Wan 2.2/VACE routes, "minimax_h3" forces H3 (degrading to Wan with a
+    warning when the JSON is missing).
     ``auto_qa`` (default True) runs the VLM keyframe audit after the images
     stage and smart-retries each failed keyframe once (targeted positive
     reinforcement + fresh seed) before any clip renders; single-``scene``
@@ -501,6 +506,11 @@ def render_episode(
         raise ValueError(msg)
     if scene is not None and scene < 1:
         raise ValueError("scene must be >= 1")
+    if video_backend not in ("auto", "wan", "minimax_h3"):
+        raise ValueError(
+            f"unknown video_backend {video_backend!r}: "
+            "expected 'auto', 'wan' or 'minimax_h3'"
+        )
     project_dir = _resolve_project_dir(project)
     settings = get_settings()
     manifest = load_manifest(project_dir)
@@ -636,6 +646,7 @@ def render_episode(
                     force=force,
                     hq=hq,
                     use_vace=use_vace,
+                    video_backend=video_backend,
                 )
             )
     finally:

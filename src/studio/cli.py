@@ -1734,9 +1734,18 @@ def build(
         return
     # MiniMax H3 renders each clip's NATIVE audio track (extracted as foley
     # during the render stage): with the H3 backend active the MMAudio foley
-    # pass is redundant and must not run.
-    h3_active = backend == "minimax_h3" or (
-        backend == "auto" and comfy.minimax_h3_workflow_path() is not None
+    # pass is redundant and must not run. Exception: the explicit --vace
+    # opt-in keeps the Wan VACE source-segment route on v2v projects (clips
+    # carry no native audio there), so the foley pass must still run.
+    vace_route_active = False
+    if vace:
+        manifest = _load_manifest(project_dir)
+        vace_route_active = (
+            manifest.v2v_mode and comfy.vace_workflow_path() is not None
+        )
+    h3_active = not vace_route_active and (
+        backend == "minimax_h3"
+        or (backend == "auto" and comfy.minimax_h3_workflow_path() is not None)
     )
     if comfy.mmaudio_workflow_path() is not None and not h3_active:
         foley(project_dir, scene=None, force=stage_all, no_unload=no_unload)
