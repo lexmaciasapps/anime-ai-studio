@@ -55,8 +55,9 @@ _WEB_REF_MIN_LUMA = 10.0
 _WEB_REF_MAX_LUMA = 248.0
 #: Only the first N search results are tried (each download costs a request).
 _WEB_SEARCH_MAX_RESULTS = 6
-#: Browser User-Agent sent with every DuckDuckGo image search: the endpoint
-#: silently rate-limits obvious bot UAs (zero results, no error).
+#: Browser User-Agent sent with every reference DOWNLOAD: fandom/wikia CDNs
+#: 403 obvious bot UAs. ddgs.DDGS.images() takes no headers= parameter, so
+#: the search calls stay bare and the UA rides on client.get() instead.
 _WEB_REF_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -73,10 +74,12 @@ query ($name: String) {
         native
         alternative
       }
-      media {
-        title {
-          romaji
-          english
+      media(perPage: 5) {
+        nodes {
+          title {
+            romaji
+            english
+          }
         }
       }
       image {
@@ -429,10 +432,12 @@ def _media_matches_context(entry: dict, context: str) -> bool:
     Guards against same-name characters from other franchises. Context/title
     tokens drop single letters ("x" in "Hunter x Hunter") and pure digits
     ("2011"); a title passes when it contains enough context tokens (2+ for a
-    multi-word context, 1 for a single word). Both payload shapes are read:
-    AniList GraphQL nests the titles under ``title``, flattened fixtures keep
-    ``romaji``/``english`` directly on the item. Entries without ``media`` and
-    empty contexts FAIL OPEN (legacy payloads/mocks must not regress).
+    multi-word context, 1 for a single word). All payload shapes are read:
+    the real AniList answer nests the MediaConnection under ``media`` with
+    its entries under ``nodes`` (titles nested under ``title``); flattened
+    fixtures keep ``romaji``/``english`` directly on the item. Entries
+    without ``media`` and empty contexts FAIL OPEN (legacy payloads/mocks
+    must not regress).
     """
     context_tokens = [
         token
@@ -442,6 +447,8 @@ def _media_matches_context(entry: dict, context: str) -> bool:
     if not context_tokens:
         return True
     media = entry.get("media")
+    if isinstance(media, dict):  # real AniList: media is a MediaConnection
+        media = media.get("nodes")
     if not isinstance(media, list) or not media:
         return True  # no media info: fail open
     needed = 2 if len(context_tokens) > 1 else 1
@@ -627,11 +634,10 @@ def _web_candidate_urls(name: str, context: str) -> list[str]:
         try:
             from ddgs import DDGS  # lazy: web fallback only
 
-            results = DDGS().images(
-                query,
-                max_results=_WEB_SEARCH_MAX_RESULTS,
-                headers=_WEB_REF_HEADERS,
-            )
+            # ddgs.DDGS.images() takes no headers= parameter: extra kwargs
+            # are absorbed and dropped before the HTTP layer, so the browser
+            # UA rides on the DOWNLOAD requests instead (see _WEB_REF_HEADERS).
+            results = DDGS().images(query, max_results=_WEB_SEARCH_MAX_RESULTS)
         except Exception as exc:  # noqa: BLE001 -- ddgs errors, import failure, net...
             warnings.warn(f"web image search failed for '{query}': {exc}", stacklevel=3)
             return
@@ -669,16 +675,18 @@ def search_web_ref_candidates(
     (:mod:`studio.vision`): unlike the curated API ladder, these images are
     NOT trusted — the caller judges them. Returns the saved paths in
     ``dest_dir`` (``cand_0.jpg``...), empty when nothing survives the quality
-    filter. Owns and closes ``client`` when it is not supplied.
+    filter. Failed or rejected URLs never shrink the total: the loop walks
+    the merged candidates (capped at :data:`_WEB_SEARCH_MAX_RESULTS`) until
+    ``max_candidates`` are saved. Owns and closes ``client`` when not supplied.
     """
-    urls = _web_candidate_urls(name, context)[:max_candidates]
+    urls = _web_candidate_urls(name, context)[:_WEB_SEARCH_MAX_RESULTS]
     owns_client = client is None
     client = client or httpx.Client(timeout=15.0, follow_redirects=True)
     saved: list[Path] = []
     try:
         for url in urls:
             try:
-                response = client.get(url)
+                response = client.get(url, headers=_WEB_REF_HEADERS)
                 response.raise_for_status()
                 data = response.content
                 _verify_image_bytes(data)
@@ -688,6 +696,8 @@ def search_web_ref_candidates(
                 dest = dest_dir / f"cand_{len(saved)}.jpg"
                 dest.write_bytes(data)
                 saved.append(dest)
+                if len(saved) >= max_candidates:
+                    break
             except (httpx.HTTPError, OSError, ValueError) as exc:
                 warnings.warn(
                     f"web image download failed for '{name}': {exc}", stacklevel=2
@@ -720,7 +730,7 @@ def _try_web_image_search(
     dest = refs_dir / f"{slug}.jpg"
     for url in candidates[:_WEB_SEARCH_MAX_RESULTS]:
         try:
-            response = client.get(url)
+            response = client.get(url, headers=_WEB_REF_HEADERS)
             response.raise_for_status()
             data = response.content
             _verify_image_bytes(data)

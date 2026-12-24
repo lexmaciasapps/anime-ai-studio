@@ -831,7 +831,8 @@ class _FakeDDGS:
 
     ``responses`` maps an exact query to its result list (per-query replies);
     without it every query replays ``results``. ``call_kwargs`` records the
-    keyword arguments of every ``images()`` call (User-Agent assertions).
+    keyword arguments of every ``images()`` call (the search-call contract:
+    ``headers=`` must never appear -- ddgs drops it silently).
     """
 
     def __init__(
@@ -1125,6 +1126,27 @@ def test_media_matches_context_fails_open_without_media() -> None:
     assert refs._media_matches_context({}, "Attack on Titan") is True
 
 
+def test_anilist_query_selects_media_connection_nodes() -> None:
+    """Live AniList introspection: Character.media is a MediaConnection, so
+    selecting fields directly on it (``media { title {...} }``) is a schema
+    error answered with HTTP 400. The connection must be queried through its
+    ``nodes`` (capped with perPage, like the rest of the query)."""
+    query = refs._ANILIST_CHARACTERS_QUERY
+    assert "nodes" in query
+    assert "media(perPage: 5)" in query
+    assert "media {" not in query  # the old direct-connection selection is gone
+
+
+def test_media_matches_context_reads_media_connection_nodes() -> None:
+    """The real AniList answer nests titles under the connection's nodes."""
+    entry = {"media": {"nodes": [{"title": {"english": "Attack on Titan"}}]}}
+    assert refs._media_matches_context(entry, "Attack on Titan") is True
+    # a same-shape entry from another franchise must be REJECTED: the old
+    # dict shape fell through to the fail-open branch and accepted everything
+    other = {"media": {"nodes": [{"title": {"english": "Naruto"}}]}}
+    assert refs._media_matches_context(other, "Attack on Titan") is False
+
+
 def test_search_web_ref_candidates_prefers_fandom_and_dedupes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1192,6 +1214,46 @@ def test_search_web_ref_candidates_caps_at_max_candidates(
     assert [p.name for p in paths] == ["cand_0.jpg", "cand_1.jpg"]
 
 
+def test_search_web_ref_candidates_walks_past_failures_until_full(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 403 or a rejected thumbnail must not shrink the candidate total:
+    the loop walks the merged URLs (capped at _WEB_SEARCH_MAX_RESULTS) and
+    stops only when max_candidates are saved -- an early slice would hand
+    the VLM fewer candidates than asked for because of one dead link."""
+    good = _ref_image_bytes(300, 400)
+    fake = _FakeDDGS(
+        [
+            {"image": "https://img.example/blocked.jpg"},  # 403 on download
+            {"image": "https://img.example/broken.jpg"},  # 200, not an image
+            {"image": "https://img.example/ok_1.jpg"},
+            {"image": "https://img.example/ok_2.jpg"},
+            {"image": "https://img.example/ok_3.jpg"},
+        ]
+    )
+    monkeypatch.setattr("ddgs.DDGS", lambda: fake)
+    attempted: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempted.append(request.url.path)
+        if "blocked" in request.url.path:
+            return httpx.Response(403)
+        if "broken" in request.url.path:
+            return httpx.Response(200, content=b"not-an-image")
+        return httpx.Response(200, content=good)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    dest = tmp_path / "cands"
+    dest.mkdir()
+    paths = refs.search_web_ref_candidates(
+        "Kite", client=client, dest_dir=dest, max_candidates=2
+    )
+    assert [p.name for p in paths] == ["cand_0.jpg", "cand_1.jpg"]
+    assert [p.read_bytes() for p in paths] == [good, good]
+    # walked past BOTH failure modes and stopped as soon as the quota filled
+    assert attempted == ["/blocked.jpg", "/broken.jpg", "/ok_1.jpg", "/ok_2.jpg"]
+
+
 def test_search_web_ref_candidates_returns_empty_when_nothing_usable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1207,11 +1269,12 @@ def test_search_web_ref_candidates_returns_empty_when_nothing_usable(
     assert refs.search_web_ref_candidates("Kite", client=client, dest_dir=dest) == []
 
 
-def test_web_search_sends_a_browser_user_agent(
+def test_ddgs_images_calls_omit_headers_kwarg(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """DuckDuckGo rate-limits bot UAs: every images() call carries a real
-    browser User-Agent header."""
+    """ddgs.DDGS.images() has no headers= parameter: extra kwargs are absorbed
+    by **kwargs and dropped before the HTTP layer (verified against ddgs
+    9.16.1), so the browser UA belongs on the DOWNLOAD requests, not here."""
     fake = _FakeDDGS([{"image": "https://img.example/r0.jpg"}])
     monkeypatch.setattr("ddgs.DDGS", lambda: fake)
     client = httpx.Client(
@@ -1225,8 +1288,36 @@ def test_web_search_sends_a_browser_user_agent(
     assert fake.queries  # at least one query ran
     assert len(fake.call_kwargs) == len(fake.queries)
     for kwargs in fake.call_kwargs:
-        ua = kwargs.get("headers", {}).get("User-Agent", "")
-        assert "Mozilla" in ua, f"missing browser User-Agent: {kwargs!r}"
+        assert "headers" not in kwargs, f"images() got headers=: {kwargs!r}"
+
+
+def test_web_downloads_carry_browser_user_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fandom/wikia CDNs 403 bot UAs: every reference download -- both the
+    candidate search and the last-resort single-image search -- carries the
+    real browser User-Agent."""
+    seen_ua: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_ua.append(request.headers.get("user-agent", ""))
+        return httpx.Response(200, content=_ref_image_bytes(300, 400))
+
+    fake = _FakeDDGS([{"image": "https://img.example/r0.jpg"}])
+    monkeypatch.setattr("ddgs.DDGS", lambda: fake)
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    dest = tmp_path / "cands"
+    dest.mkdir()
+    refs.search_web_ref_candidates("Kite", client=client, dest_dir=dest)
+    assert seen_ua, "no download attempted"
+    for ua in seen_ua:
+        assert "Mozilla" in ua, f"missing browser User-Agent on download: {ua!r}"
+    # the last-resort single-image search carries it too
+    seen_ua.clear()
+    project = _make_project(tmp_path)
+    result = refs._try_web_image_search("Kite", "", "kite", project / "00_refs", client)
+    assert result is not None and result.status == "downloaded"
+    assert seen_ua and all("Mozilla" in ua for ua in seen_ua)
 
 
 # ---------------------------------------------------------------------------
