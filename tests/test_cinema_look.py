@@ -673,7 +673,7 @@ def test_black_lead_extends_timeline_and_mutes_music(
     # Unconditional fades bookend the 21.0s reel; the gain stays adjacent.
     assert "afade=t=in:st=0:d=0.35" in graph
     assert "afade=t=out:st=19.800:d=1.2" in graph
-    assert "between(t,5.000,6.000)',volume=0.7[msc]" in graph
+    assert "between(t,5.000,6.000)',volume=0.42[msc]" in graph
     # Total duration reaches the SFX bed trim (clean cuts, no overlap).
     assert "atrim=duration=21.000" in graph
     # Cut whooshes reference the CONTENT start: 6.0-0.18 and 16.0-0.18.

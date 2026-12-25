@@ -506,16 +506,23 @@ def test_assemble_foley_layer_replaces_entire_synthetic_bed(
     env.assemble.render_final(project_dir)
     cmd = env.ffmpeg_calls[0]
     graph = cmd[cmd.index("-filter_complex") + 1]
-    # The foley bed exists, trimmed to 0.22 and delayed onto each scene start.
+    # The foley bed exists, trimmed to 0.55 (Cinema v6: 0.22 drowned the
+    # sword cuts) and delayed onto each scene start.
     assert "[foleybed]" in graph
-    assert "volume=0.22," in graph
+    assert "volume=0.55," in graph
     assert "volume=0.65," not in graph  # the old loud gain must not leak
     assert "volume=0.45," not in graph  # the levi_vs_beast_v4 gain must not leak
-    # The foley bed is spectrally shaped before the mix: the MiniMax H3 foley
-    # hums in the sub-graves and hisses like steam in the piercing highs, so
-    # the band narrows to 120 Hz - 4.5 kHz and alimiter=0.8 stops the bed
-    # saturating the voice/music mix.
-    assert "highpass=f=120,lowpass=f=4500,alimiter=limit=0.8," in graph
+    assert "volume=0.22," not in graph  # the v5 muzzle gain must not leak
+    # The foley bed is spectrally shaped before the mix: Cinema v6 opens a
+    # WIDEBAND cinema chain (50 Hz - 10 kHz) so the sub-graves of impacts/
+    # roars and the metallic edge of blades/ODM gas survive, with a soft
+    # -2 dB notch at 2.5 kHz opening the vocal band and alimiter=0.88
+    # stopping the bed saturating the voice/music mix.
+    assert (
+        "highpass=f=50,lowpass=f=10000,"
+        "equalizer=f=2500:t=q:w=1.2:g=-2.0,alimiter=limit=0.88," in graph
+    )
+    assert "highpass=f=120,lowpass=f=4500" not in graph  # v5 muzzle band gone
     assert "highpass=f=40,lowpass=f=10000," not in graph  # old wide band gone
     # Scenes are 5.0s each: foley 2/3/4 start at 5s/10s/15s.
     assert "adelay=5000:all=1" in graph
@@ -526,18 +533,20 @@ def test_assemble_foley_layer_replaces_entire_synthetic_bed(
     assert "volume=0.18," not in graph
     assert "volume=0.9," not in graph
     assert "[sfxbed]" not in graph
-    # 3-way final mix: voice + ducked music + DUCKED foley bed (Cinema v5:
-    # the foley rides the same gentle anti-whisper sidechain as the music).
-    assert "[ca_mix][ducked][foleyducked]amix=inputs=3" in graph
+    # 3-way final mix: voice + twice-ducked music + the DUCKED foley copy
+    # (Cinema v6: hard voice-side duck on the foley, then the SFX peaks duck
+    # the score a second time).
+    assert "[ca_mix][ducked][foley_mix]amix=inputs=3" in graph
 
 
-def test_foley_volume_is_quiet_gain() -> None:
-    """MMAudio foley sits UNDER the voice: 0.22 (0.65 fought the narration in
-    the levi_vs_beast mix; 0.45 still saturated/hummed over the MiniMax H3
-    foley in the levi_vs_beast_v4 draft audit)."""
+def test_foley_volume_rides_a_present_gain() -> None:
+    """MMAudio foley sits BETWEEN voice and music at a present 0.55 gain:
+    the v5 0.22 + narrow band drowned the sword cuts and roars of the
+    levi_vs_beast_v5 follow-up audit — the hard voice-side duck (not a
+    muzzle on the bed) is what keeps the layers apart."""
     from studio import assemble as assemble_module
 
-    assert assemble_module.FOLEY_VOLUME == 0.22
+    assert assemble_module.FOLEY_VOLUME == 0.55
 
 
 def test_assemble_without_foley_keeps_synthetic_whooshes(

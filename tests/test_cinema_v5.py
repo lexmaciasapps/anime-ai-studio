@@ -319,25 +319,31 @@ def test_build_graph_ducks_foley_under_the_voice(tmp_path: Path) -> None:
     foley.write_bytes(b"foley")
     graph = _graph_for_plan(tmp_path, [_plan_item(tmp_path, foley=foley)])
     # The voice is split THREE ways when a foley bed exists (music trigger,
-    # foley trigger, final mix).
-    assert "[ca_eq]asplit=3[ca_sc][ca_sc2][ca_mix]" in graph
+    # a DEDICATED foley trigger, final mix). Cinema v6: the foley trigger
+    # gets its own pad — no second-hand label reuse.
+    assert "[ca_eq]asplit=3[ca_sc][ca_foley_sc][ca_mix]" in graph
     # The foley bed is ducked by the voice sidechain — bed FIRST, trigger
     # SECOND (sidechaincompress keeps the first stream).
-    assert "[foleybed][ca_sc2]sidechaincompress=" in graph
-    # The ducked bed rides the final mix, not the raw one.
-    assert "[ca_mix][ducked][foleyducked]amix=inputs=3" in graph
+    assert "[foleybed][ca_foley_sc]sidechaincompress=" in graph
+    # The DUCKED foley copy rides the final mix (the raw bed never does).
+    assert "[ca_mix][ducked][foley_mix]amix=inputs=3" in graph
 
 
-def test_build_graph_foley_duck_is_the_gentle_anti_whisper_ratio(tmp_path: Path) -> None:
+def test_build_graph_foley_duck_is_the_hard_anti_whisper_ratio(tmp_path: Path) -> None:
     foley = tmp_path / "f1.wav"
     foley.write_bytes(b"foley")
     graph = _graph_for_plan(tmp_path, [_plan_item(tmp_path, foley=foley)])
-    # Anti-whisper guard: the foley duck uses the SAME gentle parameters as
-    # the music duck (threshold=0.08:ratio=3.5:attack=20:release=350). A
-    # stronger ratio would crush the foley into an inaudible hiss under the
-    # voice — the whisper failure mode of the v4/v5 audits.
-    duck = graph.split("[foleybed][ca_sc2]sidechaincompress=")[1].split("[foleyducked]")[0]
-    assert duck == "threshold=0.08:ratio=3.5:attack=20:release=350"
+    # Anti-whisper guard (Cinema v6): the foley duck is HARD under the voice
+    # (threshold=0.05:ratio=8:attack=12:release=220) — with the wideband
+    # 0.55-gain bed a gentle duck let the foley morph into a second vocal
+    # track; the isolation now comes from the duck, not from muzzling the
+    # bed. The ducked copy is split again so its peaks drive the music's
+    # second, gentle duck stage.
+    duck = graph.split("[foleybed][ca_foley_sc]sidechaincompress=")[1].split(
+        "[foley_ducked]"
+    )[0]
+    assert duck == "threshold=0.05:ratio=8:attack=12:release=220"
+    assert "[foley_ducked]asplit=2[foley_sc][foley_mix]" in graph
 
 
 def test_build_graph_without_foley_keeps_the_two_way_split(tmp_path: Path) -> None:

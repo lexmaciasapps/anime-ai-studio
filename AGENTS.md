@@ -131,10 +131,12 @@ FFmpeg for the final mix):
    concatenates in order, mixes a music bed (priority: `--music` → the project's
    generated bed `manifest.music_path` → `assets/music/` deterministic pick →
    generated 55 Hz drone + filtered rain fallback) at a present cinematic gain
-   (`MUSIC_VOLUME = 0.70` on real and fallback beds alike) with gentle auto-ducking
-   (`sidechaincompress threshold=0.08:ratio=3.5:release=350` — the music bed is
-   the first input, the voice the discarded trigger, so the score keeps
-   breathing behind the voice), normalizes loudness
+   (`MUSIC_VOLUME = 0.42` on real and fallback beds alike) with a vocal-band
+   carve (`equalizer=f=2800:g=-3.0`) and two-stage auto-ducking (Cinema v6:
+   first under the voice `sidechaincompress threshold=0.05:ratio=5.5`, then
+   gently under the strong foley peaks `threshold=0.14:ratio=2.8` — in every
+   stage the bed is the first input and the trigger the discarded second, so
+   the score keeps breathing while each slash/roar stays isolated), normalizes loudness
    (`loudnorm=I=-14:TP=-1.5:LRA=11`),
    burns the subtitles and exports `05_output/draft.mp4`. The default encode is
    libx264 HQ (`-preset slow -crf 16 -pix_fmt yuv420p`, Ryzen 9950X3D);
@@ -225,8 +227,10 @@ Cinema-quality upgrades on top of Bloque 4 (all local; the foley stage needs
    [--force] [--no-unload]`): renders each scene's `sfx_cue` into
    `03_audio/scene_0X_foley.<ext>` via MMAudio; `foley_path`/`foley_status` are
    persisted per scene. `studio build` runs it automatically after render when
-   the workflow JSON is present. In assembly the foley bed (volume 0.65,
-   limited to each scene's effective duration) replaces the synthetic cut
+   the workflow JSON is present. In assembly the foley bed (volume 0.55 with
+   a wideband cinema chain — 50 Hz–10 kHz, a −2 dB vocal-band notch at 2.5 kHz,
+   limiter 0.88 — and a hard voice-side duck `threshold=0.05:ratio=8`, limited
+   to each scene's effective duration) replaces the synthetic cut
    whooshes; Bloque 7 ("Audio Limpio") extends this: when ANY scene has a foley
    track the WHOLE synthetic bed is dropped — whooshes AND 55 Hz impacts — the
    foley owns the full sound design (the synthetic events only survive on

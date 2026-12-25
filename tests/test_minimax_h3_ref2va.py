@@ -481,7 +481,7 @@ def test_ref2va_prompt_appends_the_native_audio_guard() -> None:
     )
     prompt = comfy._ref2va_clip_prompt(scene, ["beast"])
     assert prompt.endswith(
-        "no spoken dialogue, no voice, no background music."
+        "no spoken dialogue, no whispers, no voice, no vocalizations, no background music."
     )
     assert "Audio: high-pressure gas burst, blade slashes," in prompt
     assert "diegetic foley and ambient sound effects only" in prompt
@@ -494,7 +494,7 @@ def test_ref2va_prompt_without_sfx_keeps_the_ambient_guard() -> None:
     prompt = comfy._ref2va_clip_prompt(scene, ["beast"])
     # Same no-sfx fallback as the FL2VA _h3_clip_prompt contract.
     assert "subtle realistic ambient sound effects only" in prompt
-    assert "no spoken dialogue, no voice, no background music." in prompt
+    assert "no spoken dialogue, no whispers, no voice, no vocalizations, no background music." in prompt
 
 
 def test_ref2va_prompt_never_duplicates_the_audio_clause() -> None:

@@ -2956,11 +2956,11 @@ def _h3_clip_prompt(scene: Scene) -> str:
         return (
             f"{visual} Audio: {sfx.rstrip('.')},"
             " diegetic foley and ambient sound effects only,"
-            " no spoken dialogue, no voice, no background music."
+            " no spoken dialogue, no whispers, no voice, no vocalizations, no background music."
         )
     return (
         f"{visual} Audio: subtle realistic ambient sound effects only,"
-        " no spoken dialogue, no voice, no background music."
+        " no spoken dialogue, no whispers, no voice, no vocalizations, no background music."
     )
 
 
@@ -3122,11 +3122,11 @@ def _ref2va_clip_prompt(
         return (
             f"{visual} Audio: {sfx.rstrip('.')},"
             " diegetic foley and ambient sound effects only,"
-            " no spoken dialogue, no voice, no background music."
+            " no spoken dialogue, no whispers, no voice, no vocalizations, no background music."
         )
     return (
         f"{visual} Audio: subtle realistic ambient sound effects only,"
-        " no spoken dialogue, no voice, no background music."
+        " no spoken dialogue, no whispers, no voice, no vocalizations, no background music."
     )
 
 

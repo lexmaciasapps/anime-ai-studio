@@ -66,11 +66,13 @@ CUT_WHOOSH_LEAD = 0.18
 #: the voice and never repetitive; spaced boundaries in ``_sfx_events``.
 WHOOSH_VOLUME = 0.18
 IMPACT_VOLUME = 0.9
-#: Bloque 6: MMAudio foley sits between the voice and the music bed. Quiet
-#: gain (0.65 -> 0.45 -> 0.22: the MiniMax H3 foley still saturated and hummed
-#: over the music and voice in the levi_vs_beast_v4 draft audit): foley
-#: textures support the scene, they never compete with the voice.
-FOLEY_VOLUME = 0.22
+#: Bloque 6: MMAudio foley sits between the voice and the music bed. The
+#: 0.22 gain of the v5 mix (with its 120-4500 Hz narrow band) drowned the
+#: sword cuts and roars of the levi_vs_beast_v5 follow-up audit; Cinema v6
+#: rides a present 0.55 gain over a WIDEBAND cinema chain instead — the
+#: hard voice-side duck (ratio 8) is what keeps foley from competing with
+#: the narration, not a muzzle on the bed itself.
+FOLEY_VOLUME = 0.55
 #: Bloque 6: subtle voice clarity chain (presence lift, rumble cut).
 VOICE_CLARITY_FILTERS = "highpass=f=85,equalizer=f=3000:t=q:w=1.5:g=2.0"
 #: Bloque 6: 35mm Seedance-style grade applied before the subtitle burn.
@@ -99,11 +101,12 @@ GRADE_PRESETS: dict[str, str] = {
         "rh=-0.03:gh=-0.01:bh=0.04"
     ),
 }
-#: Music bed gain: with the sidechaincompress input order fixed (the bed is
-#: the first input and now actually survives the mix), 0.70 balances against
-#: the gentle 3.5:1 ducking without masking the narration; the final loudnorm
-#: still targets -14 LUFS on the whole mix.
-MUSIC_VOLUME = 0.70
+#: Music bed gain: 0.70 (with the 3.5:1 duck) crushed both the SFX and the
+#: voice in the v5 audit; Cinema v6 drops the bed to 0.42, carves its vocal
+#: band (equalizer at 2.8 kHz) and ducks it in two stages (voice first,
+#: strong SFX peaks second) so every layer stays isolated. The final
+#: loudnorm still targets -14 LUFS on the whole mix.
+MUSIC_VOLUME = 0.42
 #: sfx_cue/motion_prompt keywords that mark a scene as an impact/climax beat.
 _IMPACT_KEYWORDS = (
     "impact",
@@ -175,12 +178,13 @@ def _letterbox_warning(width: int, height: int) -> str | None:
     if height <= width:
         return None
     inner_w, inner_h = _letterbox_inner_size(width, height)
+    lost_pct = round((1 - inner_h / height) * 100)
     return (
         f"letterbox on a {width}x{height} portrait reel: the cinematic bars "
-        f"crop the frame to a {inner_w}x{inner_h} inner window, wasting most "
-        "of the vertical canvas — 9:16 reels are designed for the full "
-        "vertical frame. Consider letterbox=false (a 16:9 output keeps the "
-        "2.39:1 scope look instead)."
+        f"crop the frame to a {inner_w}x{inner_h} inner window — roughly "
+        f"{lost_pct}% of the vertical frame is lost to the bars. 9:16 reels "
+        "are designed for the full vertical frame. Consider letterbox=false "
+        "(a 16:9 output keeps the 2.39:1 scope look instead)."
     )
 
 
@@ -528,6 +532,9 @@ def _build_graph(
     idx = _append_music_branch(
         inputs, filters, idx, total, music, black_windows=black_windows
     )
+    # Cinema v6: soft vocal-band carve on the music bed — the score keeps
+    # its body while the narration sits in a clean pocket at 2.8 kHz.
+    filters.append("[msc]equalizer=f=2800:t=q:w=1.5:g=-3.0[msc_eq]")
     # Bloque 6/7: per-clip MMAudio foley owns the sound design whenever at
     # least one foley track exists on disk; _sfx_events then returns no
     # synthetic hits at all (no whooshes, no impacts).
@@ -537,38 +544,54 @@ def _build_graph(
     # to the concatenated voice track, before it feeds ducking detection.
     filters.append(f"[ca]{VOICE_CLARITY_FILTERS}[ca_eq]")
     # The cleaned voice feeds the sidechain detectors and the final mix, so it
-    # must be split once: ffmpeg aborts on a label consumed twice. With a
-    # foley bed there are THREE consumers (music trigger, foley trigger, the
-    # final mix); without one the split stays two-way.
+    # must be split: ffmpeg aborts on a label consumed twice. With a foley
+    # bed there are THREE consumers (music trigger, a DEDICATED foley
+    # trigger, the final mix); without one the split stays two-way.
     if foley_label is not None:
-        filters.append("[ca_eq]asplit=3[ca_sc][ca_sc2][ca_mix]")
+        filters.append("[ca_eq]asplit=3[ca_sc][ca_foley_sc][ca_mix]")
     else:
         filters.append("[ca_eq]asplit=2[ca_sc][ca_mix]")
-    # Gentle ducking (was threshold=0.05:ratio=8) so the music bed stays
-    # emotionally present behind the voice. Input order is load-bearing:
-    # sidechaincompress keeps and outputs the FIRST stream and discards the
-    # SECOND (the trigger), so the music bed must come first — reversed, the
-    # bed is dropped entirely and the reel ships without music.
-    filters.append(
-        "[msc][ca_sc]sidechaincompress="
-        "threshold=0.08:ratio=3.5:attack=20:release=350[ducked]"
-    )
-    # Cinema v5: the foley bed rides the SAME gentle anti-whisper parameters
-    # as the music duck — a stronger ratio crushed the foley into an
-    # inaudible hiss under the voice (the v4/v5 audit failure mode). Bed
-    # FIRST, trigger SECOND (sidechaincompress keeps the first stream).
+    # Cinema v6 — three isolated layers. sidechaincompress input order is
+    # load-bearing: it keeps and outputs the FIRST stream and discards the
+    # SECOND (the trigger), so the bed must always come first — reversed,
+    # the bed is dropped entirely.
     if foley_label is not None:
+        # (1) Hard anti-whisper duck on the foley bed: under the voice the
+        # foley stays a texture, never a second vocal track (ratio 8).
         filters.append(
-            f"[{foley_label}][ca_sc2]sidechaincompress="
-            "threshold=0.08:ratio=3.5:attack=20:release=350[foleyducked]"
+            f"[{foley_label}][ca_foley_sc]sidechaincompress="
+            "threshold=0.05:ratio=8:attack=12:release=220[foley_ducked]"
         )
-    # Three-layer clean mix (Bloque 6): voice [ca_mix] over the ducked bed
-    # [ducked], plus the DUCKED foley bed — or the synthetic SFX bed when
-    # there is no foley (the two are mutually exclusive: _sfx_events returns
-    # no synthetic hits whenever a foley track exists, Bloque 7).
+        # (2) The ducked foley feeds BOTH the final mix and the music's
+        # second trigger — a label consumed twice aborts ffmpeg.
+        filters.append("[foley_ducked]asplit=2[foley_sc][foley_mix]")
+        # (3) Music stage 1: the score ducks under the voice ...
+        filters.append(
+            "[msc_eq][ca_sc]sidechaincompress="
+            "threshold=0.05:ratio=5.5:attack=20:release=320[msc_vduck]"
+        )
+        # ... stage 2: and gently under the strong SFX peaks (ratio 2.8),
+        # so every slash/roar sounds isolated and crisp instead of fighting
+        # the bed.
+        filters.append(
+            "[msc_vduck][foley_sc]sidechaincompress="
+            "threshold=0.14:ratio=2.8:attack=15:release=260[ducked]"
+        )
+    else:
+        # No foley: the single voice duck is unchanged (bed first, voice as
+        # the discarded trigger).
+        filters.append(
+            "[msc_eq][ca_sc]sidechaincompress="
+            "threshold=0.05:ratio=5.5:attack=20:release=320[ducked]"
+        )
+    # Three-layer clean mix (Bloque 6): voice [ca_mix] over the twice-ducked
+    # bed [ducked], plus the DUCKED foley copy [foley_mix] — or the
+    # synthetic SFX bed when there is no foley (the two are mutually
+    # exclusive: _sfx_events returns no synthetic hits whenever a foley
+    # track exists, Bloque 7).
     mix_labels = ["[ca_mix]", "[ducked]"]
     if foley_label is not None:
-        mix_labels.append("[foleyducked]")
+        mix_labels.append("[foley_mix]")
     if sfx_label is not None:
         # SFX ride on top of the ducked bed (Bloque 4); loudnorm still targets
         # -14 LUFS on the final mix, so nothing clips or exceeds the budget.
@@ -607,10 +630,12 @@ def _append_foley_branch(
     Each scene's foley is volume-trimmed to ``FOLEY_VOLUME``, limited to the
     scene's effective duration and delayed to the scene's CONTENT start (after
     any black lead), then summed into one ``[foleybed]`` stream that is
-    spectrally shaped before the mix (``highpass=f=120,lowpass=f=4500`` plus
-    ``alimiter=limit=0.8``: the MiniMax H3 foley hums in the sub-graves and
-    hisses like steam in the piercing highs — the narrow band keeps it under
-    the voice and the limiter stops it saturating the mix).
+    spectrally shaped before the mix (wideband cinema chain:
+    ``highpass=f=50,lowpass=f=10000`` keeps the sub-graves of impacts/roars
+    and the metallic edge of blades/ODM gas, a soft ``equalizer`` notch at
+    2.5 kHz opens the vocal band for the narration, and ``alimiter`` at
+    0.88 stops it saturating the mix — the old 120-4500 Hz muzzle drowned
+    the sword cuts, Cinema v6).
     Scenes without foley contribute silence, so the bed length always matches
     the reel. Returns ``None`` when no scene has a foley track on disk.
     """
@@ -642,7 +667,8 @@ def _append_foley_branch(
     filters.append(
         f"{mixed}amix=inputs={len(labels)}:duration=longest:normalize=0,"
         f"atrim=duration={total:.3f},"
-        f"highpass=f=120,lowpass=f=4500,alimiter=limit=0.8,"
+        f"highpass=f=50,lowpass=f=10000,"
+        f"equalizer=f=2500:t=q:w=1.2:g=-2.0,alimiter=limit=0.88,"
         f"aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=mono[foleybed]"
     )
     return idx, "foleybed"

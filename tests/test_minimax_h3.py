@@ -225,7 +225,7 @@ def test_h3_clip_prompt_appends_audio_clause_from_sfx_cue() -> None:
     assert comfy._h3_clip_prompt(scene) == (
         "slow push-in on the face. Audio: heavy rain, distant thunder, "
         "diegetic foley and ambient sound effects only, no spoken dialogue, "
-        "no voice, no background music."
+        "no whispers, no voice, no vocalizations, no background music."
     )
 
 
@@ -233,7 +233,7 @@ def test_h3_clip_prompt_keeps_an_existing_trailing_period() -> None:
     scene = _scene(motion_prompt="slow push-in.", sfx_cue="wind")
     assert comfy._h3_clip_prompt(scene) == (
         "slow push-in. Audio: wind, diegetic foley and ambient sound effects "
-        "only, no spoken dialogue, no voice, no background music."
+        "only, no spoken dialogue, no whispers, no voice, no vocalizations, no background music."
     )
 
 
@@ -242,7 +242,7 @@ def test_h3_clip_prompt_falls_back_to_image_prompt_when_motion_missing() -> None
     assert comfy._h3_clip_prompt(scene) == (
         make_scene()["image_prompt"]
         + ". Audio: subtle realistic ambient sound effects only, "
-        "no spoken dialogue, no voice, no background music."
+        "no spoken dialogue, no whispers, no voice, no vocalizations, no background music."
     )
 
 
@@ -253,7 +253,7 @@ def test_h3_clip_prompt_whitespace_motion_falls_back_to_image_prompt() -> None:
     assert comfy._h3_clip_prompt(scene) == (
         make_scene()["image_prompt"]
         + ". Audio: subtle realistic ambient sound effects only, "
-        "no spoken dialogue, no voice, no background music."
+        "no spoken dialogue, no whispers, no voice, no vocalizations, no background music."
     )
 
 
@@ -263,8 +263,8 @@ def test_h3_clip_prompt_without_sfx_appends_the_ambient_guard() -> None:
     scene = _scene(sfx_cue="   ")
     assert comfy._h3_clip_prompt(scene) == (
         "Slow push-in on the face as rain droplets fall. Audio: subtle "
-        "realistic ambient sound effects only, no spoken dialogue, no voice, "
-        "no background music."
+        "realistic ambient sound effects only, no spoken dialogue, no "
+        "whispers, no voice, no vocalizations, no background music."
     )
 
 

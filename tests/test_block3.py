@@ -1122,8 +1122,9 @@ def test_assemble_graph_splits_concat_audio_for_ducking(
     assert "[ca_eq]asplit=2[ca_sc][ca_mix]" in graph
     # FFmpeg sidechaincompress keeps and outputs the FIRST stream and discards
     # the SECOND (the trigger), so the music bed must be first; reversed, the
-    # bed is dropped and the reel has no music at all.
-    assert "[msc][ca_sc]sidechaincompress=" in graph
+    # bed is dropped and the reel has no music at all. Cinema v6 carves the
+    # bed's vocal band first ([msc] -> [msc_eq]) before the duck.
+    assert "[msc_eq][ca_sc]sidechaincompress=" in graph
     # Bloque 4: the SFX bed rides on top of the ducked mix (scenes 3-4 are
     # voice-less, so they always contribute an impact hit).
     assert "[ca_mix][ducked][sfxbed]amix=inputs=3:duration=first:normalize=0[mixed]" in graph
