@@ -18,6 +18,7 @@ from studio.prompts import (
     V2V_AURA_EYE_RULES,
 )
 from studio.schemas import ProjectManifest, Scene
+from studio.styles import load_style_bible, style_bible_prompt_block
 
 #: Maximum LLM attempts: the first generation plus up to 2 self-correction retries.
 MAX_ATTEMPTS = 3
@@ -99,6 +100,7 @@ def _build_user_prompt(
     style_mode: str = "story",
     aspect_ratio: str = "9:16",
     subtitle_language: str | None = None,
+    style_bible: str | None = None,
 ) -> str:
     lines = [
         f"IDEA: {idea}",
@@ -108,6 +110,9 @@ def _build_user_prompt(
     for extra in (_aspect_line(aspect_ratio), _trailer_line(style_mode), _subtitle_language_line(language, subtitle_language)):
         if extra:
             lines.append(extra)
+    bible_block = style_bible_prompt_block(style_bible)
+    if bible_block:
+        lines.append(bible_block)
     if slug:
         lines.append(f"Suggested project_id slug: {slug}")
     lines.append(
@@ -189,6 +194,7 @@ def generate_manifest(
     show_hook: bool = True,
     letterbox: bool = False,
     color_atmosphere: str = "",
+    style_bible: str | None = None,
 ) -> ProjectManifest:
     """Generate a validated :class:`ProjectManifest` from a raw idea.
 
@@ -210,7 +216,19 @@ def generate_manifest(
     validated manifest AFTER generation — the LLM never writes them — and a
     non-empty ``color_atmosphere`` is appended to every scene's
     ``image_prompt`` here (see :func:`_stamp_cinematic_look`).
+
+    ``style_bible`` (Cinema v5) is a bundled bible name (``dark_anime_35mm``)
+    or a markdown file path: its NUMERIC cinematography rules ride the user
+    prompt and the bible that produced the reel is stamped onto the manifest.
+    An unknown name fails fast with :class:`DirectorError` — never a silent
+    fallback to no bible.
     """
+    try:
+        # Fail fast on an unknown bible name/path: the prompt builders load
+        # the RAW value again internally, so the loaded content is not kept.
+        load_style_bible(style_bible)
+    except ValueError as exc:
+        raise DirectorError(str(exc)) from exc
     settings = settings or get_settings()
     client = client or OpenAI(base_url=settings.llm_base_url, api_key=settings.llm_api_key)
     if thinking is None:
@@ -223,7 +241,14 @@ def generate_manifest(
         {
             "role": "user",
             "content": _build_user_prompt(
-                idea, language, duration, slug, style_mode, aspect_ratio, subtitle_language
+                idea,
+                language,
+                duration,
+                slug,
+                style_mode,
+                aspect_ratio,
+                subtitle_language,
+                style_bible=style_bible,
             ),
         },
     ]
@@ -262,6 +287,7 @@ def generate_manifest(
                 letterbox=letterbox,
                 color_atmosphere=color_atmosphere,
             )
+            manifest.style_bible = style_bible
             return manifest
 
     raise DirectorError(
@@ -283,6 +309,7 @@ def _build_v2v_user_prompt(
     aspect_ratio: str,
     subtitle_language: str | None,
     script: str | None = None,
+    style_bible: str | None = None,
 ) -> str:
     """Director prompt for the v2v route: one scene per source segment."""
     lines = [
@@ -387,6 +414,9 @@ def _build_v2v_user_prompt(
     for extra in (_trailer_line(style_mode), _subtitle_language_line(language, subtitle_language)):
         if extra:
             lines.append(extra)
+    bible_block = style_bible_prompt_block(style_bible)
+    if bible_block:
+        lines.append(bible_block)
     if slug:
         lines.append(f"Suggested project_id slug: {slug}")
     lines.append(
@@ -407,6 +437,7 @@ def _finalize_v2v_manifest(
     style_mode: str,
     subtitle_language: str | None,
     source_video_path: str | None,
+    style_bible: str | None = None,
 ) -> ProjectManifest:
     """Stamp the mechanical v2v fields onto the Director's JSON and validate.
 
@@ -455,6 +486,7 @@ def _finalize_v2v_manifest(
     data["aspect_ratio"] = aspect_ratio
     data["style_mode"] = style_mode
     data["subtitle_language"] = subtitle_language
+    data["style_bible"] = style_bible
     data["v2v_mode"] = True
     # The real cut total is a mechanical field: stamp it so the manifest can
     # never advertise a target the stamped scenes do not add up to.
@@ -485,6 +517,7 @@ def generate_v2v_manifest(
     show_hook: bool = True,
     letterbox: bool = False,
     color_atmosphere: str = "",
+    style_bible: str | None = None,
 ) -> ProjectManifest:
     """Generate a v2v-mode :class:`ProjectManifest` from source-video segments.
 
@@ -510,6 +543,10 @@ def generate_v2v_manifest(
             f"the source segments sum to {total:.1f}s; a manifest needs 15-95s of "
             "total scene duration — pick a longer source clip or a wider section"
         )
+    try:
+        load_style_bible(style_bible)
+    except ValueError as exc:
+        raise DirectorError(str(exc)) from exc
     settings = settings or get_settings()
     client = client or OpenAI(base_url=settings.llm_base_url, api_key=settings.llm_api_key)
     if thinking is None:
@@ -530,6 +567,7 @@ def generate_v2v_manifest(
                 aspect_ratio,
                 subtitle_language,
                 script,
+                style_bible=style_bible,
             ),
         },
     ]
@@ -553,6 +591,7 @@ def generate_v2v_manifest(
                 style_mode=style_mode,
                 subtitle_language=subtitle_language,
                 source_video_path=source_video_path,
+                style_bible=style_bible,
             )
         except (json.JSONDecodeError, ValidationError, ValueError, TypeError) as exc:
             last_error = str(exc)

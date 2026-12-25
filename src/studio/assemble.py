@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -162,6 +163,27 @@ def _letterbox_inner_size(width: int, height: int) -> tuple[int, int]:
     return min(inner_w, width), min(inner_h, height)
 
 
+def _letterbox_warning(width: int, height: int) -> str | None:
+    """Cinema v5: warn when a PORTRAIT reel carries the letterbox look.
+
+    A 9:16 canvas with cinematic bars shows only a 1080x608 slice of the
+    1080x1920 frame — the levi_vs_beast_v5 audit found the letterbox wastes
+    more than half the vertical canvas and crops the action on vertical
+    reels. Landscape output keeps the intended 2.39:1 scope look, so the
+    warning is portrait-only; returns the message text or None.
+    """
+    if height <= width:
+        return None
+    inner_w, inner_h = _letterbox_inner_size(width, height)
+    return (
+        f"letterbox on a {width}x{height} portrait reel: the cinematic bars "
+        f"crop the frame to a {inner_w}x{inner_h} inner window, wasting most "
+        "of the vertical canvas — 9:16 reels are designed for the full "
+        "vertical frame. Consider letterbox=false (a 16:9 output keeps the "
+        "2.39:1 scope look instead)."
+    )
+
+
 def _video_size(manifest: ProjectManifest) -> tuple[int, int]:
     """Assembly resolution for the manifest's aspect ratio (Bloque 6)."""
     if manifest.aspect_ratio == "16:9":
@@ -215,6 +237,10 @@ def render_final(
     plan = plan_scenes(manifest, project_dir)
     total = sum(item.eff_dur + item.black_lead_sec for item in plan)
     width, height = _video_size(manifest)
+    if bars:
+        letterbox_warning = _letterbox_warning(width, height)
+        if letterbox_warning:
+            warnings.warn(letterbox_warning, UserWarning, stacklevel=2)
     inputs, graph, video_out = _build_graph(
         plan,
         total,
@@ -510,9 +536,14 @@ def _build_graph(
     # Bloque 6: subtle voice clarity (rumble cut + presence lift) applied once
     # to the concatenated voice track, before it feeds ducking detection.
     filters.append(f"[ca]{VOICE_CLARITY_FILTERS}[ca_eq]")
-    # The cleaned voice feeds both the sidechain detector and the final mix,
-    # so it must be split once: ffmpeg aborts on a label consumed twice.
-    filters.append("[ca_eq]asplit=2[ca_sc][ca_mix]")
+    # The cleaned voice feeds the sidechain detectors and the final mix, so it
+    # must be split once: ffmpeg aborts on a label consumed twice. With a
+    # foley bed there are THREE consumers (music trigger, foley trigger, the
+    # final mix); without one the split stays two-way.
+    if foley_label is not None:
+        filters.append("[ca_eq]asplit=3[ca_sc][ca_sc2][ca_mix]")
+    else:
+        filters.append("[ca_eq]asplit=2[ca_sc][ca_mix]")
     # Gentle ducking (was threshold=0.05:ratio=8) so the music bed stays
     # emotionally present behind the voice. Input order is load-bearing:
     # sidechaincompress keeps and outputs the FIRST stream and discards the
@@ -522,11 +553,22 @@ def _build_graph(
         "[msc][ca_sc]sidechaincompress="
         "threshold=0.08:ratio=3.5:attack=20:release=350[ducked]"
     )
+    # Cinema v5: the foley bed rides the SAME gentle anti-whisper parameters
+    # as the music duck — a stronger ratio crushed the foley into an
+    # inaudible hiss under the voice (the v4/v5 audit failure mode). Bed
+    # FIRST, trigger SECOND (sidechaincompress keeps the first stream).
+    if foley_label is not None:
+        filters.append(
+            f"[{foley_label}][ca_sc2]sidechaincompress="
+            "threshold=0.08:ratio=3.5:attack=20:release=350[foleyducked]"
+        )
     # Three-layer clean mix (Bloque 6): voice [ca_mix] over the ducked bed
-    # [ducked], plus the optional foley bed and synthetic SFX bed on top.
+    # [ducked], plus the DUCKED foley bed — or the synthetic SFX bed when
+    # there is no foley (the two are mutually exclusive: _sfx_events returns
+    # no synthetic hits whenever a foley track exists, Bloque 7).
     mix_labels = ["[ca_mix]", "[ducked]"]
     if foley_label is not None:
-        mix_labels.append(f"[{foley_label}]")
+        mix_labels.append("[foleyducked]")
     if sfx_label is not None:
         # SFX ride on top of the ducked bed (Bloque 4); loudnorm still targets
         # -14 LUFS on the final mix, so nothing clips or exceeds the budget.

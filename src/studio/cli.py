@@ -195,6 +195,18 @@ ColorAtmosphereOpt = Annotated[
         ),
     ),
 ]
+StyleBibleOpt = Annotated[
+    str,
+    typer.Option(
+        "--style-bible",
+        help=(
+            "Numeric style bible: a bundled name (e.g. 'dark_anime_35mm') or a "
+            "markdown file path. Its QUANTITATIVE cinematography rules ride the "
+            "Director prompt and the bible that produced the reel is stamped on "
+            "the manifest."
+        ),
+    ),
+]
 
 
 @app.command()
@@ -258,6 +270,7 @@ def new(
     show_hook: ShowHookOpt = True,
     letterbox: LetterboxOpt = False,
     color_atmosphere: ColorAtmosphereOpt = "",
+    style_bible: StyleBibleOpt = "",
 ) -> None:
     """Generate a new episode project with the Director agent."""
     settings = get_settings()
@@ -284,6 +297,7 @@ def new(
             show_hook=show_hook,
             letterbox=letterbox,
             color_atmosphere=color_atmosphere,
+            style_bible=style_bible or None,
         )
     except DirectorError as exc:
         console.print(f"[red]Director failed:[/red] {escape(str(exc))}")
@@ -447,6 +461,7 @@ def from_video(
     show_hook: ShowHookOpt = True,
     letterbox: LetterboxOpt = False,
     color_atmosphere: ColorAtmosphereOpt = "",
+    style_bible: StyleBibleOpt = "",
 ) -> None:
     """Adapt an existing video into a new episode (Bloque 7: Wan VACE v2v).
 
@@ -537,6 +552,7 @@ def from_video(
                     start=start,
                     end=end,
                     script=script,
+                    style_bible=style_bible or None,
                 )
         except GeminiDirectorError as exc:
             if not is_gemini_quota_or_capacity_error(exc):
@@ -567,6 +583,7 @@ def from_video(
                 script=script,
                 is_url=source_is_url,
                 color_atmosphere=color_atmosphere,
+                style_bible=style_bible or None,
             )
             console.print(
                 Panel(
@@ -657,6 +674,7 @@ def from_video(
                 show_hook=show_hook,
                 letterbox=letterbox,
                 color_atmosphere=color_atmosphere,
+                style_bible=style_bible or None,
             )
         except ValueError as exc:  # pydantic ValidationError is a ValueError
             console.print(
@@ -681,6 +699,7 @@ def from_video(
                 show_hook=show_hook,
                 letterbox=letterbox,
                 color_atmosphere=color_atmosphere,
+                style_bible=style_bible or None,
             )
         except DirectorError as exc:
             console.print(f"[red]Director failed:[/red] {escape(str(exc))}")
@@ -747,6 +766,7 @@ def plan_prompt(
         ),
     ] = None,
     color_atmosphere: ColorAtmosphereOpt = "",
+    style_bible: StyleBibleOpt = "",
 ) -> None:
     """Print (or save) a copy-paste prompt for Google AI Studio web (BYO-Plan).
 
@@ -769,6 +789,7 @@ def plan_prompt(
         script=script,
         is_url=not local_file,
         color_atmosphere=color_atmosphere,
+        style_bible=style_bible or None,
     )
     if out is not None:
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -1929,10 +1950,10 @@ def build(
         ),
     ] = False,
 ) -> None:
-    """Run everything pending in order: render -> foley -> music -> tts -> subtitles -> assemble."""
+    """Run everything pending: images -> tts -> clips -> foley -> music -> subtitles -> assemble."""
     render(
         project_dir,
-        stage="images" if stop_after_images else "all",
+        stage="images",
         scene=None,
         force=stage_all,
         no_unload=no_unload,
@@ -1950,6 +1971,13 @@ def build(
             "again to animate."
         )
         return
+    # Cinema v5 exact TTS -> clip timing: the narration renders BEFORE the
+    # clips so every clip route can size itself to the wav on disk
+    # (comfy._effective_clip_duration = wav + NARRATION_TAIL_SEC). The
+    # assembly's eff_dur then equals the clip length natively: the setpts
+    # stretch ratio stays exactly 1.0 and clips play at native speed
+    # (the levi_vs_beast_v5 slow-motion drift is gone).
+    tts(project_dir, scene=None, force=stage_all, no_unload=no_unload)
     # MiniMax H3 renders each clip's NATIVE audio track (extracted as foley
     # during the render stage) on BOTH routes — FL2VA keyframe and Ref2VA
     # direct-portrait: with either H3 backend active the MMAudio foley pass
@@ -1972,11 +2000,20 @@ def build(
             )
         )
     )
+    render(
+        project_dir,
+        stage="clips",
+        scene=None,
+        force=stage_all,
+        no_unload=no_unload,
+        hq=hq,
+        vace=vace,
+        backend=backend,
+    )
     if comfy.mmaudio_workflow_path() is not None and not h3_active:
         foley(project_dir, scene=None, force=stage_all, no_unload=no_unload)
     if _music_pending(project_dir, stage_all=stage_all):
         music(project_dir, tags=None, lyrics=None, force=stage_all, no_unload=no_unload)
-    tts(project_dir, scene=None, force=stage_all, no_unload=no_unload)
     subtitles(project_dir)
     assemble(
         project_dir,

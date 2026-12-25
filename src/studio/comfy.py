@@ -2748,6 +2748,36 @@ def _resolve_vace_clip_size(
     return width or default_width, height or default_height
 
 
+#: Assembly tail pad (mirrors ``assemble.TAIL_PAD``): every narration wav is
+#: followed by this much silence before the next scene starts, so a clip
+#: sized to ``wav + NARRATION_TAIL_SEC`` matches the assembly's effective
+#: duration exactly and the setpts slow-motion stretch ratio stays 1.0.
+#: ``assemble`` imports from this module, so the constant is duplicated here
+#: on purpose (the other direction would be a circular import).
+NARRATION_TAIL_SEC = 0.35
+
+
+def _effective_clip_duration(project_dir: Path, scene: Scene) -> float:
+    """Narration-exact clip length: wav duration + tail, else the scene plan.
+
+    Cinema v5 exact TTS->clip timing: when the scene's narration wav already
+    exists on disk, clips render at ``wav + NARRATION_TAIL_SEC`` so the
+    assembly's ``eff_dur`` (``max(clip_dur, audio_dur + TAIL_PAD)``) equals
+    the clip length — the setpts stretch disappears and the clip plays at
+    its native speed. Scenes without a wav on disk (``audio_path`` unset or
+    the file missing) keep their planned ``duration_sec``.
+    """
+    audio_rel = scene.audio_path
+    if audio_rel:
+        audio_path = project_dir / audio_rel
+        if audio_path.is_file():
+            import soundfile as sf
+
+            info = sf.info(str(audio_path))
+            return float(info.duration) + NARRATION_TAIL_SEC
+    return float(scene.duration_sec)
+
+
 def _render_one_vace_clip(
     project_dir: Path,
     scene: Scene,
@@ -2758,12 +2788,15 @@ def _render_one_vace_clip(
     width: int,
     height: int,
     hq: bool = False,
+    duration_sec: float | None = None,
 ) -> tuple[Path, int]:
     """Render one Bloque 7 VACE clip over a source segment.
 
     The segment is uploaded through ``/upload/image`` (ComfyUI stores it in
     ``input/`` for ``LoadVideo``) and the rendered keyframe joins as the
     ``reference_image``; the result lands in ``02_clips/scene_XX.mp4``.
+    ``duration_sec`` overrides the narration-exact length from
+    :func:`_effective_clip_duration` (None = derive it from the scene).
     """
     base_url = settings.comfyui_url
     client_id = uuid.uuid4().hex
@@ -2771,6 +2804,11 @@ def _render_one_vace_clip(
     if seed is None:
         seed = _new_seed()
         scene.seed = seed
+    clip_duration = (
+        duration_sec
+        if duration_sec is not None
+        else _effective_clip_duration(project_dir, scene)
+    )
     uploaded_video = upload_image(client, base_url, segment)
     uploaded_image = upload_image(client, base_url, keyframe)
     workflow = patch_vace_workflow(
@@ -2780,7 +2818,7 @@ def _render_one_vace_clip(
         motion_prompt=scene.motion_prompt,
         width=width,
         height=height,
-        duration_sec=scene.duration_sec,
+        duration_sec=clip_duration,
         seed=seed,
         hq=hq,
     )
@@ -2802,6 +2840,7 @@ def _render_one_clip(
     width: int,
     height: int,
     hq: bool = False,
+    duration_sec: float | None = None,
 ) -> tuple[Path, int]:
     base_url = settings.comfyui_url
     client_id = uuid.uuid4().hex
@@ -2809,6 +2848,11 @@ def _render_one_clip(
     if seed is None:
         seed = _new_seed()
         scene.seed = seed
+    clip_duration = (
+        duration_sec
+        if duration_sec is not None
+        else _effective_clip_duration(project_dir, scene)
+    )
     uploaded = upload_image(client, base_url, keyframe)
     workflow = patch_wan_i2v_workflow(
         load_workflow(WAN_WORKFLOW),
@@ -2816,7 +2860,7 @@ def _render_one_clip(
         motion_prompt=scene.motion_prompt,
         width=width,
         height=height,
-        duration_sec=scene.duration_sec,
+        duration_sec=clip_duration,
         seed=seed,
         hq=hq,
     )
@@ -2839,13 +2883,15 @@ def _render_one_clip_flf2v(
     width: int,
     height: int,
     hq: bool = False,
+    duration_sec: float | None = None,
 ) -> tuple[Path, int]:
     """One clip animated from the start keyframe to the end keyframe (FLF2V).
 
     Mirrors :func:`_render_one_clip` but queues ``wan22_flf2v_api.json``:
     both keyframes are uploaded and wired into ``WanFirstLastFrameToVideo``
     (start_image/end_image), so the clip interpolates between the two poses
-    instead of drifting freely from the first one.
+    instead of drifting freely from the first one. ``duration_sec`` overrides
+    the narration-exact length from :func:`_effective_clip_duration`.
     """
     base_url = settings.comfyui_url
     client_id = uuid.uuid4().hex
@@ -2853,6 +2899,11 @@ def _render_one_clip_flf2v(
     if seed is None:
         seed = _new_seed()
         scene.seed = seed
+    clip_duration = (
+        duration_sec
+        if duration_sec is not None
+        else _effective_clip_duration(project_dir, scene)
+    )
     uploaded_start = upload_image(client, base_url, keyframe)
     uploaded_end = upload_image(client, base_url, end_image)
     workflow = patch_wan_flf2v_workflow(
@@ -2862,7 +2913,7 @@ def _render_one_clip_flf2v(
         motion_prompt=scene.motion_prompt,
         width=width,
         height=height,
-        duration_sec=scene.duration_sec,
+        duration_sec=clip_duration,
         seed=seed,
         hq=hq,
     )
@@ -2923,6 +2974,7 @@ def _render_one_clip_h3(
     width: int,
     height: int,
     hq: bool = False,
+    duration_sec: float | None = None,
 ) -> tuple[Path, int]:
     """One MiniMax H3 FL2VA clip: keyframe (+ optional end frame) -> mp4.
 
@@ -2930,7 +2982,8 @@ def _render_one_clip_h3(
     the keyframe uploads into the single ``LoadImage`` (an ``end_image``
     clones it as ``last_frame`` on both i2v nodes — Auto-FLF2V) and the
     rendered mp4 carries the NATIVE stereo audio track H3 generates with the
-    video (extracted as foley by :func:`_extract_clip_foley`).
+    video (extracted as foley by :func:`_extract_clip_foley`). ``duration_sec``
+    overrides the narration-exact length from :func:`_effective_clip_duration`.
     """
     base_url = settings.comfyui_url
     client_id = uuid.uuid4().hex
@@ -2938,6 +2991,11 @@ def _render_one_clip_h3(
     if seed is None:
         seed = _new_seed()
         scene.seed = seed
+    clip_duration = (
+        duration_sec
+        if duration_sec is not None
+        else _effective_clip_duration(project_dir, scene)
+    )
     uploaded = upload_image(client, base_url, keyframe)
     uploaded_end = (
         upload_image(client, base_url, end_image) if end_image is not None else None
@@ -2948,7 +3006,7 @@ def _render_one_clip_h3(
         motion_prompt=_h3_clip_prompt(scene),
         width=width,
         height=height,
-        duration_sec=scene.duration_sec,
+        duration_sec=clip_duration,
         seed=seed,
         hq=hq,
         end_image=uploaded_end,
@@ -3009,6 +3067,8 @@ def _ref2va_clip_prompt(
     scene: Scene,
     ref_slugs: list[str],
     character_profiles: dict[str, str] | None = None,
+    *,
+    body_sheet_picture: int | None = None,
 ) -> str:
     """The MiniMax H3 Ref2VA clip prompt: visual direction + native-audio clause.
 
@@ -3043,6 +3103,16 @@ def _ref2va_clip_prompt(
         # The visual direction already states the human scale: appending the
         # note a second time would duplicate it in the prompt.
         visual = f"{visual} {scale_note}"
+    if body_sheet_picture is not None:
+        # Cinema v5 headless body sheet: the extra <Picture N> slot carries a
+        # full-body costume sheet — wardrobe/materials/silhouette are copied
+        # from it, its head and face are NEVER used (the cast portraits own
+        # the faces).
+        visual = (
+            f"{visual} The last reference <Picture {body_sheet_picture}> is a "
+            "HEADLESS full-body costume sheet: copy its wardrobe, materials "
+            "and silhouette exactly; never use the sheet's head or face."
+        )
     if "audio:" in visual.lower():
         return visual
     if not visual.endswith("."):
@@ -3058,6 +3128,32 @@ def _ref2va_clip_prompt(
         f"{visual} Audio: subtle realistic ambient sound effects only,"
         " no spoken dialogue, no voice, no background music."
     )
+
+
+_REF2VA_BODY_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
+
+
+def _ref2va_body_sheet(project_dir: Path, ref_slugs: list[str]) -> Path | None:
+    """First ``00_refs/<slug>_body.*`` headless costume sheet, or None.
+
+    An optional full-body sheet (``levi_body.png``) can ride along the cast
+    portraits as an extra ``<Picture N>`` slot: Ref2VA then copies wardrobe,
+    materials and silhouette from it while the prompt forbids using the
+    sheet's head or face (Cinema v5 headless body-sheet support). Casting
+    safety: ``_find_character_image`` and ``refs.find_character_refs`` probe
+    exact filename patterns only, and ``*_real.*`` stems are skipped here,
+    so body sheets never contaminate the cast portraits.
+    """
+    refs_dir = project_dir / "00_refs"
+    if not refs_dir.is_dir():
+        return None
+    for slug in ref_slugs:
+        for path in sorted(refs_dir.glob(f"{slug}_body.*")):
+            if path.stem.endswith("_real"):
+                continue
+            if path.suffix.lower() in _REF2VA_BODY_SUFFIXES:
+                return path
+    return None
 
 
 def _ref2va_scene_refs(
@@ -3102,6 +3198,7 @@ def _render_one_clip_h3_ref2va(
     *,
     landscape: bool = False,
     hq: bool = False,
+    duration_sec: float | None = None,
 ) -> tuple[Path, int]:
     """One MiniMax H3 Ref2VA clip: 00_refs portraits -> mp4 (no keyframe).
 
@@ -3114,6 +3211,12 @@ def _render_one_clip_h3_ref2va(
     originals are never mutated); the mp4 carries the NATIVE stereo audio
     track H3 generates with the video (extracted as foley by
     :func:`_extract_clip_foley`).
+
+    An optional headless body sheet (``00_refs/<slug>_body.*``) rides along
+    as the LAST reference slot when fewer than 3 cast portraits are present:
+    the prompt copies its wardrobe/materials/silhouette and forbids its head
+    (see :func:`_ref2va_body_sheet`). ``duration_sec`` overrides the
+    narration-exact length from :func:`_effective_clip_duration`.
     """
     base_url = settings.comfyui_url
     client_id = uuid.uuid4().hex
@@ -3121,12 +3224,31 @@ def _render_one_clip_h3_ref2va(
     if seed is None:
         seed = _new_seed()
         scene.seed = seed
-    prompt = _ref2va_clip_prompt(scene, ref_slugs, character_profiles)
+    clip_duration = (
+        duration_sec
+        if duration_sec is not None
+        else _effective_clip_duration(project_dir, scene)
+    )
+    body_sheet = _ref2va_body_sheet(project_dir, ref_slugs)
+    body_sheet_picture = (
+        len(ref_paths) + 1
+        if body_sheet is not None and len(ref_paths) < 3
+        else None
+    )
+    prompt = _ref2va_clip_prompt(
+        scene, ref_slugs, character_profiles, body_sheet_picture=body_sheet_picture
+    )
     with TemporaryDirectory(prefix="studio_ref2va_") as tmp_dir:
         upload_paths = [
             _normalize_ref_aspect(path, landscape=landscape, dest_dir=Path(tmp_dir))
             for path in ref_paths
         ]
+        if body_sheet_picture is not None and body_sheet is not None:
+            upload_paths.append(
+                _normalize_ref_aspect(
+                    body_sheet, landscape=landscape, dest_dir=Path(tmp_dir)
+                )
+            )
         uploaded_refs = [upload_image(client, base_url, path) for path in upload_paths]
         workflow = patch_minimax_h3_ref2va_workflow(
             load_workflow(MINIMAX_H3_REF2VA_WORKFLOW),
@@ -3134,7 +3256,7 @@ def _render_one_clip_h3_ref2va(
             prompt=prompt,
             width=width,
             height=height,
-            duration_sec=scene.duration_sec,
+            duration_sec=clip_duration,
             seed=seed,
             hq=hq,
         )

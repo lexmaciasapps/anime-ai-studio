@@ -737,7 +737,7 @@ def test_build_skips_foley_when_ref2va_backend_is_active(
         comfy, "mmaudio_workflow_path", lambda: Path("workflows/mmaudio_api.json")
     )
     cli.build(project, stage_all=False, no_unload=False, backend="minimax_h3_ref2va")
-    assert calls == ["render", "tts", "subtitles", "assemble"]
+    assert calls == ["render", "tts", "render", "subtitles", "assemble"]
 
 
 def test_build_auto_skips_foley_when_only_ref2va_is_installed(
@@ -762,7 +762,7 @@ def test_build_auto_skips_foley_when_only_ref2va_is_installed(
         comfy, "mmaudio_workflow_path", lambda: Path("workflows/mmaudio_api.json")
     )
     cli.build(project, stage_all=False, no_unload=False)
-    assert calls == ["render", "tts", "subtitles", "assemble"]
+    assert calls == ["render", "tts", "render", "subtitles", "assemble"]
 
 
 def test_mcp_render_episode_passes_ref2va_backend_to_render_clips(

@@ -21,7 +21,11 @@ projects/*/03_audio/*
 projects/*/04_subtitles/*
 projects/*/05_output/*
 projects/_pending_prompts/
-assets/
+# assets/ stays ignored (music beds, sfx overrides) EXCEPT the bundled style
+# bibles: a directory-level ignore cannot be un-ignored from the inside, so
+# the exclusion is per-child and assets/styles/ is re-included explicitly.
+assets/*
+!assets/styles/
 !projects/.gitkeep
 !workflows/.gitkeep
 

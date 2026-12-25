@@ -434,6 +434,15 @@ class ProjectManifest(BaseModel):
             "historical prompts untouched."
         ),
     )
+    style_bible: str | None = Field(
+        default=None,
+        description=(
+            "Numeric style bible applied at creation: a bundled name in "
+            "assets/styles/ (e.g. 'dark_anime_35mm') or a markdown file path. "
+            "The director stamps it — the LLM never writes it. None keeps the "
+            "historical prompt-only look (old manifests load unchanged)."
+        ),
+    )
     final_video_path: str | None = Field(
         default=None,
         description=(

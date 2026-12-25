@@ -105,6 +105,7 @@ def create_episode(
     show_hook: bool = True,
     letterbox: bool = False,
     color_atmosphere: str = "",
+    style_bible: str = "",
 ) -> dict:
     """Create a new episode project with the Director agent (manifest + scaffold).
 
@@ -119,8 +120,11 @@ def create_episode(
     Cinematic look: ``grade_preset`` ("none", "amber_epic" or "cold_noir"
     assembly color grade), ``subtitle_style`` ("karaoke", "cinema" or "none"),
     ``show_hook`` (burn the hook overlay into karaoke subtitles), ``letterbox``
-    (2.39:1/9:16 inner-frame bars) and ``color_atmosphere`` (global lighting
-    clause woven into every scene image_prompt at generation).
+    (2.39:1/9:16 inner-frame bars), ``color_atmosphere`` (global lighting
+    clause woven into every scene image_prompt at generation) and
+    ``style_bible`` (numeric style bible: a bundled name like
+    "dark_anime_35mm" or a markdown file path; its quantitative rules ride
+    the Director prompt and the bible is stamped on the manifest).
     """
     if style not in ("story", "trailer"):
         msg = "style must be one of: story, trailer"
@@ -147,6 +151,7 @@ def create_episode(
         show_hook=show_hook,
         letterbox=letterbox,
         color_atmosphere=color_atmosphere,
+        style_bible=style_bible or None,
     )
     project_dir = scaffold_project_dir(get_settings().projects_dir, manifest)
     return {
@@ -179,6 +184,7 @@ def create_from_video(
     show_hook: bool = True,
     letterbox: bool = False,
     color_atmosphere: str = "",
+    style_bible: str = "",
 ) -> dict:
     """Adapt an existing video into a new episode (Bloque 7: Wan VACE v2v).
 
@@ -210,7 +216,8 @@ def create_from_video(
 
     Cinematic look: ``grade_preset`` ("none", "amber_epic" or "cold_noir"),
     ``subtitle_style`` ("karaoke", "cinema" or "none"), ``show_hook``,
-    ``letterbox`` and ``color_atmosphere`` are stamped onto the manifest on
+    ``letterbox``, ``color_atmosphere`` and ``style_bible`` (numeric style
+    bible: bundled name or markdown path) are stamped onto the manifest on
     every route (Gemini plan, BYO plan and local Director).
 
     Gemini route: Gemini watches the FULL video (image + audio), infers the
@@ -273,6 +280,7 @@ def create_from_video(
                 start=start,
                 end=end,
                 script=script,
+                style_bible=style_bible or None,
             )
         except GeminiDirectorError as exc:
             if not is_gemini_quota_or_capacity_error(exc):
@@ -300,6 +308,7 @@ def create_from_video(
                 script=script,
                 is_url=source_is_url,
                 color_atmosphere=color_atmosphere,
+                style_bible=style_bible or None,
             )
             return {
                 "status": "needs_manual_plan",
@@ -361,6 +370,7 @@ def create_from_video(
             show_hook=show_hook,
             letterbox=letterbox,
             color_atmosphere=color_atmosphere,
+            style_bible=style_bible or None,
         )
     else:
         fetch_source_video(project_dir, source, start=start, end=end)
@@ -386,6 +396,7 @@ def create_from_video(
             show_hook=show_hook,
             letterbox=letterbox,
             color_atmosphere=color_atmosphere,
+            style_bible=style_bible or None,
         )
     # The folder was pre-created for the source assets: force the slug.
     manifest.project_id = project_slug

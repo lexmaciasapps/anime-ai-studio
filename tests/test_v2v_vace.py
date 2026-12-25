@@ -4123,8 +4123,16 @@ def test_build_stop_after_images_only_renders_keyframes(
     monkeypatch.setattr(comfy, "mmaudio_workflow_path", lambda: None)
     monkeypatch.setattr(cli, "_music_pending", lambda project_dir, *, stage_all: False)
     cli.build(project, stage_all=False, no_unload=False)
-    assert [name for name, _ in calls] == ["render", "tts", "subtitles", "assemble"]
-    assert calls[0][1]["stage"] == "all"
+    # Cinema v5: images -> tts -> clips (the narration wav exists on disk
+    # before the clips stage renders and sizes itself to it).
+    assert [name for name, _ in calls] == [
+        "render",
+        "tts",
+        "render",
+        "subtitles",
+        "assemble",
+    ]
+    assert [kw["stage"] for name, kw in calls if name == "render"] == ["images", "clips"]
 
 
 # ---------------------------------------------------------------------------

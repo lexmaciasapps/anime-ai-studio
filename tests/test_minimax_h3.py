@@ -802,7 +802,7 @@ def test_build_skips_foley_when_h3_backend_is_active(
         comfy, "mmaudio_workflow_path", lambda: Path("workflows/mmaudio_api.json")
     )
     cli.build(project, stage_all=False, no_unload=False)
-    assert calls == ["render", "tts", "subtitles", "assemble"]
+    assert calls == ["render", "tts", "render", "subtitles", "assemble"]
 
 
 def test_build_vace_route_keeps_the_foley_step(
@@ -828,7 +828,7 @@ def test_build_vace_route_keeps_the_foley_step(
         comfy, "mmaudio_workflow_path", lambda: Path("workflows/mmaudio_api.json")
     )
     cli.build(project, stage_all=False, no_unload=False, vace=True)
-    assert calls == ["render", "foley", "tts", "subtitles", "assemble"]
+    assert calls == ["render", "tts", "render", "foley", "subtitles", "assemble"]
 
 
 def test_build_wan_backend_keeps_the_foley_step(
@@ -843,7 +843,7 @@ def test_build_wan_backend_keeps_the_foley_step(
     _patch_build_steps(monkeypatch, calls)
     monkeypatch.setattr(comfy, "mmaudio_workflow_path", lambda: Path("workflows/mmaudio_api.json"))
     cli.build(project, stage_all=False, no_unload=False, backend="wan")
-    assert calls == ["render", "foley", "tts", "subtitles", "assemble"]
+    assert calls == ["render", "tts", "render", "foley", "subtitles", "assemble"]
 
 
 def test_build_h3_backend_skips_foley_even_with_mmaudio_installed(
@@ -858,7 +858,7 @@ def test_build_h3_backend_skips_foley_even_with_mmaudio_installed(
     _patch_build_steps(monkeypatch, calls)
     monkeypatch.setattr(comfy, "mmaudio_workflow_path", lambda: Path("workflows/mmaudio_api.json"))
     cli.build(project, stage_all=False, no_unload=False, backend="minimax_h3")
-    assert calls == ["render", "tts", "subtitles", "assemble"]
+    assert calls == ["render", "tts", "render", "subtitles", "assemble"]
 
 
 def test_render_cli_passes_the_backend_to_render_clips(

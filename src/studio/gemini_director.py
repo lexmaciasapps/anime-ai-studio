@@ -41,6 +41,7 @@ from studio.schemas import (
     ProjectManifest,
     slugify_name,
 )
+from studio.styles import load_style_bible, style_bible_prompt_block
 
 #: Source strings that go through the YouTube ``file_uri`` route.
 _URL_RE = re.compile(r"^https?://", re.IGNORECASE)
@@ -668,6 +669,7 @@ def _build_user_prompt(
     script: str | None,
     is_url: bool,
     color_atmosphere: str = "",
+    style_bible: str | None = None,
 ) -> str:
     """Assemble the per-run instructions around the static system prompt."""
     lines: list[str] = [
@@ -756,6 +758,9 @@ def _build_user_prompt(
             "as a separate clause — bake it into the scene's light, shadows "
             "and palette while preserving the source environment)."
         )
+    bible_block = style_bible_prompt_block(style_bible)
+    if bible_block:
+        lines.append(bible_block)
     return "\n\n".join(lines)
 
 
@@ -1019,6 +1024,7 @@ def build_manual_plan_prompt(
     script: str | None = None,
     is_url: bool = True,
     color_atmosphere: str = "",
+    style_bible: str | None = None,
 ) -> str:
     """Build a copy-paste prompt for Google AI Studio web (BYO-Plan route).
 
@@ -1041,6 +1047,7 @@ def build_manual_plan_prompt(
         script=script,
         is_url=is_url,
         color_atmosphere=color_atmosphere,
+        style_bible=style_bible,
     )
     schema_json = json.dumps(_plan_json_schema(), indent=2)
     return (
@@ -1124,6 +1131,7 @@ def plan_from_video_gemini(
     script: str | None = None,
     settings: Settings | None = None,
     client: Any | None = None,
+    style_bible: str | None = None,
 ) -> GeminiVideoPlan:
     """Plan a full v2v episode from one source video with multimodal Gemini.
 
@@ -1143,6 +1151,10 @@ def plan_from_video_gemini(
     every other error fails fast. The local rendering pipeline is untouched:
     this function only produces the plan.
     """
+    try:
+        load_style_bible(style_bible)
+    except ValueError as exc:
+        raise GeminiDirectorError(str(exc)) from exc
     settings = settings or get_settings()
     api_key = (settings.gemini_api_key or "").strip()
     if not api_key:
@@ -1174,6 +1186,7 @@ def plan_from_video_gemini(
         end=end,
         script=script,
         is_url=is_url,
+        style_bible=style_bible,
     )
     config = types.GenerateContentConfig(
         system_instruction=GEMINI_SYSTEM_PROMPT,
@@ -1307,6 +1320,7 @@ def plan_to_manifest(
     show_hook: bool = True,
     letterbox: bool = False,
     color_atmosphere: str = "",
+    style_bible: str | None = None,
 ) -> ProjectManifest:
     """Stamp the real on-disk segment data onto the Gemini plan and validate.
 
@@ -1437,6 +1451,7 @@ def plan_to_manifest(
         "show_hook": show_hook,
         "letterbox": letterbox,
         "color_atmosphere": atmosphere,
+        "style_bible": style_bible,
         "target_duration_sec": round(sum(scene["duration_sec"] for scene in stamped), 1),
         "source_video_path": source_video_path,
         # The plan is ephemeral: persist the exact source window Gemini

@@ -526,8 +526,9 @@ def test_assemble_foley_layer_replaces_entire_synthetic_bed(
     assert "volume=0.18," not in graph
     assert "volume=0.9," not in graph
     assert "[sfxbed]" not in graph
-    # 3-way final mix: voice + ducked music + foley bed.
-    assert "[ca_mix][ducked][foleybed]amix=inputs=3" in graph
+    # 3-way final mix: voice + ducked music + DUCKED foley bed (Cinema v5:
+    # the foley rides the same gentle anti-whisper sidechain as the music).
+    assert "[ca_mix][ducked][foleyducked]amix=inputs=3" in graph
 
 
 def test_foley_volume_is_quiet_gain() -> None:
@@ -719,7 +720,8 @@ def test_build_skips_foley_when_workflow_missing(
     monkeypatch.setattr(cli, "assemble", lambda *a, **kw: calls.append("assemble"))
     cli.build(project_dir, stage_all=False, no_unload=False)
     assert "foley" not in calls
-    assert calls == ["render", "music", "tts", "subtitles", "assemble"]
+    # Cinema v5 order: images -> tts -> clips -> foley (skipped) -> music.
+    assert calls == ["render", "tts", "render", "music", "subtitles", "assemble"]
 
 
 def test_mcp_registers_generate_foley() -> None:

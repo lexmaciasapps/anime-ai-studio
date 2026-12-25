@@ -644,7 +644,8 @@ def test_build_runs_music_step_when_bed_missing(
     monkeypatch.setattr(cli, "subtitles", lambda *a, **kw: calls.append("subtitles"))
     monkeypatch.setattr(cli, "assemble", lambda *a, **kw: calls.append("assemble"))
     cli.build(project_dir, stage_all=False, no_unload=False, backend="wan")
-    assert calls == ["render", "foley", "music", "tts", "subtitles", "assemble"]
+    # Cinema v5 order: images -> tts -> clips -> foley -> music.
+    assert calls == ["render", "tts", "render", "foley", "music", "subtitles", "assemble"]
 
 
 def test_build_skips_music_when_project_bed_exists(
@@ -665,7 +666,7 @@ def test_build_skips_music_when_project_bed_exists(
     monkeypatch.setattr(cli, "subtitles", lambda *a, **kw: calls.append("subtitles"))
     monkeypatch.setattr(cli, "assemble", lambda *a, **kw: calls.append("assemble"))
     cli.build(project_dir, stage_all=False, no_unload=False, backend="wan")
-    assert calls == ["render", "foley", "tts", "subtitles", "assemble"]
+    assert calls == ["render", "tts", "render", "foley", "subtitles", "assemble"]
 
 
 def test_build_stage_all_forces_music_rerender(
@@ -687,7 +688,9 @@ def test_build_stage_all_forces_music_rerender(
     monkeypatch.setattr(cli, "subtitles", lambda *a, **kw: None)
     monkeypatch.setattr(cli, "assemble", lambda *a, **kw: None)
     cli.build(project_dir, stage_all=True, no_unload=False, backend="wan")
-    assert forces == [True, True, True, True]
+    # Cinema v5 order: render(images), tts, render(clips), foley, music —
+    # all five GPU/pipeline stages receive force=True from --stage-all.
+    assert forces == [True, True, True, True, True]
 
 
 def test_cli_music_command_wires_render_and_vram(

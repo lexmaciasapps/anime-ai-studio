@@ -1244,7 +1244,8 @@ def test_build_runs_all_stages_in_order(
     from studio import cli
 
     # The project already has its ACE-Step bed on disk: the music step is
-    # skipped and the classic Bloque 3 order is preserved.
+    # skipped. Cinema v5 exact TTS -> clip timing: keyframes first, then the
+    # narration, THEN the clips (sized to the wav on disk), then the rest.
     data = _manifest_dict(music_path="03_audio/bgm.mp3")
     (tmp_path / "manifest.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
     (tmp_path / "03_audio").mkdir()
@@ -1262,7 +1263,8 @@ def test_build_runs_all_stages_in_order(
     monkeypatch.setattr(cli, "subtitles", lambda *args, **kwargs: calls.append("subtitles"))
     monkeypatch.setattr(cli, "assemble", lambda *args, **kwargs: calls.append("assemble"))
     cli.build(tmp_path, stage_all=False, no_unload=False, backend="wan")
-    assert calls == ["render", "foley", "tts", "subtitles", "assemble"]
+    # render(images) -> tts -> render(clips) -> foley -> subtitles -> assemble.
+    assert calls == ["render", "tts", "render", "foley", "subtitles", "assemble"]
 
 
 def test_build_stage_all_forces_full_reprocess(
@@ -1287,8 +1289,9 @@ def test_build_stage_all_forces_full_reprocess(
     monkeypatch.setattr(cli, "subtitles", lambda *args, **kwargs: None)
     monkeypatch.setattr(cli, "assemble", lambda *args, **kwargs: None)
     cli.build(tmp_path, stage_all=True, no_unload=False, backend="wan")
-    # render, foley, music and tts all receive force=True from --stage-all.
-    assert forces == [True, True, True, True]
+    # Cinema v5 order: render(images), tts, render(clips), foley and music all
+    # receive force=True from --stage-all (tts moved before the clips stage).
+    assert forces == [True, True, True, True, True]
 
 
 # ---------------------------------------------------------------------------
