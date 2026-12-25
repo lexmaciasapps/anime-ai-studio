@@ -33,6 +33,7 @@ from studio.comfy import SceneRenderResult
 from studio.config import Settings
 from studio.schemas import ProjectManifest, Scene
 from studio.supervisor import (
+    DEFAULT_THUMB_SIZE,
     LABEL_BAND_PX,
     build_contact_sheet,
     supervise_keyframes,
@@ -333,7 +334,10 @@ def test_build_contact_sheet_creates_valid_jpeg_grid(tmp_path: Path) -> None:
     assert out == dest and dest.is_file()
     with PILImage.open(dest) as sheet:
         assert sheet.format == "JPEG"
-        assert sheet.size == (4 * 320, 2 * (568 + LABEL_BAND_PX))
+        assert sheet.size == (
+            4 * DEFAULT_THUMB_SIZE[0],
+            2 * (DEFAULT_THUMB_SIZE[1] + LABEL_BAND_PX),
+        )
 
 
 def test_build_contact_sheet_handles_empty_input(tmp_path: Path) -> None:

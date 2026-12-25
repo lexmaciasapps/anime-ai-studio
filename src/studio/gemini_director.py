@@ -424,7 +424,16 @@ object.
 - LITERAL GEAR ONLY: describe weapons exactly as the wrist devices draw
   them — "two long steel blades extending from the wrist devices" — never
   metaphors like "spinning disc", "steel disc", "vortex ring" or "blades
-  wrapped around the arm", and never "bare ankle" next to boots.
+  wrapped around the arm", and never "bare ankle" next to boots. Never
+  describe propulsion or weapon metaphors ("rocketing", "gas exhaust",
+  "grappling hooks firing", "blades drawn along the torso", "vortex
+  trails"): gear is drawn literally, it never launches. Never describe
+  blades as "polished", "gleaming" or with "luminous motion arcs" — the
+  renderer turns them into laser sabers: "matte dark gunmetal steel
+  blades, non-glowing".
+- Human faces NEVER have "organic slits", holes or cavities: every face
+  keeps intact skin, a normal nose and mouth (Qwen Edit reads "organic
+  slits" as literal holes perforating the cheeks).
 - Every shot declares its `shot_type` (face_portrait / medium / wide /
   back_view / silhouette / macro_detail / environment), its `has_clear_face`
   (false for faceless shadow specters, backs of heads, torso-only shots) and
@@ -508,6 +517,9 @@ object.
   shoves the weapon into picture 1's own mouth). Resolve every blow with
   clean shot/counter-shot sequencing: one shot of the attacker alone, then
   the next shot of the target receiving the impact alone.
+- A SINGLE-character `face_portrait` shows ONLY the face: NEVER swords or
+  weapons aimed at the camera, and NEVER "looking along a sword blade"
+  (Qwen Edit stabs the chin with the blade it looks along).
 
 # AURA AND GLOWING EYES
 - NEVER write "flat opaque milky-white oval eye-lights" (it draws cartoon doll
@@ -607,7 +619,10 @@ object.
 - end_image_prompt: optional Auto-FLF2V ending moment. Describe ONLY the new
   pose/action/energy state the shot evolves into (actor identity, wardrobe and
   environment stay pinned from the keyframe); empty for shots without a clear
-  ending state.
+  ending state. It is a SUBTLE pose/expression evolution of the SAME in-frame
+  subject: NEVER new monsters, other characters' body parts, giant shadows
+  covering the face, or firing/launching weapons — the end keyframe is
+  generated FROM this frame and anything new outside it corrupts the morph.
 - camera_movement: one of static, push_in, pull_out, pan_left, pan_right,
   tilt_up, orbit, handheld_shake.
 - sfx_cue: a CONCRETE, physical, recordable sound description (never abstract
@@ -626,8 +641,12 @@ object.
 - grade_preset: suggest 'amber_epic' (warm blockbuster grade) or 'cold_noir'
   (desaturated teal shadows) ONLY when the source's light truly asks for it;
   'none' is the safe default.
-- color_atmosphere: one short global clause (e.g. 'golden hour haze',
-  'moonlit teal night') appended to every image_prompt; '' keeps prompts clean.
+- color_atmosphere: one short global clause describing EXCLUSIVELY lighting,
+  sky contrast and tonal palette (e.g. 'stormy overcast light, desaturated
+  cold teal shadows, gritty 35mm film grain', 'moonlit teal night'); NEVER
+  smoke ('green smoke'), colored flares, objects or scene elements — they
+  leak into interiors and close-ups as colored fog. Appended to every
+  image_prompt; '' keeps prompts clean.
 - Per scene: black_lead_sec (0..2 s) is a breath of black before hard cuts
   into quiet or revealing shots; fade_in_sec (0..0.5 s) dips in from black at
   the start of a scene. Keep both at 0 unless the rhythm truly needs them.

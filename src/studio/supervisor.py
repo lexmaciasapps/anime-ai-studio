@@ -67,8 +67,11 @@ SUPERVISOR_DEFECTS: tuple[str, ...] = (
 
 #: Label band height (px) drawn under every contact-sheet cell.
 LABEL_BAND_PX = 24
-#: Default contact-sheet cell size (9:16 portrait, matching the keyframes).
-DEFAULT_THUMB_SIZE = (320, 568)
+#: Default contact-sheet cell size (9:16 portrait, matching the keyframes):
+#: 480x854 keeps faces and anatomy readable at sheet scale — the old
+#: 320x568 cells hid the absurd_artifact defects the supervisor exists to
+#: catch (black holes in cheeks, blades stabbed into the own chin).
+DEFAULT_THUMB_SIZE = (480, 854)
 
 #: Verbatim fallback warning shared by both CLI and MCP surfaces; the quota
 #: variant and the generic variant differ only in their leading clause.
@@ -255,6 +258,15 @@ def _manifest_summary(manifest: ProjectManifest) -> str:
     return json.dumps(payload, indent=2, ensure_ascii=False)
 
 
+def _end_keyframe_path(project_dir: Path, scene: Scene) -> Path | None:
+    """The scene's declared Auto-FLF2V end keyframe when it is on disk."""
+    if not scene.end_image_path:
+        return None
+    declared = Path(scene.end_image_path)
+    candidate = declared if declared.is_absolute() else project_dir / declared
+    return candidate if candidate.is_file() else None
+
+
 def _collect_targets(project_dir: Path, manifest: ProjectManifest) -> list[tuple[Scene, Path]]:
     """Every scene with a keyframe on disk: ``(scene, keyframe_path)`` in order."""
     targets: list[tuple[Scene, Path]] = []
@@ -415,6 +427,13 @@ def _supervise_with_gemini(
             project_dir / "01_images" / comfy.scene_asset_filename(scene.scene_id, "png")
         ).is_file()
     ]
+    # Auto-FLF2V end frames ride the SAME sheet, labelled S{id:02d}_END:
+    # a broken *_end.png (black hole in the cheek, blade stabbed into the
+    # chin) must be flagged just like a broken keyframe.
+    for scene in manifest.scenes:
+        end_path = _end_keyframe_path(project_dir, scene)
+        if end_path is not None:
+            keyframe_entries.append((f"S{scene.scene_id:02d}_END", end_path))
     ref_entries = _ref_portraits(project_dir)
     source_entries = _source_frames(project_dir, manifest)
 
@@ -440,7 +459,8 @@ def _supervise_with_gemini(
                 )
             )
         sheet_note = (
-            "Image 1: KEYFRAME contact sheet (S01.. labels). Image 2: CAST "
+            "Image 1: KEYFRAME contact sheet (S01.. labels; S01_END = "
+            "Auto-FLF2V ending frame). Image 2: CAST "
             "IDENTITY contact sheet (REF: <slug> labels)."
             + (" Image 3: SOURCE FRAME contact sheet (S01.. labels)." if source_entries else "")
             + " Judge every keyframe per the system rules and answer with the "
@@ -473,6 +493,7 @@ def _local_verdict_prompt(
     ref_slugs: list[str],
     has_source: bool,
     manifest: ProjectManifest,
+    has_end: bool = False,
 ) -> str:
     """Per-scene ground-truth brief + strict-JSON verdict instructions."""
     lines = [f"You are supervising keyframe S{scene.scene_id:02d} of \"{manifest.title}\"."]
@@ -487,7 +508,15 @@ def _local_verdict_prompt(
             "The middle image is the SOURCE FRAME: the narrative and "
             "composition ground truth for this scene."
         )
-    lines.append("The LAST image is the GENERATED KEYFRAME under review.")
+    if has_end:
+        lines.append(
+            "The second-to-last image is the GENERATED KEYFRAME and the "
+            "LAST image is its GENERATED ENDING KEYFRAME (Auto-FLF2V): "
+            "review BOTH — a grotesque artifact, broken anatomy or "
+            "burned-in text in EITHER frame makes the scene fail."
+        )
+    else:
+        lines.append("The LAST image is the GENERATED KEYFRAME under review.")
     if scene.character_refs:
         lines.append(f"Cast characters: {', '.join(scene.character_refs)}")
         for slug in scene.character_refs:
@@ -530,7 +559,7 @@ def _supervise_one_scene(
     project_dir: Path,
     manifest: ProjectManifest,
 ) -> SupervisorIssue | None:
-    """One scene: ``[portraits..., source_frame?, keyframe]`` -> one verdict."""
+    """One scene: ``[portraits..., source_frame?, keyframe, end_frame?]`` -> one verdict."""
     images: list[Path] = []
     ref_slugs: list[str] = []
     for slug in scene.character_refs:
@@ -547,8 +576,15 @@ def _supervise_one_scene(
             images.append(candidate)
             has_source = True
     images.append(keyframe_path)
+    # Auto-FLF2V: the ending keyframe joins the SAME inference when it
+    # exists, so a broken *_end.png is flagged like a broken keyframe.
+    end_path = _end_keyframe_path(project_dir, scene)
+    if end_path is not None:
+        images.append(end_path)
 
-    prompt = _local_verdict_prompt(scene, ref_slugs, has_source, manifest)
+    prompt = _local_verdict_prompt(
+        scene, ref_slugs, has_source, manifest, has_end=end_path is not None
+    )
     text = _generate_for_images(model, processor, images, prompt)
     verdict = _parse_supervisor_verdict(text)
     if verdict is None:
@@ -628,9 +664,12 @@ def _apply_fixes(
     """Rewrite the flagged scenes and re-render EXACTLY those scenes.
 
     Per fix: re-stamp the ``Color atmosphere:`` suffix, clear ``seed`` and
-    ``end_image_path`` (a rewritten prompt must draw a fresh frame), flip
-    ``image_status`` to ``needs_redo``, persist the manifest once, then
-    re-render scene by scene so only the flagged scenes spend GPU time.
+    ``end_image_path`` (a rewritten prompt must draw a fresh frame), delete
+    the stale ``*_end.png`` when the issue carries NO corrected ending
+    prompt (otherwise the next render regenerates the same broken end
+    frame), flip ``image_status`` to ``needs_redo``, persist the manifest
+    once, then re-render scene by scene so only the flagged scenes spend
+    GPU time.
     Returns ``(fixed_scene_ids, retried_results)``.
     """
     fixed_scenes: list[int] = []
@@ -652,6 +691,17 @@ def _apply_fixes(
             scene.end_image_prompt = _apply_color_atmosphere(
                 issue.fixed_end_image_prompt.strip(), atmosphere
             )
+        else:
+            # No corrected ending prompt: the stale *_end.png would be
+            # regenerated from the broken prompt on the next render —
+            # discard it so Auto-FLF2V degrades cleanly to the plain I2V
+            # route instead of reproducing the same defect.
+            scene.end_image_prompt = ""
+            if scene.end_image_path:
+                declared = Path(scene.end_image_path)
+                stale = declared if declared.is_absolute() else project_dir / declared
+                if stale.is_file():
+                    stale.unlink(missing_ok=True)
         scene.seed = None
         scene.end_image_path = None
         scene.image_status = "needs_redo"

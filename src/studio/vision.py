@@ -456,9 +456,10 @@ AUDIT_DEFECTS = (
     "doll_or_laser_eyes",
     "burned_text",
     "broken_scale",
+    "absurd_artifact",
 )
 
-#: Strict QC prompt for the keyframe audit: five OBJECTIVE defects only, one
+#: Strict QC prompt for the keyframe audit: six OBJECTIVE defects only, one
 #: short JSON verdict per frame. The scene brief (allowed headcount, faceless
 #: expectation, colossal-scale expectation, Bloque 8 ground truth) is
 #: prepended per scene by :func:`_audit_scene_context` so the inspector never
@@ -470,8 +471,9 @@ AUDIT_PROMPT = (
     '{"pass": true, "defect": "none", "reason": "short sentence"} or '
     '{"pass": false, "defect": "<defect name>", "reason": "short sentence"}. '
     "The defect field must be exactly one of: none, stray_person, "
-    "extra_person, doll_or_laser_eyes, burned_text, broken_scale. "
-    "Check these five objective defects: "
+    "extra_person, doll_or_laser_eyes, burned_text, broken_scale, "
+    "absurd_artifact. "
+    "Check these six objective defects: "
     "stray_person — the scene brief allows ZERO people, yet a person, a doll "
     "or a human silhouette appears; "
     "extra_person — the scene brief allows exactly one person, yet 2 or more "
@@ -486,6 +488,11 @@ AUDIT_PROMPT = (
     "HUMAN scale (~1.70 m), in human clothing, or standing in normal-height "
     "grass/ground-level vegetation instead of towering with worm's-eye "
     "perspective and tiny scale anchors. "
+    "absurd_artifact — grotesque, obviously broken anatomy or objects: "
+    "black holes or perforations in the cheeks/face, a sword stabbed into "
+    "the subject's own chin or face, rockets or flamethrowers instead of "
+    "swords, knives sprouting from the hips, unrequested reptilian or scaly "
+    "anatomy, or blurry black stains covering the face. "
     "Judge ONLY what is literally visible; never invent defects. If none of "
     "the defects is visible, answer pass=true with defect 'none'."
 )
@@ -743,6 +750,48 @@ def _audit_one_frame(
     return {"scene_id": scene.scene_id, **parsed}
 
 
+def _end_frame_path(project_dir: Path, scene: Scene) -> Path | None:
+    """The scene's declared Auto-FLF2V end keyframe when it is on disk."""
+    if not scene.end_image_path:
+        return None
+    declared = Path(scene.end_image_path)
+    candidate = declared if declared.is_absolute() else project_dir / declared
+    return candidate if candidate.is_file() else None
+
+
+def _audit_end_frame(
+    model: Any,
+    processor: Any,
+    project_dir: Path,
+    scene: Scene,
+    faceless_markers: tuple[str, ...],
+    character_profiles: dict[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Audit the scene's ``*_end.png`` in the SAME VLM load (auto-QA).
+
+    A FAILING end frame is discarded safely — Auto-FLF2V degrades cleanly to
+    the plain I2V route: the file is unlinked, ``end_image_path`` and
+    ``end_image_prompt`` are cleared (the manifest persists through the
+    caller), and the verdict is tagged ``is_end_frame`` so
+    :func:`studio.comfy.qa_retry_keyframes` never burns a smart retry on a
+    frame whose prompt no longer exists. The main keyframe's status is never
+    touched here. Returns ``None`` when the scene has no end frame on disk
+    or the end frame passed.
+    """
+    end_path = _end_frame_path(project_dir, scene)
+    if end_path is None:
+        return None
+    verdict = _audit_one_frame(
+        model, processor, end_path, scene, faceless_markers, character_profiles
+    )
+    if verdict["pass"]:
+        return None
+    end_path.unlink(missing_ok=True)
+    scene.end_image_path = None
+    scene.end_image_prompt = ""
+    return {**verdict, "is_end_frame": True}
+
+
 def audit_keyframes(
     project_dir: Path,
     manifest: ProjectManifest,
@@ -756,14 +805,19 @@ def audit_keyframes(
 
     One VLM load (single VRAM handshake, same discipline as
     :func:`describe_frames`) reviews every ``01_images/scene_XX.png`` on
-    disk against five objective defects (:data:`AUDIT_DEFECTS`): a stray
+    disk against six objective defects (:data:`AUDIT_DEFECTS`): a stray
     person in an empty scene, an extra person/body, doll/laser eyes on a
-    normal face, burned-in bottom text, or broken scale on a colossal
-    subject (a titan rendered at human height). Each scene gets a short
-    JSON verdict; failed scenes are marked ``image_status = "needs_redo"``
+    normal face, burned-in bottom text, broken scale on a colossal
+    subject (a titan rendered at human height), or an absurd artifact
+    (black holes in cheeks, swords stabbed into the own face). Each scene
+    gets a short JSON verdict; failed scenes are marked ``image_status = "needs_redo"``
     and the manifest is persisted so the next render stage re-draws exactly
-    those scenes. Returns one dict per audited scene, in scene order:
-    ``{"scene_id", "pass", "defect", "reason"}``.
+    those scenes. A scene's Auto-FLF2V ``*_end.png`` (when on disk) is
+    audited in the SAME load: a failing end frame is discarded safely
+    (fields cleared, file deleted — Auto-FLF2V degrades to the plain I2V
+    route) and its verdict is tagged ``is_end_frame``. Returns one dict per
+    audited frame, in scene order: ``{"scene_id", "pass", "defect",
+    "reason"}`` (end-frame verdicts also carry ``"is_end_frame": True``).
 
     Scenes without a keyframe on disk are skipped; when vision is disabled
     (``VISION_ENABLED=false``) or no keyframe exists, the audit is a no-op
@@ -818,6 +872,16 @@ def audit_keyframes(
             results.append(verdict)
             if not verdict["pass"]:
                 scene.image_status = "needs_redo"
+            end_verdict = _audit_end_frame(
+                model,
+                processor,
+                project_dir,
+                scene,
+                _FACELESS_SHOT_MARKERS,
+                manifest.character_profiles,
+            )
+            if end_verdict is not None:
+                results.append(end_verdict)
         if any(not verdict["pass"] for verdict in results):
             persist_manifest(project_dir, manifest)
     finally:

@@ -2526,6 +2526,10 @@ _QA_DEFECT_REINFORCEMENTS = {
         "the bottom edge for scale, thick atmospheric haze around massive "
         "waist, proportionally tiny head on colossal shoulders"
     ),
+    "absurd_artifact": (
+        ", clean human anatomy, intact skin without perforations, dark "
+        "matte steel weapons held cleanly in the hands"
+    ),
 }
 
 
@@ -2558,6 +2562,10 @@ def qa_retry_keyframes(
 ) -> list[SceneRenderResult]:
     """Smart retry: reinforce each QA-failed keyframe ONCE, then re-render it.
 
+    Verdicts tagged ``is_end_frame`` (Auto-FLF2V end frames the audit
+    already discarded safely) are IGNORED: their main keyframe passed and
+    the end frame no longer exists, so there is nothing to re-render.
+
     Per failed scene: ``stray_person`` clears ``character_refs`` (pure empty
     environment route); the other defects route their positive reinforcement
     through ``qa_note`` (:data:`_QA_DEFECT_REINFORCEMENTS`), which BOTH the
@@ -2582,6 +2590,12 @@ def qa_retry_keyframes(
     targets: list[tuple[Scene, bool, str]] = []
     for result in audit_results:
         if result.get("pass"):
+            continue
+        if result.get("is_end_frame") is True:
+            # End-frame verdicts never retry: audit_keyframes already
+            # discarded the broken *_end.png and cleared its prompt (Auto-
+            # FLF2V degrades to the plain I2V route), so re-rendering would
+            # chase a main keyframe that passed.
             continue
         scene = by_id.get(int(result["scene_id"]))
         if scene is None:
