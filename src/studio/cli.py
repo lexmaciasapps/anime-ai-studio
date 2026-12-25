@@ -1167,7 +1167,7 @@ def render(
                     failures += _print_results(
                         "casting", _result_rows(cast_results, lambda r: r.name)
                     )
-            else:
+            elif stage in ("all", "images"):
                 # Character fidelity: reconcile the Director's casting
                 # sheets against the official references on disk BEFORE
                 # casting — a wiki-memory sheet (the "gorilla" profile the
@@ -1198,6 +1198,30 @@ def render(
                     character_profiles=manifest.character_profiles,
                 )
                 failures += _print_results("casting", _result_rows(cast_results, lambda r: r.name))
+            elif stage == "clips":
+                # Audit fix (clips stage): keyframes and approved portraits
+                # already exist — never re-audit the casting sheets (a VLM
+                # load for nothing) and never re-cast approved *_real.png
+                # portraits (casting can delete base refs and overwrite the
+                # approved actor). Only characters genuinely MISSING a
+                # portrait are cast, so clips still get their references.
+                missing = [
+                    name
+                    for name in manifest.characters
+                    if not (
+                        project_dir / "00_refs" / f"{slugify_name(name)}_real.png"
+                    ).is_file()
+                ]
+                if missing:
+                    console.print("Casting characters missing a live-action portrait ...")
+                    cast_results = comfy.cast_characters(
+                        project_dir,
+                        missing,
+                        settings=settings,
+                        client=client,
+                        character_profiles=manifest.character_profiles,
+                    )
+                    failures += _print_results("casting", _result_rows(cast_results, lambda r: r.name))
         if stage in ("all", "images"):
             console.print("Rendering keyframes (stage: images) ...")
             image_results = comfy.render_images(
@@ -1208,6 +1232,7 @@ def render(
                 scene=scene,
                 force=force,
                 use_refs=not no_refs,
+                video_backend=backend,
             )
             failures += _print_results(
                 "images", _result_rows(image_results, lambda r: f"scene {r.scene_id:02d}")

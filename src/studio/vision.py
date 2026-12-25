@@ -906,6 +906,17 @@ def _candidate_quality_score(verdict: dict[str, Any]) -> int:
     return int(raw)
 
 
+def _portrait_is_current(refs_dir: Path, slug: str, refs: list[Path]) -> bool:
+    """True when the live-action portrait exists and is at least as fresh as
+    every base reference: nothing changed since the last cast, so the sheet
+    audit (and the VRAM load it costs) can be skipped."""
+    portrait = refs_dir / f"{slug}_real.png"
+    if not portrait.is_file():
+        return False
+    portrait_mtime = portrait.stat().st_mtime
+    return all(ref.stat().st_mtime <= portrait_mtime for ref in refs)
+
+
 def reconcile_character_profiles(
     project_dir: Path,
     manifest: ProjectManifest,
@@ -913,6 +924,7 @@ def reconcile_character_profiles(
     settings: Settings | None = None,
     model: Any | None = None,
     processor: Any | None = None,
+    force: bool = False,
 ) -> dict[str, dict[str, str]]:
     """Validate every profile sheet against the official references on disk.
 
@@ -937,7 +949,10 @@ def reconcile_character_profiles(
     same-character candidate is copied in as ``<slug>.jpg``. A wrong sheet
     is worse than none: when every candidate also fails identity,
     ``00_refs/`` is left empty for the slug. Unparseable VLM answers FAIL
-    OPEN (the sheet is kept). Returns ``{slug: {"original_profile",
+    OPEN (the sheet is kept). Characters whose live-action ``*_real.png``
+    portrait is at least as fresh as every base reference are SKIPPED unless
+    ``force=True`` (nothing changed since the last cast — the clips-stage
+    re-audit wasted a VLM load). Returns ``{slug: {"original_profile",
     "corrected_profile", "discrepancy", "observed_traits",
     "rejected_wrong_ref"}}`` for the audited characters; a no-op ``{}``
     when vision is disabled or no character has references.
@@ -955,8 +970,11 @@ def reconcile_character_profiles(
     for name in manifest.characters:
         slug = slugify_name(name)
         refs = find_character_refs(project_dir / "00_refs", slug)
-        if refs:
-            targets.append((slug, name, manifest.character_profiles.get(slug, ""), refs))
+        if not refs:
+            continue
+        if not force and _portrait_is_current(project_dir / "00_refs", slug, refs):
+            continue
+        targets.append((slug, name, manifest.character_profiles.get(slug, ""), refs))
     if not targets:
         return {}
     series = manifest.anime_series or manifest.title

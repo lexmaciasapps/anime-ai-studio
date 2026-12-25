@@ -552,7 +552,7 @@ def render_episode(
                     context=manifest.anime_series or manifest.title,
                 )
             )
-        if manifest.characters and not v2v_frames_ready:
+        if manifest.characters and not v2v_frames_ready and stage in ("all", "images"):
             # Character fidelity (mirrors the CLI): reconcile the Director's
             # casting sheets against the official references on disk BEFORE
             # casting — a wiki-memory sheet must never reach the portrait
@@ -578,6 +578,28 @@ def render_episode(
                     character_profiles=manifest.character_profiles,
                 )
             )
+        elif manifest.characters and not v2v_frames_ready and stage == "clips":
+            # Audit fix (clips stage, mirrors the CLI): keyframes and approved
+            # portraits already exist — never re-audit the casting sheets and
+            # never re-cast approved *_real.png portraits; only characters
+            # genuinely MISSING a portrait are cast.
+            missing = [
+                name
+                for name in manifest.characters
+                if not (
+                    project_dir / "00_refs" / f"{slugify_name(name)}_real.png"
+                ).is_file()
+            ]
+            if missing:
+                summary["casting"] = _asset_rows(
+                    comfy.cast_characters(
+                        project_dir,
+                        missing,
+                        settings=settings,
+                        client=client,
+                        character_profiles=manifest.character_profiles,
+                    )
+                )
         elif v2v_frames_ready:
             summary["references"] = []
             refs_dir = project_dir / "00_refs"
@@ -609,6 +631,7 @@ def render_episode(
                 scene=scene,
                 force=force,
                 use_refs=not no_refs,
+                video_backend=video_backend,
             )
             summary["images"] = _asset_rows(raw_image_results)
             # Auto-QA (mirrors the CLI): audit every keyframe with one VLM

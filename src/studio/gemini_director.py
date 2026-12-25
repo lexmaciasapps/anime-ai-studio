@@ -1283,12 +1283,16 @@ def plan_to_manifest(
         # Scene-local picture indices: the Gemini plan may have written the
         # GLOBAL cast index ("Picture 3" for the #3 global character); the
         # renderer uploads only this shot's character_refs as picture 1..N,
-        # so both prompts are remapped BEFORE the atmosphere clause rides.
+        # so every picture-referencing prompt is remapped BEFORE the
+        # atmosphere clause rides.
         image_prompt = _reindex_picture_refs(
             scene.image_prompt, plan.characters, scene.character_refs
         )
         end_image_prompt = _reindex_picture_refs(
             scene.end_image_prompt, plan.characters, scene.character_refs
+        )
+        motion_prompt = _reindex_picture_refs(
+            scene.motion_prompt, plan.characters, scene.character_refs
         )
         stamped.append(
             {
@@ -1301,7 +1305,7 @@ def plan_to_manifest(
                 "black_lead_sec": scene.black_lead_sec,
                 "fade_in_sec": scene.fade_in_sec,
                 "negative_prompt": scene.negative_prompt,
-                "motion_prompt": scene.motion_prompt,
+                "motion_prompt": motion_prompt,
                 "camera_movement": scene.camera_movement,
                 "sfx_cue": scene.sfx_cue,
                 "character_refs": scene.character_refs,

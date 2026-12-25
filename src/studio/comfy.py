@@ -2397,6 +2397,7 @@ def render_images(
     scene: int | None = None,
     force: bool = False,
     use_refs: bool = True,
+    video_backend: str = "auto",
 ) -> list[SceneRenderResult]:
     """Render keyframes for every selected scene (stage ``images``).
 
@@ -2408,6 +2409,13 @@ def render_images(
     --no-refs``) skips the ``00_refs/*_real.png`` portrait uploads on the v2v
     path: the keyframe renders from picture 1 alone. ``manifest.json`` is
     persisted immediately after each scene.
+
+    ``video_backend`` enables the Ref2VA keyframe skip: outside ``v2v_mode``,
+    when the MiniMax H3 Ref2VA workflow is installed and the scene is
+    Ref2VA-eligible (2+ ``character_refs`` in ``auto``, 1+ explicit, every
+    portrait on disk), the scene is SKIPPED without a keyframe — Ref2VA
+    animates the ``00_refs`` portraits directly, so no Qwen Edit face-fusion
+    keyframe (and no Auto-QA/Supervisor pass on a Ref2VA prompt) is needed.
     """
     settings = settings or get_settings()
     selected = {
@@ -2428,6 +2436,23 @@ def render_images(
                 results.append(
                     SceneRenderResult(
                         target.scene_id, "skipped", detail="image already rendered"
+                    )
+                )
+                continue
+            if (
+                not manifest.v2v_mode
+                and minimax_h3_ref2va_workflow_path() is not None
+                and _ref2va_scene_refs(project_dir, target, video_backend=video_backend)
+                is not None
+            ):
+                # Ref2VA animates the cast portraits directly: this scene
+                # needs NO keyframe (and no Auto-QA/Supervisor pass over a
+                # prompt that will never reach Qwen Edit).
+                results.append(
+                    SceneRenderResult(
+                        target.scene_id,
+                        "skipped",
+                        detail="routed to Ref2VA (direct portrait casting)",
                     )
                 )
                 continue
@@ -3000,7 +3025,9 @@ def _ref2va_clip_prompt(
         )
     visual = _REF2VA_PICTURE_RE.sub(r"<Picture \1>", visual)
     scale_note = _ref2va_scale_note(ref_slugs, character_profiles)
-    if scale_note:
+    if scale_note and "human-scale" not in visual.lower():
+        # The visual direction already states the human scale: appending the
+        # note a second time would duplicate it in the prompt.
         visual = f"{visual} {scale_note}"
     if "audio:" in visual.lower():
         return visual

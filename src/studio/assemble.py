@@ -577,11 +577,17 @@ def _append_foley_branch(
     for index, item in enumerate(plan):
         if item.foley is not None:
             inputs += ["-i", str(item.foley)]
+            # Each foley input consumes the NEXT ffmpeg input slot: without
+            # this increment every scene's filter referenced the SAME
+            # [idx:a] (scene 1's foley replayed for the whole reel, foleys
+            # 2..N silently dropped from the mix).
+            foley_idx = idx
+            idx += 1
             content_start = offset + item.black_lead_sec
             delay_ms = max(0, round(content_start * 1000))
             label = f"foley{len(labels)}"
             filters.append(
-                f"[{idx}:a]aresample={AUDIO_SAMPLE_RATE},"
+                f"[{foley_idx}:a]aresample={AUDIO_SAMPLE_RATE},"
                 f"atrim=duration={item.eff_dur:.3f},asetpts=PTS-STARTPTS,"
                 f"volume={FOLEY_VOLUME},adelay={delay_ms}:all=1,"
                 f"aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=mono[{label}]"
@@ -597,7 +603,7 @@ def _append_foley_branch(
         f"highpass=f=120,lowpass=f=4500,alimiter=limit=0.8,"
         f"aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=mono[foleybed]"
     )
-    return idx + len(labels), "foleybed"
+    return idx, "foleybed"
 
 
 def _music_bed_fades(total: float, black_windows: list[tuple[float, float]]) -> str:

@@ -722,7 +722,13 @@ def test_reconcile_rejects_wrong_reference_and_refetches_candidates(
         lambda project_dir, manifest: persisted.append(project_dir),
     )
     report = vision.reconcile_character_profiles(
-        project, manifest, settings=make_settings(vision_device="cpu")
+        project,
+        manifest,
+        settings=make_settings(vision_device="cpu"),
+        # force=True: the audit-fix default skips characters whose
+        # *_real.png is already current; the identity-rejection path is
+        # pinned here through the explicit re-audit entry point.
+        force=True,
     )
     # wrong sheet deleted; the cast portrait is never touched
     assert not (refs_dir / "levi_ackerman_settei.jpg").exists()
