@@ -401,10 +401,24 @@ object.
   image_prompt refers ONLY to that shot's own character_refs, in the order
   listed — NEVER the global cast index (a single-character shot has only
   "picture 1", even when that character is #3 of the global cast).
-- SCALE REALISM: a ~1.7 m human and a >5 m giant/titan NEVER share one
-  shot's character_refs — split them via shot/counter-shot sequencing, with
-  one character per scene; the same rule applies to two humans locked in
-  grips or carrying mouth-held weapons (split into separate shots).
+- SCALE REALISM: the Qwen Edit keyframe route fuses faces whenever two
+  characters share one shot, so a ~1.7 m human and a >5 m giant/titan are
+  split via shot/counter-shot sequencing, with one character per scene;
+  the same rule applies to two humans locked in grips or carrying
+  mouth-held weapons (split into separate shots).
+- Ref2VA COMBAT SHARING (the one exception): a 2-3 character COMBAT scene
+  MAY share character_refs when the project renders through the MiniMax H3
+  Ref2VA route — the cast portraits animate DIRECTLY (no keyframe, no Qwen
+  Edit face-fusion), so two actors can exchange blows in one shot. List the
+  actors in order and address them as "<Picture 1>", "<Picture 2>" (up to
+  "<Picture 3>"), describe the exchange with explicit shot framing —
+  "SHOT 1: <Picture 1> swings from above; SHOT 2: <Picture 2> blocks on
+  crossed blades, sparks flying" — and whenever the cast mixes a
+  giant/titan with a human-scale figure, state the relative scale verbatim:
+  "Keep <Picture N> as colossal ~17-meter giant and <Picture M> as
+  ~1.6-meter human-scale." (N and M follow the character_refs order).
+  face_portrait shots and dialogue close-ups NEVER use this exception:
+  they keep the single-subject rule below.
 - LITERAL GEAR ONLY: describe weapons exactly as the wrist devices draw
   them — "two long steel blades extending from the wrist devices" — never
   metaphors like "spinning disc", "steel disc", "vortex ring" or "blades

@@ -1028,15 +1028,21 @@ def render(
         ),
     ] = False,
     backend: Annotated[
-        Literal["auto", "wan", "minimax_h3"],
+        Literal["auto", "wan", "minimax_h3", "minimax_h3_ref2va"],
         typer.Option(
             "--backend",
             help=(
-                "Clip video backend: 'auto' (default) uses MiniMax H3 FL2VA "
-                "when its workflow is installed — native stereo audio replaces "
-                "MMAudio foley; 'wan' pins the Wan 2.2 I2V/VACE/FLF2V routes; "
-                "'minimax_h3' forces the H3 route (falls back to Wan when the "
-                "workflow is not installed)."
+                "Clip video backend: 'auto' (default) uses MiniMax H3 when its "
+                "workflows are installed — hybrid per-scene routing: scenes with "
+                "2+ character_refs whose cast portraits are all on disk animate "
+                "the portraits directly through Ref2VA (no keyframe, no Qwen "
+                "Edit face-fusion), the rest keep the FL2VA keyframe route — "
+                "native stereo audio replaces MMAudio foley; 'wan' pins the "
+                "Wan 2.2 I2V/VACE/FLF2V routes; 'minimax_h3' forces the H3 "
+                "FL2VA keyframe route; 'minimax_h3_ref2va' forces direct "
+                "portrait animation (1+ reference, keyframe-free). The H3 "
+                "backends fall back to Wan when their workflow is not "
+                "installed."
             ),
         ),
     ] = "auto",
@@ -1843,15 +1849,18 @@ def build(
         ),
     ] = False,
     backend: Annotated[
-        Literal["auto", "wan", "minimax_h3"],
+        Literal["auto", "wan", "minimax_h3", "minimax_h3_ref2va"],
         typer.Option(
             "--backend",
             help=(
-                "Clip video backend: 'auto' (default) uses MiniMax H3 FL2VA "
-                "when its workflow is installed (native stereo audio replaces "
-                "MMAudio foley — the foley build stage is then skipped); "
-                "'wan' pins the Wan 2.2 routes; 'minimax_h3' forces the H3 "
-                "route (falls back to Wan when not installed)."
+                "Clip video backend: 'auto' (default) uses MiniMax H3 when its "
+                "workflows are installed — hybrid per-scene Ref2VA/FL2VA "
+                "routing (native stereo audio replaces MMAudio foley — the "
+                "foley build stage is then skipped); 'wan' pins the Wan 2.2 "
+                "routes; 'minimax_h3' forces the H3 FL2VA keyframe route; "
+                "'minimax_h3_ref2va' forces direct portrait animation "
+                "(1+ reference, keyframe-free; falls back to Wan when the "
+                "workflow is not installed)."
             ),
         ),
     ] = "auto",
@@ -1917,10 +1926,11 @@ def build(
         )
         return
     # MiniMax H3 renders each clip's NATIVE audio track (extracted as foley
-    # during the render stage): with the H3 backend active the MMAudio foley
-    # pass is redundant and must not run. Exception: the explicit --vace
-    # opt-in keeps the Wan VACE source-segment route on v2v projects (clips
-    # carry no native audio there), so the foley pass must still run.
+    # during the render stage) on BOTH routes — FL2VA keyframe and Ref2VA
+    # direct-portrait: with either H3 backend active the MMAudio foley pass
+    # is redundant and must not run. Exception: the explicit --vace opt-in
+    # keeps the Wan VACE source-segment route on v2v projects (clips carry no
+    # native audio there), so the foley pass must still run.
     vace_route_active = False
     if vace:
         manifest = _load_manifest(project_dir)
@@ -1928,8 +1938,14 @@ def build(
             manifest.v2v_mode and comfy.vace_workflow_path() is not None
         )
     h3_active = not vace_route_active and (
-        backend == "minimax_h3"
-        or (backend == "auto" and comfy.minimax_h3_workflow_path() is not None)
+        backend in ("minimax_h3", "minimax_h3_ref2va")
+        or (
+            backend == "auto"
+            and (
+                comfy.minimax_h3_workflow_path() is not None
+                or comfy.minimax_h3_ref2va_workflow_path() is not None
+            )
+        )
     )
     if comfy.mmaudio_workflow_path() is not None and not h3_active:
         foley(project_dir, scene=None, force=stage_all, no_unload=no_unload)

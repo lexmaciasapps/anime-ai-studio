@@ -484,9 +484,12 @@ def render_episode(
     CFG 3.5, no 4-step LoRAs); ``use_vace`` opts a v2v project into the Wan
     VACE source-segment route (the safe default is Wan 2.2 I2V).
     ``video_backend`` picks the clip backend: "auto" (default) prefers
-    MiniMax H3 FL2VA when its workflow JSON is installed, "wan" pins the
-    Wan 2.2/VACE routes, "minimax_h3" forces H3 (degrading to Wan with a
-    warning when the JSON is missing).
+    MiniMax H3 when its workflow JSONs are installed — hybrid per-scene
+    routing (Ref2VA animates 2+ character scenes straight from the cast
+    portraits, the rest keep the FL2VA keyframe route), "wan" pins the
+    Wan 2.2/VACE routes, "minimax_h3" forces the H3 FL2VA keyframe route
+    and "minimax_h3_ref2va" forces direct portrait animation (each H3
+    backend degrades to Wan with a warning when its JSON is missing).
     ``auto_qa`` (default True) runs the VLM keyframe audit after the images
     stage and smart-retries each failed keyframe once (targeted positive
     reinforcement + fresh seed) before any clip renders; single-``scene``
@@ -506,10 +509,10 @@ def render_episode(
         raise ValueError(msg)
     if scene is not None and scene < 1:
         raise ValueError("scene must be >= 1")
-    if video_backend not in ("auto", "wan", "minimax_h3"):
+    if video_backend not in ("auto", "wan", "minimax_h3", "minimax_h3_ref2va"):
         raise ValueError(
             f"unknown video_backend {video_backend!r}: "
-            "expected 'auto', 'wan' or 'minimax_h3'"
+            "expected 'auto', 'wan', 'minimax_h3' or 'minimax_h3_ref2va'"
         )
     project_dir = _resolve_project_dir(project)
     settings = get_settings()

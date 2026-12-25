@@ -1,0 +1,834 @@
+"""Unit tests for the MiniMax H3 Ref2VA clip backend (mocked only: no GPU, no
+network, no real ffmpeg).
+
+Covers: ``minimax_h3_ref2va_workflow_path``, ``patch_minimax_h3_ref2va_workflow``
+against the real workflow JSON (1-3 reference images with ``LoadImage`` cloning,
+prompt on the linked ``PrimitiveStringMultiline``, duration/seed wiring, 32-multiple
+size bypass of the ``ResolutionSelector`` with the latent-upscale math pinned,
+hq turbo/upscale switches, orphan pruning, input immutability), the
+``_ref2va_clip_prompt`` Picture-N conversion + colossal-scale note + native-audio
+guard, ``render_clips`` hybrid routing (auto: >=2-ref scenes go Ref2VA without a
+keyframe; 1-ref scenes keep FL2VA; explicit ``minimax_h3_ref2va`` forces Ref2VA
+from portraits; Wan ignores both H3 routes), the CLI ``--backend`` wiring and the
+``build`` foley skip, the MCP ``video_backend`` passthrough, and the Director
+prompt unlock for 2-character combat scenes.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import httpx
+import pytest
+from PIL import Image as PILImage
+
+from studio import cli, comfy, gemini_director, mcp_server, vram
+from studio.config import Settings
+from studio.schemas import ProjectManifest, Scene
+
+DEAD_COMFYUI_URL = "http://127.0.0.1:9"
+
+
+# ---------------------------------------------------------------------------
+# Shared fixtures (same patterns as test_minimax_h3.py)
+# ---------------------------------------------------------------------------
+
+
+def make_settings(**overrides: Any) -> Settings:
+    """Settings that never read the repo .env file."""
+    values: dict[str, Any] = {"_env_file": None}
+    values.update(overrides)
+    return Settings(**values)
+
+
+def make_scene(**overrides: Any) -> dict:
+    """Return a valid scene dict, applying any overrides."""
+    scene: dict = {
+        "scene_id": 1,
+        "duration_sec": 3.0,
+        "narration_text": "",
+        "image_prompt": (
+            "Photorealistic cinematic portrait in the rain, 85mm lens, detailed "
+            "skin texture, dark fantasy live-action film still"
+        ),
+        "negative_prompt": "cartoon, anime, watermark",
+        "motion_prompt": "Slow push-in on the face as rain droplets fall",
+        "camera_movement": "push_in",
+        "sfx_cue": "heavy rain, distant thunder",
+    }
+    scene.update(overrides)
+    return scene
+
+
+def make_manifest(**overrides: Any) -> dict:
+    """Return a valid manifest dict (4 scenes summing to 15.0s)."""
+    manifest: dict = {
+        "project_id": "test_reel",
+        "title": "Test Reel",
+        "language": "en",
+        "target_duration_sec": 15.0,
+        "hook_text_overlay": "Rain never stopped",
+        "caption": "Dark fantasy short shot in 1989 Shibuya.",
+        "hashtags": ["darkfantasy", "liveaction", "aigc"],
+        "music_mood": "slow dark orchestral, royalty-free",
+        "cta_comment_question": "Would you walk past him?",
+        "characters": ["Ryomen Sukuna"],
+        "scenes": [
+            make_scene(scene_id=1, duration_sec=4.0),
+            make_scene(scene_id=2, duration_sec=4.0),
+            make_scene(scene_id=3, duration_sec=4.0),
+            make_scene(scene_id=4, duration_sec=3.0),
+        ],
+    }
+    manifest.update(overrides)
+    return manifest
+
+
+def png_bytes() -> bytes:
+    import io
+
+    buffer = io.BytesIO()
+    PILImage.new("RGB", (8, 8), (140, 20, 20)).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def make_comfy_mock(
+    *, view_content: bytes, save_key: str = "images", save_node: str = "92"
+) -> tuple[httpx.Client, dict[str, Any]]:
+    """MockTransport simulating upload/prompt/history/view; records every
+    workflow submitted to /prompt and the upload order."""
+    state: dict[str, Any] = {"uploads": 0, "prompts": 0, "workflows": []}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/upload/image":
+            state["uploads"] += 1
+            return httpx.Response(
+                200,
+                json={
+                    "name": f"upload_{state['uploads']}.png",
+                    "subfolder": "",
+                    "type": "input",
+                },
+            )
+        if path == "/prompt":
+            state["prompts"] += 1
+            state["workflows"].append(json.loads(request.content)["prompt"])
+            return httpx.Response(200, json={"prompt_id": f"pid-{state['prompts']}"})
+        if path.startswith("/history/"):
+            prompt_id = path.rsplit("/", 1)[-1]
+            return httpx.Response(
+                200,
+                json={
+                    prompt_id: {
+                        "outputs": {
+                            save_node: {
+                                save_key: [
+                                    {
+                                        "filename": "result.bin",
+                                        "subfolder": "",
+                                        "type": "output",
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                },
+            )
+        if path == "/view":
+            return httpx.Response(200, content=view_content)
+        return httpx.Response(404, json={"error": f"unexpected {path}"})
+
+    return httpx.Client(transport=httpx.MockTransport(handler)), state
+
+
+def fake_ffmpeg_success(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+    """Stand-in for ``subprocess.run``: the H3 clip mp4 "has" a native audio
+    track, so the ffmpeg extraction writes its destination and succeeds."""
+    dest = Path(cmd[-1])
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(b"RIFF-fake-wav")
+    return subprocess.CompletedProcess(cmd, 0)
+
+
+def _scene(**overrides: Any) -> Scene:
+    # model_construct skips min_length validation: the prompt tests need
+    # empty/short motion_prompt and image_prompt values on purpose.
+    return Scene.model_construct(**make_scene(**overrides))
+
+
+def _ref2va_workflow() -> dict[str, Any]:
+    return comfy.load_workflow(comfy.MINIMAX_H3_REF2VA_WORKFLOW)
+
+
+def _patch_ref2va(**overrides: Any) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {
+        "ref_images": ["levi.png", "beast.png"],
+        "prompt": "SHOT 1: the soldier launches.",
+        "width": 576,
+        "height": 1024,
+        "duration_sec": 2.5,
+        "seed": 7,
+        "hq": False,
+    }
+    kwargs.update(overrides)
+    return comfy.patch_minimax_h3_ref2va_workflow(_ref2va_workflow(), **kwargs)
+
+
+def _ref2va_node(workflow: dict[str, Any]) -> str:
+    return comfy._require_single(workflow, "MiniMaxH3ReferenceToVideo")
+
+
+def _cast_project(
+    tmp_path: Path,
+    name: str = "proj",
+    *,
+    refs: tuple[str, ...] = ("levi", "beast"),
+    portraits: tuple[str, ...] | None = None,
+    keyframe: bool = False,
+    character_refs: list[str] | None = None,
+    character_profiles: dict[str, str] | None = None,
+) -> tuple[Path, ProjectManifest]:
+    """Project with 00_refs portraits (optionally partial) and an optional
+    scene-01 keyframe; scene 1 carries ``character_refs``."""
+    project = tmp_path / name
+    (project / "00_refs").mkdir(parents=True)
+    for slug in portraits if portraits is not None else refs:
+        (project / "00_refs" / f"{slug}_real.png").write_bytes(png_bytes())
+    if keyframe:
+        (project / "01_images").mkdir(parents=True)
+        (project / "01_images" / "scene_01.png").write_bytes(png_bytes())
+    scene_refs = character_refs if character_refs is not None else list(refs)
+    data = make_manifest(
+        characters=list(refs),
+        character_profiles=character_profiles or {},
+        scenes=[
+            make_scene(
+                scene_id=1,
+                duration_sec=2.0,
+                character_refs=scene_refs,
+                image_path="01_images/scene_01.png" if keyframe else None,
+            ),
+            make_scene(scene_id=2, duration_sec=4.5),
+            make_scene(scene_id=3, duration_sec=4.5),
+            make_scene(scene_id=4, duration_sec=4.0),
+        ],
+    )
+    return project, ProjectManifest.model_validate(data)
+
+
+# ---------------------------------------------------------------------------
+# 1. minimax_h3_ref2va_workflow_path
+# ---------------------------------------------------------------------------
+
+
+def test_ref2va_workflow_path_points_at_the_repo_workflow() -> None:
+    path = comfy.minimax_h3_ref2va_workflow_path()
+    assert path is not None
+    assert path.name == comfy.MINIMAX_H3_REF2VA_WORKFLOW
+    assert path.is_file()
+
+
+def test_ref2va_workflow_path_none_when_not_installed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(comfy, "_workflow_dir", lambda: tmp_path)
+    assert comfy.minimax_h3_ref2va_workflow_path() is None
+    (tmp_path / comfy.MINIMAX_H3_REF2VA_WORKFLOW).write_text("{}", encoding="utf-8")
+    assert comfy.minimax_h3_ref2va_workflow_path() == (
+        tmp_path / comfy.MINIMAX_H3_REF2VA_WORKFLOW
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2. patch_minimax_h3_ref2va_workflow (against the REAL validated JSON)
+# ---------------------------------------------------------------------------
+
+
+def test_patch_ref2va_validates_the_reference_count() -> None:
+    for refs in ([], ["a.png", "b.png", "c.png", "d.png"]):
+        with pytest.raises(ValueError, match="between 1 and 3"):
+            comfy.patch_minimax_h3_ref2va_workflow(
+                _ref2va_workflow(),
+                ref_images=refs,
+                prompt="p",
+                width=576,
+                height=1024,
+                duration_sec=2.5,
+                seed=7,
+            )
+
+
+def test_patch_ref2va_does_not_mutate_the_input_workflow() -> None:
+    original = _ref2va_workflow()
+    snapshot = json.dumps(original, sort_keys=True)
+    _patch_ref2va()
+    assert json.dumps(original, sort_keys=True) == snapshot
+
+
+def test_patch_ref2va_one_ref_reuses_the_existing_load_image() -> None:
+    patched = _patch_ref2va(ref_images=["levi.png"])
+    load_ids = comfy.find_nodes_by_class(patched, "LoadImage")
+    assert len(load_ids) == 1  # reused, never cloned for a single reference
+    assert patched[load_ids[0]]["inputs"]["image"] == "levi.png"
+    r2v = _ref2va_node(patched)
+    assert patched[r2v]["inputs"]["ref_images.ref_image_0"] == [load_ids[0], 0]
+
+
+def test_patch_ref2va_two_refs_reuse_both_existing_load_images() -> None:
+    patched = _patch_ref2va(ref_images=["levi.png", "beast.png"])
+    load_ids = comfy.find_nodes_by_class(patched, "LoadImage")
+    # The validated JSON ships two LoadImages: both are reused, never cloned.
+    assert len(load_ids) == 2
+    assert all(int(node_id) < comfy._CLONE_ID_START for node_id in load_ids)
+    assert sorted(patched[i]["inputs"]["image"] for i in load_ids) == [
+        "beast.png",
+        "levi.png",
+    ]
+    r2v = _ref2va_node(patched)
+    wired_0 = patched[r2v]["inputs"]["ref_images.ref_image_0"]
+    wired_1 = patched[r2v]["inputs"]["ref_images.ref_image_1"]
+    assert wired_0 != wired_1
+    assert {tuple(wired_0), tuple(wired_1)} == {(node_id, 0) for node_id in load_ids}
+
+
+def test_patch_ref2va_three_refs_wire_ref_image_2() -> None:
+    patched = _patch_ref2va(ref_images=["a.png", "b.png", "c.png"])
+    load_ids = comfy.find_nodes_by_class(patched, "LoadImage")
+    assert len(load_ids) == 3
+    # Two LoadImages are reused; the third reference clones one with a
+    # fresh id beyond the clone range.
+    assert any(int(node_id) >= comfy._CLONE_ID_START for node_id in load_ids)
+    r2v = _ref2va_node(patched)
+    inputs = patched[r2v]["inputs"]
+    # Every wired image is one of the three uploaded names.
+    wired = [inputs[f"ref_images.ref_image_{i}"] for i in range(3)]
+    assert {tuple(link) for link in wired} == {(node_id, 0) for node_id in load_ids}
+    assert "ref_images.ref_image_3" not in inputs
+
+
+def test_patch_ref2va_cleans_stale_ref_keys_from_the_validated_json() -> None:
+    # The on-disk JSON ships ref_image_0/1 from the Levi+Beast validation run:
+    # patching with a single reference must drop the stale ref_image_1 key.
+    patched = _patch_ref2va(ref_images=["levi.png"])
+    r2v = _ref2va_node(patched)
+    ref_keys = [k for k in patched[r2v]["inputs"] if k.startswith("ref_images.")]
+    assert ref_keys == ["ref_images.ref_image_0"]
+
+
+def test_patch_ref2va_sets_the_prompt_on_the_linked_primitive() -> None:
+    patched = _patch_ref2va(prompt="SHOT 1: extreme low angle. Audio: wind.")
+    r2v = _ref2va_node(patched)
+    prompt_id = comfy._link_target(patched[r2v]["inputs"]["prompt"])
+    assert prompt_id is not None
+    assert patched[prompt_id]["class_type"] == "PrimitiveStringMultiline"
+    assert patched[prompt_id]["inputs"]["value"] == "SHOT 1: extreme low angle. Audio: wind."
+
+
+def test_patch_ref2va_wires_duration_seed_and_fast_route_switches() -> None:
+    patched = _patch_ref2va(duration_sec=3.5, seed=42, hq=False)
+    duration_ids = comfy.find_nodes_by_title(patched, "Float (Duration)")
+    assert len(duration_ids) == 1
+    assert patched[duration_ids[0]]["inputs"]["value"] == 3.5
+    noise_id = comfy._require_single(patched, "RandomNoise")
+    assert patched[noise_id]["inputs"]["noise_seed"] == 42
+    # Fast route: turbo LoRA ON (4 steps), latent upscale OFF, factor 1.0.
+    turbo = comfy.find_nodes_by_title(patched, "Boolean (Turbo mode)")
+    assert len(turbo) == 1
+    assert patched[turbo[0]]["inputs"]["value"] is True
+    upscale = comfy.find_nodes_by_title(patched, "Boolean (enable latent upscale)")
+    assert len(upscale) == 1
+    assert patched[upscale[0]]["inputs"]["value"] is False
+    factor = comfy.find_nodes_by_title(patched, "Float (upscale factor)")
+    assert len(factor) == 1
+    assert patched[factor[0]]["inputs"]["value"] == 1.0
+
+
+def test_patch_ref2va_hq_disables_turbo_and_enables_the_latent_upscale() -> None:
+    patched = _patch_ref2va(hq=True)
+    turbo = comfy.find_nodes_by_title(patched, "Boolean (Turbo mode)")
+    assert patched[turbo[0]]["inputs"]["value"] is False
+    upscale = comfy.find_nodes_by_title(patched, "Boolean (enable latent upscale)")
+    assert patched[upscale[0]]["inputs"]["value"] is True
+    factor = comfy.find_nodes_by_title(patched, "Float (upscale factor)")
+    assert patched[factor[0]]["inputs"]["value"] == 1.5
+
+
+def test_patch_ref2va_pins_sizes_to_32_multiples_and_prunes_the_selector() -> None:
+    patched = _patch_ref2va(width=500, height=900)
+    r2v = _ref2va_node(patched)
+    # H3 crashes on any size that is not an exact multiple of 32.
+    assert patched[r2v]["inputs"]["width"] == 512
+    assert patched[r2v]["inputs"]["height"] == 896
+    assert isinstance(patched[r2v]["inputs"]["width"], int)
+    assert isinstance(patched[r2v]["inputs"]["height"], int)
+    # The refine upscale math (traced from MiniMaxH3LatentUpscaleWithModel)
+    # is pinned to the same base size.
+    upscale_id = comfy._require_single(patched, "MiniMaxH3LatentUpscaleWithModel")
+    width_math = comfy._link_target(patched[upscale_id]["inputs"]["width"])
+    height_math = comfy._link_target(patched[upscale_id]["inputs"]["height"])
+    assert width_math is not None and height_math is not None
+    assert patched[width_math]["class_type"] == "ComfyMathExpression"
+    assert patched[height_math]["class_type"] == "ComfyMathExpression"
+    assert patched[width_math]["inputs"]["values.a"] == 512
+    assert patched[height_math]["inputs"]["values.a"] == 896
+    # The ResolutionSelector is bypassed and pruned as an orphan.
+    assert comfy.find_nodes_by_class(patched, "ResolutionSelector") == []
+    assert "115" not in patched
+
+
+# ---------------------------------------------------------------------------
+# 3. _ref2va_clip_prompt
+# ---------------------------------------------------------------------------
+
+
+def test_ref2va_prompt_converts_picture_tokens_to_angle_brackets() -> None:
+    scene = _scene(
+        image_prompt="The soldier on cables rockets past Picture 1, picture 2 roars below.",
+        motion_prompt="",
+    )
+    prompt = comfy._ref2va_clip_prompt(scene, ["levi", "beast"])
+    assert "<Picture 1>" in prompt
+    assert "<Picture 2>" in prompt
+    assert "Picture 1," not in prompt  # bare token converted
+
+
+def test_ref2va_prompt_never_double_wraps_existing_angle_brackets() -> None:
+    scene = _scene(
+        image_prompt="Keep <Picture 1> colossal while Picture 2 swings.",
+        motion_prompt="",
+    )
+    prompt = comfy._ref2va_clip_prompt(scene, ["beast", "levi"])
+    assert "<Picture 1>" in prompt
+    assert "<<Picture" not in prompt
+    assert "<Picture 2>" in prompt
+
+
+def test_ref2va_prompt_combines_image_and_motion_prompts() -> None:
+    scene = _scene(
+        image_prompt="Stormy daylight over a ruined city.",
+        motion_prompt="Camera tracks the soldier keeping him centered.",
+    )
+    prompt = comfy._ref2va_clip_prompt(scene, ["levi"])
+    assert "Stormy daylight over a ruined city." in prompt
+    assert "Camera tracks the soldier keeping him centered." in prompt
+    # The visual part comes before the audio guard.
+    assert prompt.index("Stormy daylight") < prompt.index("Audio:")
+
+
+def test_ref2va_prompt_without_any_prompt_raises() -> None:
+    scene = Scene.model_construct(
+        **make_scene(image_prompt="", motion_prompt="", sfx_cue="")
+    )
+    with pytest.raises(ValueError, match="neither motion_prompt nor image_prompt"):
+        comfy._ref2va_clip_prompt(scene, ["levi"])
+
+
+def test_ref2va_prompt_adds_the_relative_scale_note_for_mixed_casts() -> None:
+    profiles = {
+        "beast": "colossal 17-meter furred giant titan, gaunt pale humanoid face",
+        "levi": "young man in his late teens, 1.7 m soldier physique",
+    }
+    scene = _scene(
+        image_prompt="The tiny soldier dives at the giant's arm.",
+        motion_prompt="",
+    )
+    prompt = comfy._ref2va_clip_prompt(scene, ["beast", "levi"], character_profiles=profiles)
+    assert (
+        "Keep <Picture 1> as colossal ~17-meter giant and "
+        "<Picture 2> as ~1.6-meter human-scale." in prompt
+    )
+
+
+def test_ref2va_prompt_scale_note_follows_the_picture_order() -> None:
+    profiles = {
+        "levi": "young man in his late teens, 1.7 m soldier",
+        "beast": "towering kaiju titan",
+    }
+    scene = _scene(image_prompt="Soldier versus kaiju.", motion_prompt="")
+    prompt = comfy._ref2va_clip_prompt(scene, ["levi", "beast"], character_profiles=profiles)
+    assert (
+        "Keep <Picture 2> as colossal ~17-meter giant and "
+        "<Picture 1> as ~1.6-meter human-scale." in prompt
+    )
+
+
+def test_ref2va_prompt_no_scale_note_for_uniform_or_single_casts() -> None:
+    profiles = {
+        "levi": "young soldier",
+        "eren": "young soldier",
+    }
+    scene = _scene(image_prompt="Two soldiers run.", motion_prompt="")
+    prompt = comfy._ref2va_clip_prompt(
+        scene, ["levi", "eren"], character_profiles=profiles
+    )
+    assert "human-scale" not in prompt
+    single = comfy._ref2va_clip_prompt(
+        scene, ["levi"], character_profiles={"levi": "colossal titan giant"}
+    )
+    assert "human-scale" not in single
+
+
+def test_ref2va_prompt_appends_the_native_audio_guard() -> None:
+    scene = _scene(
+        image_prompt="The giant roars.",
+        motion_prompt="",
+        sfx_cue="high-pressure gas burst, blade slashes",
+    )
+    prompt = comfy._ref2va_clip_prompt(scene, ["beast"])
+    assert prompt.endswith(
+        "no spoken dialogue, no voice, no background music."
+    )
+    assert "Audio: high-pressure gas burst, blade slashes," in prompt
+    assert "diegetic foley and ambient sound effects only" in prompt
+
+
+def test_ref2va_prompt_without_sfx_keeps_the_ambient_guard() -> None:
+    scene = Scene.model_construct(
+        **make_scene(image_prompt="The giant roars.", motion_prompt="", sfx_cue="")
+    )
+    prompt = comfy._ref2va_clip_prompt(scene, ["beast"])
+    # Same no-sfx fallback as the FL2VA _h3_clip_prompt contract.
+    assert "subtle realistic ambient sound effects only" in prompt
+    assert "no spoken dialogue, no voice, no background music." in prompt
+
+
+def test_ref2va_prompt_never_duplicates_the_audio_clause() -> None:
+    scene = _scene(
+        image_prompt="The giant roars. Audio: distant thunder only.",
+        motion_prompt="",
+        sfx_cue="blade slashes",
+    )
+    prompt = comfy._ref2va_clip_prompt(scene, ["beast"])
+    assert prompt.count("Audio:") == 1
+    assert "distant thunder only." in prompt
+
+
+# ---------------------------------------------------------------------------
+# 4. render_clips hybrid routing
+# ---------------------------------------------------------------------------
+
+
+def test_render_clips_auto_routes_two_ref_scene_to_ref2va_without_keyframe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Auto backend: a 2-character scene with cast portraits renders through
+    Ref2VA directly — NO keyframe required (zero Qwen Edit face-fusion)."""
+    project, manifest = _cast_project(tmp_path, "auto2")
+    monkeypatch.setattr(comfy.subprocess, "run", fake_ffmpeg_success)
+    client, state = make_comfy_mock(view_content=b"mp4-bytes")
+    results = comfy.render_clips(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+    )
+    assert results[0].status == "rendered"
+    assert "(minimax h3 ref2va)" in results[0].detail
+    workflow = state["workflows"][0]
+    assert len(comfy.find_nodes_by_class(workflow, "MiniMaxH3ReferenceToVideo")) == 1
+    assert comfy.find_nodes_by_class(workflow, "MiniMaxH3ImageToVideo") == []
+    assert state["uploads"] == 2  # one portrait per reference
+    assert (project / "02_clips" / "scene_01.mp4").is_file()
+    persisted = json.loads((project / "manifest.json").read_text(encoding="utf-8"))
+    assert persisted["scenes"][0]["clip_status"] == "rendered"
+    assert persisted["scenes"][0]["foley_status"] == "rendered"
+    assert persisted["scenes"][0]["foley_path"] == "03_audio/scene_01_foley.wav"
+    assert (project / "03_audio" / "scene_01_foley.wav").is_file()
+
+
+def test_render_clips_auto_one_ref_with_keyframe_keeps_fl2va(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Auto backend: a single-character scene with a keyframe keeps the FL2VA
+    route (Ref2VA needs >=2 references to earn its keep in auto mode)."""
+    project, manifest = _cast_project(
+        tmp_path, "auto1", refs=("levi",), keyframe=True
+    )
+    monkeypatch.setattr(comfy.subprocess, "run", fake_ffmpeg_success)
+    client, state = make_comfy_mock(view_content=b"mp4-bytes")
+    results = comfy.render_clips(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+    )
+    assert results[0].status == "rendered"
+    assert "(minimax h3)" in results[0].detail
+    assert "(minimax h3 ref2va)" not in results[0].detail
+    workflow = state["workflows"][0]
+    assert len(comfy.find_nodes_by_class(workflow, "MiniMaxH3ImageToVideo")) == 2
+    assert comfy.find_nodes_by_class(workflow, "MiniMaxH3ReferenceToVideo") == []
+    assert state["uploads"] == 1  # the keyframe, not the portrait
+
+
+def test_render_clips_explicit_ref2va_renders_one_ref_from_portraits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Explicit backend: Ref2VA renders even a single-reference scene straight
+    from the 00_refs portraits — no keyframe on disk."""
+    project, manifest = _cast_project(
+        tmp_path, "explicit1", refs=("levi",), keyframe=False
+    )
+    monkeypatch.setattr(comfy.subprocess, "run", fake_ffmpeg_success)
+    client, state = make_comfy_mock(view_content=b"mp4-bytes")
+    results = comfy.render_clips(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+        video_backend="minimax_h3_ref2va",
+    )
+    assert results[0].status == "rendered"
+    assert "(minimax h3 ref2va)" in results[0].detail
+    workflow = state["workflows"][0]
+    assert len(comfy.find_nodes_by_class(workflow, "MiniMaxH3ReferenceToVideo")) == 1
+    assert state["uploads"] == 1
+
+
+def test_render_clips_explicit_ref2va_without_refs_falls_back_to_fl2va(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Explicit backend without character_refs (or with a missing portrait)
+    degrades to the FL2VA keyframe route instead of failing."""
+    project, manifest = _cast_project(
+        tmp_path, "explicit_fb", refs=("levi",), keyframe=True, character_refs=[]
+    )
+    monkeypatch.setattr(comfy.subprocess, "run", fake_ffmpeg_success)
+    client, state = make_comfy_mock(view_content=b"mp4-bytes")
+    results = comfy.render_clips(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+        video_backend="minimax_h3_ref2va",
+    )
+    assert results[0].status == "rendered"
+    assert "(minimax h3)" in results[0].detail
+    workflow = state["workflows"][0]
+    assert comfy.find_nodes_by_class(workflow, "MiniMaxH3ReferenceToVideo") == []
+
+
+def test_render_clips_auto_two_refs_but_missing_portrait_skips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Auto Ref2VA routing requires EVERY referenced portrait on disk: a
+    missing one drops the scene to the keyframe route (skipped without one)."""
+    project, manifest = _cast_project(
+        tmp_path, "partial", refs=("levi", "beast"), portraits=("levi",)
+    )
+    monkeypatch.setattr(comfy.subprocess, "run", fake_ffmpeg_success)
+    client, state = make_comfy_mock(view_content=b"mp4-bytes")
+    results = comfy.render_clips(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+    )
+    assert results[0].status == "skipped"
+    assert "no keyframe" in results[0].detail
+    assert state["workflows"] == []
+
+
+def test_render_clips_wan_backend_ignores_both_h3_routes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, manifest = _cast_project(tmp_path, "wan", keyframe=True)
+    monkeypatch.setattr(comfy.subprocess, "run", fake_ffmpeg_success)
+    client, state = make_comfy_mock(view_content=b"mp4-bytes")
+    results = comfy.render_clips(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+        video_backend="wan",
+    )
+    assert results[0].status == "rendered"
+    workflow = state["workflows"][0]
+    assert comfy.find_nodes_by_class(workflow, "WanImageToVideo")
+    assert comfy.find_nodes_by_class(workflow, "MiniMaxH3ReferenceToVideo") == []
+    assert comfy.find_nodes_by_class(workflow, "MiniMaxH3ImageToVideo") == []
+
+
+def test_render_clips_rejects_an_unknown_backend(tmp_path: Path) -> None:
+    project, manifest = _cast_project(tmp_path, "bad")
+    with pytest.raises(ValueError, match="minimax_h3_ref2va"):
+        comfy.render_clips(
+            project,
+            manifest,
+            settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+            client=httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(404))),
+            video_backend="sora",
+        )
+
+
+def test_render_clips_explicit_ref2va_without_workflow_warns_and_falls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, manifest = _cast_project(tmp_path, "nojson", keyframe=True)
+    monkeypatch.setattr(comfy, "minimax_h3_ref2va_workflow_path", lambda: None)
+    monkeypatch.setattr(comfy.subprocess, "run", fake_ffmpeg_success)
+    client, state = make_comfy_mock(view_content=b"mp4-bytes")
+    with pytest.warns(UserWarning, match="minimax_h3_ref2va"):
+        results = comfy.render_clips(
+            project,
+            manifest,
+            settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+            client=client,
+            scene=1,
+            video_backend="minimax_h3_ref2va",
+        )
+    assert results[0].status == "rendered"
+    workflow = state["workflows"][0]
+    assert comfy.find_nodes_by_class(workflow, "MiniMaxH3ReferenceToVideo") == []
+
+
+# ---------------------------------------------------------------------------
+# 5. CLI + MCP wiring
+# ---------------------------------------------------------------------------
+
+
+def test_render_and_build_help_advertise_the_ref2va_backend() -> None:
+    from typer.testing import CliRunner
+
+    runner = CliRunner()
+    for command in ("render", "build"):
+        result = runner.invoke(cli.app, [command, "--help"])
+        assert result.exit_code == 0
+        assert "--backend" in result.output
+        assert "minimax_h3_ref2va" in result.output
+
+
+def _patch_build_steps(
+    monkeypatch: pytest.MonkeyPatch, calls: list[str]
+) -> None:
+    monkeypatch.setattr(cli, "render", lambda *a, **kw: calls.append("render"))
+    monkeypatch.setattr(cli, "foley", lambda *a, **kw: calls.append("foley"))
+    monkeypatch.setattr(cli, "music", lambda *a, **kw: calls.append("music"))
+    monkeypatch.setattr(cli, "tts", lambda *a, **kw: calls.append("tts"))
+    monkeypatch.setattr(cli, "subtitles", lambda *a, **kw: calls.append("subtitles"))
+    monkeypatch.setattr(cli, "assemble", lambda *a, **kw: calls.append("assemble"))
+    monkeypatch.setattr(cli, "_music_pending", lambda project_dir, *, stage_all: False)
+
+
+def test_build_skips_foley_when_ref2va_backend_is_active(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ref2VA clips carry the native stereo audio too: build --backend
+    minimax_h3_ref2va must NOT run the MMAudio foley pass."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "manifest.json").write_text(
+        json.dumps(make_manifest()), encoding="utf-8"
+    )
+    calls: list[str] = []
+    _patch_build_steps(monkeypatch, calls)
+    monkeypatch.setattr(
+        comfy, "mmaudio_workflow_path", lambda: Path("workflows/mmaudio_api.json")
+    )
+    cli.build(project, stage_all=False, no_unload=False, backend="minimax_h3_ref2va")
+    assert calls == ["render", "tts", "subtitles", "assemble"]
+
+
+def test_build_auto_skips_foley_when_only_ref2va_is_installed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Auto backend with ONLY the Ref2VA workflow installed still owns the
+    clips' native audio: the foley pass stays skipped."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "manifest.json").write_text(
+        json.dumps(make_manifest()), encoding="utf-8"
+    )
+    calls: list[str] = []
+    _patch_build_steps(monkeypatch, calls)
+    monkeypatch.setattr(comfy, "minimax_h3_workflow_path", lambda: None)
+    monkeypatch.setattr(
+        comfy,
+        "minimax_h3_ref2va_workflow_path",
+        lambda: Path("workflows/minimax_h3_ref2va_api.json"),
+    )
+    monkeypatch.setattr(
+        comfy, "mmaudio_workflow_path", lambda: Path("workflows/mmaudio_api.json")
+    )
+    cli.build(project, stage_all=False, no_unload=False)
+    assert calls == ["render", "tts", "subtitles", "assemble"]
+
+
+def test_mcp_render_episode_passes_ref2va_backend_to_render_clips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    projects = tmp_path / "projects"
+    project = projects / "ep1"
+    project.mkdir(parents=True)
+    (project / "manifest.json").write_text(
+        json.dumps(make_manifest(project_id="ep1", characters=[])), encoding="utf-8"
+    )
+    captured: dict[str, Any] = {}
+
+    def fake_render_clips(*args: Any, **kwargs: Any) -> list:
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr(
+        mcp_server, "get_settings", lambda: make_settings(projects_dir=projects)
+    )
+    monkeypatch.setattr(vram, "check_comfyui_health", lambda **kw: None)
+    monkeypatch.setattr(vram, "free_comfyui", lambda **kw: None)
+    monkeypatch.setattr(
+        comfy, "default_client", lambda: SimpleNamespace(close=lambda: None)
+    )
+    monkeypatch.setattr(comfy, "render_clips", fake_render_clips)
+    mcp_server.render_episode(
+        "ep1",
+        stage="clips",
+        video_backend="minimax_h3_ref2va",
+        no_unload=True,
+        auto_qa=False,
+    )
+    assert captured["video_backend"] == "minimax_h3_ref2va"
+
+
+def test_mcp_render_episode_rejects_a_backend_outside_the_four(
+    tmp_path: Path,
+) -> None:
+    projects = tmp_path / "projects"
+    (projects / "ep1").mkdir(parents=True)
+    (projects / "ep1" / "manifest.json").write_text(
+        json.dumps(make_manifest(project_id="ep1")), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="minimax_h3_ref2va"):
+        mcp_server.render_episode(
+            "ep1", stage="clips", video_backend="runway", no_unload=True
+        )
+
+
+# ---------------------------------------------------------------------------
+# 6. Director prompt: 2-character combat unlock
+# ---------------------------------------------------------------------------
+
+
+def test_gemini_prompt_unlocks_two_character_combat_sharing() -> None:
+    prompt = gemini_director.GEMINI_SYSTEM_PROMPT
+    # The old absolute ban on shared giant/human character_refs is gone...
+    assert "NEVER share one" not in prompt
+    # ...replaced by the Ref2VA combat allowance with scale + shot framing.
+    assert "Ref2VA" in prompt
+    assert "SHOT 1" in prompt
+    assert "<Picture" in prompt
+
+
+def test_gemini_prompt_keeps_single_subject_isolation_for_closeups() -> None:
+    prompt = gemini_director.GEMINI_SYSTEM_PROMPT
+    assert "SINGLE-SUBJECT ISOLATION" in prompt
+    assert "face_portrait" in prompt

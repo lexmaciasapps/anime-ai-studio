@@ -61,6 +61,10 @@ WAN_VACE_WORKFLOW = "wan_vace_v2v_api.json"
 WAN_FLF2V_WORKFLOW = "wan22_flf2v_api.json"
 #: MiniMax H3 FL2VA workflow (keyframe -> clip with a NATIVE stereo audio track).
 MINIMAX_H3_WORKFLOW = "minimax_h3_fl2va_api.json"
+#: MiniMax H3 Ref2VA workflow (1-3 reference portraits -> clip with a NATIVE
+#: stereo audio track: multi-character scenes animate the cast portraits
+#: directly, no keyframe and no Qwen Edit face-fusion in between).
+MINIMAX_H3_REF2VA_WORKFLOW = "minimax_h3_ref2va_api.json"
 
 # Z-Image-Turbo native keyframe resolution (the spec pins environment shots to it).
 Z_IMAGE_WIDTH = 720
@@ -282,6 +286,12 @@ def flf2v_workflow_path() -> Path | None:
 def minimax_h3_workflow_path() -> Path | None:
     """Path to the MiniMax H3 FL2VA workflow JSON, or None when not installed."""
     path = _workflow_dir() / MINIMAX_H3_WORKFLOW
+    return path if path.is_file() else None
+
+
+def minimax_h3_ref2va_workflow_path() -> Path | None:
+    """Path to the MiniMax H3 Ref2VA workflow JSON, or None when not installed."""
+    path = _workflow_dir() / MINIMAX_H3_REF2VA_WORKFLOW
     return path if path.is_file() else None
 
 
@@ -848,6 +858,131 @@ def patch_minimax_h3_workflow(
         patched[clone_id] = clone
         for node_id in i2v_nodes:
             patched[node_id]["inputs"]["last_frame"] = [clone_id, 0]
+
+    return _prune_unreachable_nodes(patched)
+
+
+def patch_minimax_h3_ref2va_workflow(
+    workflow: dict[str, Any],
+    *,
+    ref_images: list[str],
+    prompt: str,
+    width: int,
+    height: int,
+    duration_sec: float,
+    seed: int,
+    hq: bool = False,
+) -> dict[str, Any]:
+    """Patch the MiniMax H3 Ref2VA workflow for 1-3 uploaded reference portraits.
+
+    Ref2VA is the FL2VA sibling that casts DIRECTLY from reference images:
+    the ``MiniMaxH3ReferenceToVideo`` node takes ``ref_image_0/1/2`` (the
+    ``<Picture 1/2/3>`` slots the prompt references), so multi-character
+    combat scenes animate the ``00_refs/*_real.png`` cast portraits with no
+    keyframe and no Qwen Edit face-fusion. The mp4 again carries the NATIVE
+    stereo audio track H3 generates with the video.
+
+    Wiring (mirrors :func:`patch_minimax_h3_workflow`'s contract):
+
+    - ``ref_images`` (1-3 server-side upload names): the first references
+      reuse the workflow's existing ``LoadImage`` nodes; each additional one
+      clones a ``LoadImage`` with a fresh id. Stale ``ref_images.*`` keys from
+      the validated JSON are cleaned first, so the wired slots always match
+      the reference count exactly.
+    - ``prompt`` lands on the ``PrimitiveStringMultiline`` the i2v node's
+      ``prompt`` link points at (``inputs["value"]``).
+    - ``width``/``height`` BYPASS the ``ResolutionSelector``: the base pass
+      takes literal ints normalized to exact multiples of 32 (floored at 64
+      — H3 crashes on any other size), and the refine cascade's
+      ``ComfyMathExpression`` chain (traced from
+      ``MiniMaxH3LatentUpscaleWithModel``) is pinned to the same base size;
+      the orphaned selector is pruned.
+    - ``duration_sec`` pins the "Float (Duration)" primitive (capital D,
+      unlike FL2VA's lowercase "Float (duration)"); ``seed`` pins the
+      ``RandomNoise`` seed.
+    - ``hq`` drives the same three-way cascade control as FL2VA: fast route =
+      "Boolean (Turbo mode)" ON (4-step turbo LoRA), latent upscale OFF,
+      factor 1.0; HQ route = turbo OFF (full 20-step base), latent upscale ON
+      at factor 1.5.
+    """
+    if not 1 <= len(ref_images) <= 3:
+        raise ValueError(
+            f"Ref2VA needs between 1 and 3 reference images, got {len(ref_images)}"
+        )
+    patched = copy.deepcopy(workflow)
+    r2v_id = _require_single(patched, "MiniMaxH3ReferenceToVideo")
+    r2v_inputs = patched[r2v_id]["inputs"]
+
+    # Prompt: the i2v node's prompt link points at a PrimitiveStringMultiline.
+    prompt_id = _link_target(r2v_inputs.get("prompt"))
+    if prompt_id is None or prompt_id not in patched:
+        raise ValueError("MiniMaxH3ReferenceToVideo has no prompt link")
+    patched[prompt_id]["inputs"]["value"] = prompt
+
+    # H3 requires sizes that are EXACT multiples of 32 (any other size
+    # crashes the backend): normalize, floored at 64.
+    width = max(64, round(int(width) / 32) * 32)
+    height = max(64, round(int(height) / 32) * 32)
+
+    # Size bypass: the base pass (its width link points at the ResolutionSelector)
+    # takes literal ints; the refine math chain (traced from the latent-upscale
+    # node) is pinned to the same base size, so the whole cascade renders at
+    # the requested size and the selector becomes an unreachable orphan.
+    selector_ids = find_nodes_by_class(patched, "ResolutionSelector")
+    selector_id = selector_ids[0] if selector_ids else None
+    if selector_id is not None and _link_target(r2v_inputs.get("width")) == selector_id:
+        r2v_inputs["width"] = int(width)
+        r2v_inputs["height"] = int(height)
+    for upscale_id in find_nodes_by_class(patched, "MiniMaxH3LatentUpscaleWithModel"):
+        for key, size in (("width", width), ("height", height)):
+            math_id = _link_target(patched[upscale_id]["inputs"].get(key))
+            if math_id is not None and math_id in patched:
+                patched[math_id]["inputs"]["values.a"] = int(size)
+
+    # Two-pass cascade control (same contract as the FL2VA patcher).
+    factor_ids = find_nodes_by_title(patched, "Float (upscale factor)")
+    if len(factor_ids) == 1:
+        patched[factor_ids[0]]["inputs"]["value"] = 1.5 if hq else 1.0
+    upscale_ids = find_nodes_by_title(patched, "Boolean (enable latent upscale)")
+    if len(upscale_ids) == 1:
+        patched[upscale_ids[0]]["inputs"]["value"] = bool(hq)
+
+    duration_ids = find_nodes_by_title(patched, "Float (Duration)")
+    if len(duration_ids) != 1:
+        raise ValueError(
+            f"expected exactly one 'Float (Duration)' node, found {len(duration_ids)}"
+        )
+    patched[duration_ids[0]]["inputs"]["value"] = float(duration_sec)
+
+    noise_id = _require_single(patched, "RandomNoise")
+    patched[noise_id]["inputs"]["noise_seed"] = int(seed)
+
+    turbo_ids = find_nodes_by_title(patched, "Boolean (Turbo mode)")
+    if len(turbo_ids) != 1:
+        raise ValueError(
+            f"expected exactly one 'Boolean (Turbo mode)' node, found {len(turbo_ids)}"
+        )
+    # Fast route keeps the turbo LoRA ON; HQ runs the full 20-step base.
+    patched[turbo_ids[0]]["inputs"]["value"] = not hq
+
+    # Reference wiring: clean the validated JSON's stale ref slots, then feed
+    # the existing LoadImages first and clone only for a third reference.
+    for key in [k for k in r2v_inputs if k.startswith("ref_images.")]:
+        del r2v_inputs[key]
+    load_ids = find_nodes_by_class(patched, "LoadImage")
+    if not load_ids:
+        raise ValueError("the Ref2VA workflow has no LoadImage node for the references")
+    for index, ref in enumerate(ref_images):
+        slot = f"ref_images.ref_image_{index}"
+        if index < len(load_ids):
+            patched[load_ids[index]]["inputs"]["image"] = ref
+            r2v_inputs[slot] = [load_ids[index], 0]
+        else:
+            clone_id = _next_clone_id(patched)
+            clone = copy.deepcopy(patched[load_ids[0]])
+            clone["inputs"]["image"] = ref
+            patched[clone_id] = clone
+            r2v_inputs[slot] = [clone_id, 0]
 
     return _prune_unreachable_nodes(patched)
 
@@ -2788,6 +2923,191 @@ def _render_one_clip_h3(
     return download_view(client, base_url, items[0], dest), seed
 
 
+#: Colossal vocabulary for the Ref2VA relative-scale note (mirrors
+#: ``vision._COLOSSAL_MARKER_RE``): a profile sheet carrying any of these
+#: words is a giant/titan and must be scaled against its human-scale cast
+#: mates — the video model has NO sense of absolute scale.
+_REF2VA_COLOSSAL_RE = re.compile(
+    r"\b(titan|giant|colossal|kaiju|17-meter)\b", re.IGNORECASE
+)
+
+#: Bare ``Picture N`` token -> angle-bracketed ``<Picture N>`` reference slot.
+#: The lookbehind/lookahead skip tokens the Director already wrapped, so an
+#: existing ``<Picture 1>`` is never double-wrapped.
+_REF2VA_PICTURE_RE = re.compile(r"(?<!<)\bPicture\s+(\d+)\b(?!>)", re.IGNORECASE)
+
+
+def _ref2va_scale_note(
+    ref_slugs: list[str], character_profiles: dict[str, str] | None
+) -> str | None:
+    """Relative-scale line for a cast that mixes colossal and human-scale refs.
+
+    Returns ``None`` for single-reference scenes and uniform casts (all
+    colossal or none); a MIXED cast (>= 2 refs, at least one colossal-marked
+    profile sheet and at least one not) gains an explicit "Keep <Picture N>
+    as colossal ~17-meter giant and <Picture M> as ~1.6-meter human-scale."
+    line following the ``character_refs`` order — without it the render
+    happily shrinks the titan to human size (or vice versa).
+    """
+    profiles = character_profiles or {}
+    if len(ref_slugs) < 2:
+        return None
+    colossal = [
+        bool(_REF2VA_COLOSSAL_RE.search((profiles.get(slug) or "").lower()))
+        for slug in ref_slugs
+    ]
+    if not any(colossal) or all(colossal):
+        return None
+    giant_picture = colossal.index(True) + 1
+    human_picture = colossal.index(False) + 1
+    return (
+        f"Keep <Picture {giant_picture}> as colossal ~17-meter giant and "
+        f"<Picture {human_picture}> as ~1.6-meter human-scale."
+    )
+
+
+def _ref2va_clip_prompt(
+    scene: Scene,
+    ref_slugs: list[str],
+    character_profiles: dict[str, str] | None = None,
+) -> str:
+    """The MiniMax H3 Ref2VA clip prompt: visual direction + native-audio clause.
+
+    Ref2VA animates the ``00_refs`` portraits directly, so this prompt is the
+    ONLY direction the render receives (there is no keyframe carrying the
+    composition): ``image_prompt`` and ``motion_prompt`` are COMBINED when
+    both exist and differ, every bare ``Picture N`` token becomes the
+    angle-bracketed ``<Picture N>`` the model reads as a reference-image
+    slot, and a cast mixing a colossal-marked profile with a human-scale one
+    gains the explicit relative-scale line from :func:`_ref2va_scale_note`.
+    The ``Audio:`` clause and its anti-dialogue/anti-music guard mirror
+    :func:`_h3_clip_prompt` — H3 renders the stereo track in the same pass;
+    a visual direction that already carries its own ``audio:`` clause passes
+    through untouched (a second ``Audio:`` would double the guard). A scene
+    with neither prompt fails loudly — the ValueError is caught per-scene by
+    ``_RENDER_ERRORS`` as "failed".
+    """
+    image = (scene.image_prompt or "").strip()
+    motion = (scene.motion_prompt or "").strip()
+    if image and motion and image != motion:
+        visual = f"{image} {motion}"
+    else:
+        visual = image or motion
+    if not visual:
+        raise ValueError(
+            f"scene {scene.scene_id} has neither motion_prompt nor image_prompt "
+            "— MiniMax H3 Ref2VA needs a visual direction to animate"
+        )
+    visual = _REF2VA_PICTURE_RE.sub(r"<Picture \1>", visual)
+    scale_note = _ref2va_scale_note(ref_slugs, character_profiles)
+    if scale_note:
+        visual = f"{visual} {scale_note}"
+    if "audio:" in visual.lower():
+        return visual
+    if not visual.endswith("."):
+        visual += "."
+    sfx = (scene.sfx_cue or "").strip()
+    if sfx:
+        return (
+            f"{visual} Audio: {sfx.rstrip('.')},"
+            " diegetic foley and ambient sound effects only,"
+            " no spoken dialogue, no voice, no background music."
+        )
+    return (
+        f"{visual} Audio: subtle realistic ambient sound effects only,"
+        " no spoken dialogue, no voice, no background music."
+    )
+
+
+def _ref2va_scene_refs(
+    project_dir: Path, scene: Scene, *, video_backend: str
+) -> list[Path] | None:
+    """Resolve a scene's Ref2VA reference portraits, or None when ineligible.
+
+    ``auto`` routing: scenes carrying >= 2 ``character_refs`` earn the
+    Ref2VA route (the multi-character combat case the Qwen Edit keyframe
+    path fuses faces on); the explicit ``minimax_h3_ref2va`` backend lowers
+    the bar to >= 1 reference and any other backend never routes here. Every
+    referenced portrait must be on disk (cast ``*_real.png`` first, anime
+    reference as fallback via :func:`_find_character_image`): a single
+    missing one returns None and the scene falls back to the keyframe
+    routes instead of half-casting.
+    """
+    if video_backend not in ("auto", "minimax_h3_ref2va"):
+        return None
+    refs = list(scene.character_refs)
+    minimum = 1 if video_backend == "minimax_h3_ref2va" else 2
+    if len(refs) < minimum:
+        return None
+    paths: list[Path] = []
+    for slug in refs:
+        path = _find_character_image(project_dir, slug)
+        if path is None:
+            return None
+        paths.append(path)
+    return paths
+
+
+def _render_one_clip_h3_ref2va(
+    project_dir: Path,
+    scene: Scene,
+    ref_slugs: list[str],
+    ref_paths: list[Path],
+    character_profiles: dict[str, str],
+    settings: Settings,
+    client: httpx.Client,
+    width: int,
+    height: int,
+    *,
+    landscape: bool = False,
+    hq: bool = False,
+) -> tuple[Path, int]:
+    """One MiniMax H3 Ref2VA clip: 00_refs portraits -> mp4 (no keyframe).
+
+    Mirrors :func:`_render_one_clip_h3` but the references are the cast
+    live-action portraits: each uploads into a ``ref_image_0/1/2`` slot
+    (``<Picture 1/2/3>`` in the prompt), so the render casts the characters
+    DIRECTLY from the portraits — multi-character combat scenes need no
+    keyframe and suffer no Qwen Edit face-fusion. Horizontal references are
+    center-cropped to vertical for 9:16 projects inside a temp dir (the
+    originals are never mutated); the mp4 carries the NATIVE stereo audio
+    track H3 generates with the video (extracted as foley by
+    :func:`_extract_clip_foley`).
+    """
+    base_url = settings.comfyui_url
+    client_id = uuid.uuid4().hex
+    seed = scene.seed
+    if seed is None:
+        seed = _new_seed()
+        scene.seed = seed
+    prompt = _ref2va_clip_prompt(scene, ref_slugs, character_profiles)
+    with TemporaryDirectory(prefix="studio_ref2va_") as tmp_dir:
+        upload_paths = [
+            _normalize_ref_aspect(path, landscape=landscape, dest_dir=Path(tmp_dir))
+            for path in ref_paths
+        ]
+        uploaded_refs = [upload_image(client, base_url, path) for path in upload_paths]
+        workflow = patch_minimax_h3_ref2va_workflow(
+            load_workflow(MINIMAX_H3_REF2VA_WORKFLOW),
+            ref_images=uploaded_refs,
+            prompt=prompt,
+            width=width,
+            height=height,
+            duration_sec=scene.duration_sec,
+            seed=seed,
+            hq=hq,
+        )
+        prompt_id = queue_prompt(client, base_url, workflow, client_id)
+        entry = wait_for_completion(client, base_url, prompt_id, client_id=client_id)
+        items = extract_output_items(entry)
+        if not items:
+            raise RuntimeError(
+                "ComfyUI returned no output for the MiniMax H3 Ref2VA prompt"
+            )
+        dest = project_dir / "02_clips" / scene_asset_filename(scene.scene_id, "mp4")
+        return download_view(client, base_url, items[0], dest), seed
+
+
 def _resolve_clip_size(
     manifest: ProjectManifest,
     width: int | None,
@@ -2859,12 +3179,18 @@ def render_clips(
     immediately after each clip.
 
     Video backend (``video_backend``): ``"auto"`` (default) renders through
-    MiniMax H3 FL2VA when ``minimax_h3_fl2va_api.json`` is installed — H3
-    generates the clip's NATIVE stereo audio track (extracted into the foley
-    slot, replacing the MMAudio pass) and supports I2V, Auto-FLF2V (``last_frame``)
-    and ``--hq`` from the single workflow; ``"wan"`` pins the Wan 2.2 routes;
-    an explicit ``"minimax_h3"`` without the JSON warns and falls back to Wan.
-    While the H3 route is active the Wan VACE/FLF2V routes are disabled.
+    MiniMax H3 — hybrid per-scene routing when ``minimax_h3_ref2va_api.json``
+    is installed: scenes with >= 2 ``character_refs`` whose cast portraits are
+    ALL on disk animate the ``00_refs`` portraits DIRECTLY through Ref2VA (no
+    keyframe, no Qwen Edit face-fusion), everything else keeps the FL2VA
+    keyframe route (``minimax_h3_fl2va_api.json``). H3 generates the clip's
+    NATIVE stereo audio track (extracted into the foley slot, replacing the
+    MMAudio pass) and supports I2V, Auto-FLF2V (``last_frame``) and ``--hq``;
+    ``"wan"`` pins the Wan 2.2 routes; ``"minimax_h3"`` forces the FL2VA
+    keyframe route; ``"minimax_h3_ref2va"`` forces direct portrait animation
+    (>= 1 reference, keyframe-free). An explicit H3 backend without its JSON
+    warns and falls back to the other routes. While an H3 route is active the
+    Wan VACE/FLF2V routes are disabled.
 
     Wan 2.2 I2V (keyframe -> clip via ``wan22_i2v_api.json``) is the safe
     DEFAULT route everywhere, ``v2v_mode`` projects included: the VACE depth
@@ -2883,10 +3209,10 @@ def render_clips(
     freely; this route only applies when the VACE route is not active.
     """
     settings = settings or get_settings()
-    if video_backend not in ("auto", "wan", "minimax_h3"):
+    if video_backend not in ("auto", "wan", "minimax_h3", "minimax_h3_ref2va"):
         raise ValueError(
             f"unknown video_backend {video_backend!r}: "
-            "expected 'auto', 'wan' or 'minimax_h3'"
+            "expected 'auto', 'wan', 'minimax_h3' or 'minimax_h3_ref2va'"
         )
     # Backend resolution: "auto" prefers MiniMax H3 when its workflow JSON is
     # installed; an explicit "minimax_h3" without the JSON warns and degrades
@@ -2900,10 +3226,23 @@ def render_clips(
             f"MiniMax H3 workflow not installed ({MINIMAX_H3_WORKFLOW}); "
             "falling back to the Wan 2.2 routes"
         )
+    ref2va_installed = minimax_h3_ref2va_workflow_path() is not None
+    if video_backend == "minimax_h3_ref2va" and not ref2va_installed:
+        warnings.warn(
+            f"MiniMax H3 Ref2VA workflow not installed "
+            f"({MINIMAX_H3_REF2VA_WORKFLOW}); falling back to the other backends"
+        )
     vace_route_available = (
         use_vace and manifest.v2v_mode and vace_workflow_path() is not None
     )
     route_h3 = h3_installed and video_backend != "wan" and not vace_route_available
+    # Ref2VA hybrid route: same guards as FL2VA (never on Wan/VACE runs), but
+    # per-scene eligibility is decided by the cast portraits on disk — see
+    # _ref2va_scene_refs. Scenes that earn it animate the 00_refs portraits
+    # directly (no keyframe); everything else keeps the FL2VA/keyframe routes.
+    route_ref2va = (
+        ref2va_installed and video_backend != "wan" and not vace_route_available
+    )
     selected = {
         candidate.scene_id
         for candidate in select_scenes(
@@ -2967,6 +3306,48 @@ def render_clips(
                     )
                 )
                 continue
+            if route_ref2va:
+                # MiniMax H3 Ref2VA: scenes whose character portraits are ALL
+                # on disk animate the cast DIRECTLY (1-3 <Picture N> slots) —
+                # no keyframe required and no Qwen Edit face-fusion for
+                # multi-character combat. Scenes without complete portraits
+                # fall through to the keyframe routes below.
+                ref_paths = _ref2va_scene_refs(
+                    project_dir, target, video_backend=video_backend
+                )
+                if ref_paths is not None:
+                    try:
+                        path, seed = _render_one_clip_h3_ref2va(
+                            project_dir,
+                            target,
+                            list(target.character_refs),
+                            ref_paths,
+                            manifest.character_profiles or {},
+                            settings,
+                            client,
+                            h3_width,
+                            h3_height,
+                            landscape=manifest.aspect_ratio == "16:9",
+                            hq=hq,
+                        )
+                    except _RENDER_ERRORS as exc:
+                        results.append(
+                            SceneRenderResult(target.scene_id, "failed", detail=str(exc))
+                        )
+                        continue
+                    _extract_clip_foley(project_dir, target, path)
+                    target.clip_status = "rendered"
+                    target.clip_path = f"02_clips/{path.name}"
+                    persist_manifest(project_dir, manifest)
+                    results.append(
+                        SceneRenderResult(
+                            target.scene_id,
+                            "rendered",
+                            path=path,
+                            detail=f"seed {seed} (minimax h3 ref2va)",
+                        )
+                    )
+                    continue
             if keyframe is None:
                 results.append(
                     SceneRenderResult(
