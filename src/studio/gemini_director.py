@@ -290,10 +290,12 @@ class GeminiVideoPlan(BaseModel):
     )
     color_atmosphere: str = Field(
         default="",
-        max_length=120,
         description=(
             "Optional global color-atmosphere clause appended to every "
-            "image_prompt (e.g. 'golden hour haze'). Empty = none."
+            "image_prompt (e.g. 'golden hour haze'). Empty = none. No "
+            "length cap: --style trailer asks for a full lighting/palette "
+            "sentence (130-220 chars are normal) and ProjectManifest."
+            "color_atmosphere is uncapped too."
         ),
     )
     scenes: list[GeminiPlannedScene] = Field(
@@ -752,7 +754,33 @@ def _is_transient(exc: BaseException) -> bool:
     return "INVALID_ARGUMENT" in str(exc).upper()
 
 
-def _parse_plan_response(response: Any) -> GeminiVideoPlan:
+def _save_failed_plan(raw: str, projects_dir: Path | None) -> Path | None:
+    """Best-effort dump of an unparseable Gemini plan reply.
+
+    Writes ``raw`` to ``<projects_dir>/_pending_prompts/last_failed_plan.json``
+    so the user can fix the JSON by hand and feed it back through
+    ``--plan-json`` / ``plan_json`` instead of repeating a multi-minute
+    video call. Returns the path, or ``None`` when the dump could not be
+    written — a dump failure NEVER masks the original validation error.
+    """
+    try:
+        base = (
+            projects_dir
+            if projects_dir is not None
+            else get_settings().projects_dir
+        )
+        pending_dir = base / "_pending_prompts"
+        pending_dir.mkdir(parents=True, exist_ok=True)
+        path = pending_dir / "last_failed_plan.json"
+        path.write_text(raw, encoding="utf-8")
+        return path
+    except Exception:  # noqa: BLE001 -- best-effort dump; the original error must win
+        return None
+
+
+def _parse_plan_response(
+    response: Any, *, projects_dir: Path | None = None
+) -> GeminiVideoPlan:
     """Validate the model's JSON reply into a :class:`GeminiVideoPlan`."""
     raw = getattr(response, "text", None) or ""
     if not raw.strip():
@@ -762,7 +790,14 @@ def _parse_plan_response(response: Any) -> GeminiVideoPlan:
     try:
         return GeminiVideoPlan.model_validate_json(raw)
     except ValidationError as exc:
-        raise GeminiDirectorError(f"Gemini plan failed validation: {exc}") from exc
+        msg = f"Gemini plan failed validation: {exc}"
+        saved = _save_failed_plan(raw, projects_dir)
+        if saved is not None:
+            msg += (
+                f" — raw reply saved to {saved}; fix it and load it with "
+                f"--plan-json / plan_json instead of repeating the call"
+            )
+        raise GeminiDirectorError(msg) from exc
 
 
 def _wait_until_active(client: Any, name: str) -> None:
@@ -785,7 +820,12 @@ def _wait_until_active(client: Any, name: str) -> None:
 
 
 def _generate_plan(
-    client: Any, *, model: str, contents: Any, config: Any
+    client: Any,
+    *,
+    model: str,
+    contents: Any,
+    config: Any,
+    projects_dir: Path | None = None,
 ) -> GeminiVideoPlan:
     """Call ``generate_content`` with transient-error retries (400/503/504)."""
     last_error: BaseException | None = None
@@ -800,7 +840,7 @@ def _generate_plan(
                 time.sleep(_RETRY_BACKOFF_SEC[attempt])
                 continue
             raise GeminiDirectorError(f"Gemini video analysis failed: {exc}") from exc
-        return _parse_plan_response(response)
+        return _parse_plan_response(response, projects_dir=projects_dir)
     raise GeminiDirectorError(  # pragma: no cover - loop always returns/raises
         f"Gemini video analysis failed after {_MAX_ATTEMPTS} attempts: {last_error}"
     )
@@ -1131,7 +1171,11 @@ def plan_from_video_gemini(
             types.Part.from_text(text=user_prompt),
         ]
         plan = _generate_plan(
-            client, model=settings.gemini_model, contents=contents, config=config
+            client,
+            model=settings.gemini_model,
+            contents=contents,
+            config=config,
+            projects_dir=settings.projects_dir,
         )
     else:
         path = Path(source).expanduser()
@@ -1150,7 +1194,11 @@ def plan_from_video_gemini(
             # Generation MUST run while the remote file still exists: the
             # delete below only happens afterwards.
             plan = _generate_plan(
-                client, model=settings.gemini_model, contents=contents, config=config
+                client,
+                model=settings.gemini_model,
+                contents=contents,
+                config=config,
+                projects_dir=settings.projects_dir,
             )
         finally:
             # Cleanup never masks the result (or the generation error).

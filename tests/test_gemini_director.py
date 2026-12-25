@@ -302,6 +302,25 @@ def test_scene_rejects_inverted_window() -> None:
         )
 
 
+def test_color_atmosphere_accepts_full_trailer_sentence() -> None:
+    """``--style trailer`` asks for a complete lighting/palette sentence in
+    ``TRAILER_STYLE_RULES`` and Gemini easily produces 130-220 characters,
+    so the plan field must not cap at 120: ``ProjectManifest
+    .color_atmosphere`` has no limit and the plan must align with it."""
+    atmosphere = (
+        "Warm amber dusk light rakes across the ruined rooftops while deep "
+        "teal shadows pool in the streets below, heavy grain and halation "
+        "on every frame."
+    )
+    assert 120 < len(atmosphere) <= 220
+    plan = _plan(color_atmosphere=atmosphere)
+    assert plan.color_atmosphere == atmosphere
+    # The Developer-API response schema must not cap it either, or Gemini
+    # would truncate the sentence before it ever reaches validation.
+    schema = _plan_json_schema()
+    assert "maxLength" not in json.dumps(schema["properties"]["color_atmosphere"])
+
+
 def test_system_prompt_pins_hard_rules_and_section_selection() -> None:
     for needle in (
         "65-88 seconds",
@@ -628,14 +647,54 @@ def test_plan_rejects_empty_response() -> None:
         )
 
 
-def test_plan_rejects_invalid_json_schema() -> None:
+def test_plan_rejects_invalid_json_schema(tmp_path: Path) -> None:
     client = _FakeClient([SimpleNamespace(text='{"not": "a plan"}')])
-    with pytest.raises(GeminiDirectorError, match="failed validation"):
+    with pytest.raises(GeminiDirectorError, match="failed validation") as excinfo:
         plan_from_video_gemini(
             "https://youtu.be/x",
-            settings=make_settings(gemini_api_key="k"),
+            settings=make_settings(gemini_api_key="k", projects_dir=tmp_path),
             client=client,
         )
+    # The failed reply is dumped for --plan-json recovery, and the error
+    # names the path (projects_dir comes from settings, not the repo CWD).
+    saved = tmp_path / "_pending_prompts" / "last_failed_plan.json"
+    assert saved.is_file()
+    assert saved.read_text(encoding="utf-8") == '{"not": "a plan"}'
+    assert str(saved) in str(excinfo.value)
+
+
+def test_parse_plan_response_dumps_failed_plan_and_mentions_path(
+    tmp_path: Path,
+) -> None:
+    """A validation failure must not throw a ~9-minute Gemini call away: the
+    raw reply is dumped to ``<projects_dir>/_pending_prompts/
+    last_failed_plan.json`` (folder created on demand) and the error names
+    the path so the user can fix it and reload with ``--plan-json`` /
+    ``plan_json`` instead of repeating the call."""
+    bad = '{"not": "a plan", "color_atmosphere": "' + "x" * 200 + '"}'
+    with pytest.raises(GeminiDirectorError) as excinfo:
+        gemini_director._parse_plan_response(
+            SimpleNamespace(text=bad), projects_dir=tmp_path
+        )
+    saved = tmp_path / "_pending_prompts" / "last_failed_plan.json"
+    assert saved.is_file()
+    assert saved.read_text(encoding="utf-8") == bad
+    assert str(saved) in str(excinfo.value)
+
+
+def test_parse_plan_response_survives_unwritable_dump_target(
+    tmp_path: Path,
+) -> None:
+    """The dump is best-effort: when it cannot be written (here the target
+    is a FILE, so mkdir fails) the original validation error still surfaces
+    unmasked, without a path mention."""
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory", encoding="utf-8")
+    with pytest.raises(GeminiDirectorError, match="failed validation") as excinfo:
+        gemini_director._parse_plan_response(
+            SimpleNamespace(text='{"not": "a plan"}'), projects_dir=blocker
+        )
+    assert "_pending_prompts" not in str(excinfo.value)
 
 
 # ---------------------------------------------------------------------------
