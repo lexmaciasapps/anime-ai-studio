@@ -36,6 +36,7 @@ from studio.gemini_director import (
     save_fallback_plan_prompt,
     timestamp_to_sec,
 )
+from studio.previs import build_previs
 from studio.refs import ensure_character_refs
 from studio.schemas import ProjectManifest, slug_from_idea, slugify_name
 from studio.v2v import (
@@ -561,6 +562,7 @@ def render_episode(
                     manifest.characters,
                     project_dir,
                     context=manifest.anime_series or manifest.title,
+                    character_contexts=manifest.character_series or None,
                 )
             )
         if manifest.characters and not v2v_frames_ready and stage in ("all", "images"):
@@ -767,6 +769,7 @@ def cast_episode(
                 targets,
                 project_dir,
                 context=manifest.anime_series or manifest.title,
+                character_contexts=manifest.character_series or None,
             )
         )
         from studio.vision import reconcile_character_profiles
@@ -791,6 +794,34 @@ def cast_episode(
         "project_id": manifest.project_id,
         "references": references,
         "casting": _asset_rows(results),
+    }
+
+
+@server.tool()
+def previs_episode(
+    project: str,
+    apply_prompts: bool = True,
+    force: bool = False,
+) -> dict:
+    """Build the FASE B 3D spatial pre-vis for a project (CPU-only, no GPU).
+
+    Blocks every scene in a 3D world BEFORE any frame is rendered: the local
+    LLM writes a staging plan (actor positions in world metres, props, camera
+    rig) validated by Pydantic and aligned to the manifest scene ids; a pure
+    NumPy pinhole engine rasterizes a depth map and a blocking diagram per
+    scene into ``00_previs/``; a self-contained Three.js viewer lands at
+    ``00_previs/viewer.html``; the asset paths are persisted on the manifest
+    and — when ``apply_prompts`` — a numeric ``Camera rig:`` clause is stamped
+    into every scene image_prompt (idempotently; the ``Color atmosphere:``
+    suffix always stays last). ``force`` re-renders existing assets. An
+    unrepairable LLM plan falls back to deterministic default shots: the
+    pre-vis never blocks the pipeline.
+    """
+    project_dir = _resolve_project_dir(project)
+    plan = build_previs(project_dir, apply_prompts=apply_prompts, force=force)
+    return {
+        "scene_ids": [shot.scene_id for shot in plan.scenes],
+        "viewer": str(project_dir / "00_previs" / "viewer.html"),
     }
 
 

@@ -354,6 +354,9 @@ DIRECTOR_SYSTEM_PROMPT = DIRECTOR_SYSTEM_PROMPT + CINEMATIC_CONTINUITY_RULES + "
   "character_profiles": {
     "snake_case_slug_of_each_character": "non-negotiable live-action physical description in ENGLISH (ethnicity, exact hair color/style, exact eye color, facial tattoos/marks with color, iconic wardrobe), 100% faithful to the anime canon"
   },
+  "character_series": {
+    "snake_case_slug": "canonical anime series title this character belongs to (e.g. 'Jujutsu Kaisen'); ONLY for crossover episodes whose characters come from different series - omit entirely for single-series reels"
+  },
   "locations": {
     "snake_case_location_id": "ENGLISH empty-environment description (setting, sky, lighting, ground, atmosphere) with ZERO people; 1-3 master locations the scenes anchor on via location_id"
   },
@@ -392,6 +395,12 @@ DIRECTOR_SYSTEM_PROMPT = DIRECTOR_SYSTEM_PROMPT + CINEMATIC_CONTINUITY_RULES + "
   resolves in a single held pose keeps it empty.
 - character_profiles is written BEFORE the scenes, one entry per character, and must
   stay consistent across the whole reel; every scene image_prompt repeats those traits.
+- CROSS-ANIME SUPPORT (character_series): for crossover episodes whose characters
+  come from DIFFERENT anime (e.g. "Gojo vs Saitama"), declare "character_series":
+  snake_case slug -> canonical series title for every character whose canon is NOT
+  the episode-global anime_series. Reference fetching and casting-sheet
+  reconciliation then judge each character against ITS OWN canon instead of one
+  global series. Optional: omit the field entirely for single-series reels.
 - character_refs slugs must come from "characters" (snake_case of the display name);
   when present, image_prompt refers to them as picture 1/picture 2/picture 3 in order.
 - narration_text is written in the requested reel language; for "ja" reels it is

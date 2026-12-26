@@ -34,6 +34,7 @@ from studio.gemini_director import (
     save_fallback_plan_prompt,
     timestamp_to_sec,
 )
+from studio.previs import build_previs
 from studio.refs import ensure_character_refs
 from studio.schemas import AssetStatus, ProjectManifest, slug_from_idea, slugify_name
 from studio.subtitles import render_subtitles
@@ -896,6 +897,7 @@ def refs(
         manifest.characters,
         project_dir,
         context=manifest.anime_series or manifest.title,
+        character_contexts=manifest.character_series or None,
     )
     failures = _print_results(
         "references", _result_rows(results, lambda r: r.name)
@@ -903,6 +905,32 @@ def refs(
     if failures:
         console.print(f"[red]{failures} reference(s) could not be fetched.[/red]")
         raise typer.Exit(code=1)
+
+
+@app.command()
+def previs(
+    project_dir: Annotated[
+        Path,
+        typer.Argument(exists=True, file_okay=False, help="Project directory (with manifest.json)."),
+    ],
+    apply_prompts: Annotated[
+        bool,
+        typer.Option(
+            "--apply-prompts/--no-apply-prompts",
+            help="Stamp the numeric Camera rig clause into every scene image_prompt.",
+        ),
+    ] = True,
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Re-render pre-vis assets even when they already exist."),
+    ] = False,
+) -> None:
+    """FASE B: build the 3D spatial pre-vis (depth + blocking PNGs, Three.js viewer, Camera rig prompts)."""
+    plan = build_previs(project_dir, apply_prompts=apply_prompts, force=force)
+    console.print(
+        f"[green]Pre-vis built:[/green] {len(plan.scenes)} shot(s) blocked in "
+        f"{project_dir / '00_previs'} (open viewer.html to review the staging)."
+    )
 
 
 @app.command()
@@ -1153,6 +1181,7 @@ def render(
                 manifest.characters,
                 project_dir,
                 context=manifest.anime_series or manifest.title,
+                character_contexts=manifest.character_series or None,
             )
             failures += _print_results(
                 "web-refs", _result_rows(web_ref_results, lambda r: r.name)

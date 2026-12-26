@@ -183,6 +183,24 @@ class Scene(BaseModel):
             "None when vision was skipped or disabled."
         ),
     )
+    previs_depth_path: str | None = Field(
+        default=None,
+        description=(
+            "FASE B pre-vis: project-relative path of the Z-buffer depth map for "
+            "this scene (e.g. '00_previs/scene_01_depth.png'), rendered by the "
+            "pure-NumPy pinhole engine. Optional input for depth-control "
+            "keyframe passes; None until the pre-vis is built."
+        ),
+    )
+    previs_blocking_path: str | None = Field(
+        default=None,
+        description=(
+            "FASE B pre-vis: project-relative path of the blocking diagram for "
+            "this scene (e.g. '00_previs/scene_01_blocking.png'): actors as "
+            "color-coded capsules with facing arrows and camera frustum. None "
+            "until the pre-vis is built."
+        ),
+    )
     shot_type: Literal[
         "face_portrait", "medium", "wide", "back_view", "silhouette",
         "macro_detail", "environment",
@@ -399,6 +417,20 @@ class ProjectManifest(BaseModel):
             "Optional: manifests without this field load unchanged."
         ),
     )
+    character_series: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Cross-anime support: slug -> canonical anime series title each "
+            "character belongs to (e.g. 'satoru_gojo' -> 'Jujutsu Kaisen', "
+            "'saitama' -> 'One-Punch Man'). Keys are slugified like "
+            "character_profiles; entries with an empty title are dropped. The "
+            "web-reference fetch and the casting-sheet reconciliation use the "
+            "per-character series instead of the global anime_series, so "
+            "crossover episodes (Gojo vs Saitama) resolve each character "
+            "against its own canon. Empty keeps the historical single-series "
+            "behavior (old manifests load unchanged)."
+        ),
+    )
     voice_instruct: str = Field(
         default=(
             "Deep, calm, authoritative male movie trailer narrator voice, "
@@ -563,6 +595,16 @@ class ProjectManifest(BaseModel):
             slug = slugify_name(key)
             if slug and description.strip():
                 normalized[slug] = description.strip()
+        return normalized
+
+    @field_validator("character_series")
+    @classmethod
+    def _normalize_character_series(cls, value: dict[str, str]) -> dict[str, str]:
+        normalized: dict[str, str] = {}
+        for key, series in value.items():
+            slug = slugify_name(key)
+            if slug and series.strip():
+                normalized[slug] = series.strip()
         return normalized
 
     @model_validator(mode="after")

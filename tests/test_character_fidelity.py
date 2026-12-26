@@ -824,7 +824,14 @@ def _patch_render_mocks(
         comfy, "default_client", lambda: SimpleNamespace(close=lambda: None)
     )
 
-    def fake_ensure(characters: Any, project: Any, *, client: Any = None, context: str = "") -> list:
+    def fake_ensure(
+        characters: Any,
+        project: Any,
+        *,
+        client: Any = None,
+        context: str = "",
+        character_contexts: Any = None,
+    ) -> list:
         calls.append(("ensure", list(characters), context))
         return []
 

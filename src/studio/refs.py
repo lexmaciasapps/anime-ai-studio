@@ -123,6 +123,7 @@ def ensure_character_refs(
     *,
     client: httpx.Client | None = None,
     context: str = "",
+    character_contexts: dict[str, str] | None = None,
 ) -> list[RefResult]:
     """Fetch missing references for ``characters`` into ``00_refs/``; never overwrite.
 
@@ -137,6 +138,12 @@ def ensure_character_refs(
     ambiguous names ("Kite") must never search alone when the series is
     known, and the AniList identity gate cross-checks candidate media titles
     against it. The Safebooru and Jikan steps ignore it.
+
+    ``character_contexts`` (cross-anime support) maps character slugs to their
+    canonical series title (``manifest.character_series``); when present it
+    OVERRIDES ``context`` per character, so a crossover episode ("Gojo vs
+    Saitama") resolves each character against its own canon instead of one
+    global series. Characters missing from the map fall back to ``context``.
     """
     refs_dir = ensure_refs_dir(project_dir)
     owns_client = client is None
@@ -144,7 +151,11 @@ def ensure_character_refs(
     results: list[RefResult] = []
     try:
         for name in characters:
-            results.append(_ensure_one(name, refs_dir, client, context=context))
+            slug = slugify_name(name)
+            per_character = (character_contexts or {}).get(slug, "")
+            results.append(
+                _ensure_one(name, refs_dir, client, context=per_character or context)
+            )
     finally:
         if owns_client:
             client.close()

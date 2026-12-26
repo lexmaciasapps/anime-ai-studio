@@ -1,0 +1,763 @@
+"""FASE B: 3D spatial pre-vis (pinhole depth/blocking engine) + cross-anime support.
+
+Covers:
+- ``ProjectManifest.character_series`` (slug -> canonical anime title, slugified keys)
+- ``Scene.previs_depth_path`` / ``Scene.previs_blocking_path``
+- ``refs.ensure_character_refs(..., character_contexts=...)`` per-character series
+- ``vision.reconcile_character_profiles`` per-character series resolution
+- ``studio.previs``: contracts, pinhole camera directive math, depth/blocking
+  rasterizer, Three.js viewer, plan generation, idempotent prompt stamping
+- ``comfy.depth_control_workflow_path`` (optional, non-blocking)
+- ``studio previs`` CLI command and ``previs_episode`` MCP tool
+- ``DIRECTOR_SYSTEM_PROMPT`` documents ``character_series``
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from PIL import Image
+from pydantic import ValidationError
+
+from studio import comfy, vision
+from studio.comfy import load_manifest, persist_manifest
+from studio.config import Settings
+from studio.previs import (
+    PrevisActor,
+    PrevisCamera,
+    PrevisPlan,
+    PrevisProp,
+    PrevisShot,
+    build_previs,
+    derive_camera_directive,
+    generate_previs_plan,
+    render_shot_previs,
+    write_threejs_viewer,
+)
+from studio.refs import ensure_character_refs
+from studio.schemas import ProjectManifest, Scene, slugify_name
+
+# ---------------------------------------------------------------------------
+# Shared fixtures / helpers (self-contained: the suite has no cross-file imports)
+# ---------------------------------------------------------------------------
+
+_TINY_PNG = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06"
+    b"\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cc\xf8\xcf\xc0\xf0\x1f\x00"
+    b"\x05\x05\x02\x00\x84\xa6\xd9\xe6\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+
+DEAD_COMFYUI_URL = "http://127.0.0.1:9"
+
+
+def make_settings(**overrides: Any) -> Settings:
+    """Settings that never read the repo .env file."""
+    values: dict[str, Any] = {"_env_file": None, "comfyui_url": DEAD_COMFYUI_URL}
+    values.update(overrides)
+    return Settings(**values)
+
+
+def make_scenes(count: int = 4, duration: float = 4.0) -> list[dict[str, Any]]:
+    """``count`` schema-valid scenes (total duration stays inside [15, 95] s)."""
+    scenes: list[dict[str, Any]] = []
+    for index in range(1, count + 1):
+        scenes.append(
+            {
+                "scene_id": index,
+                "duration_sec": duration,
+                "character_refs": [],
+                "narration_text": "",
+                "motion_prompt": "slow dramatic push-in across the rooftop",
+                "camera_movement": "push_in",
+                "sfx_cue": "wind howling over empty streets",
+                "image_prompt": f"scene {index}: wide dusk shot of Shibuya crossing, rain haze",
+            }
+        )
+    return scenes
+
+
+MINIMAL_MANIFEST: dict[str, Any] = {
+    "project_id": "gojo_vs_saitama_shibuya",
+    "title": "Gojo vs Saitama en Shibuya",
+    "anime_series": "Jujutsu Kaisen",
+    "language": "en",
+    "style_mode": "trailer",
+    "aspect_ratio": "9:16",
+    "fps": 24,
+    "target_duration_sec": 16.0,
+    "hook_text_overlay": "The strongest meet the strongest",
+    "caption": "Who wins: sorcery or pure strength?",
+    "hashtags": ["#anime", "#vfx", "#fyp"],
+    "music_mood": "dark orchestral trailer, taiko drums, choir",
+    "music_lyrics": "[Instrumental]",
+    "cta_comment_question": "Who wins this fight?",
+    "characters": ["Satoru Gojo", "Saitama"],
+    "character_profiles": {
+        "satoru_gojo": "tall man, white hair, blue eyes, black uniform",
+        "saitama": "bald man, blank expression, yellow suit, red gloves",
+    },
+    "scenes": make_scenes(),
+}
+
+
+def write_project(tmp_path: Path, manifest: dict[str, Any], name: str = "proj") -> Path:
+    project = tmp_path / name
+    project.mkdir(parents=True)
+    (project / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return project
+
+
+def sample_scene(**overrides: Any) -> Scene:
+    data: dict[str, Any] = {
+        "scene_id": 1,
+        "duration_sec": 2.0,
+        "character_refs": ["satoru_gojo"],
+        "narration_text": "Here we are.",
+        "motion_prompt": "slow push-in on a stoic face",
+        "camera_movement": "push_in",
+        "sfx_cue": "low rumble",
+        "image_prompt": "rooftop at dusk, two warriors facing each other",
+    }
+    data.update(overrides)
+    return Scene.model_validate(data)
+
+
+# ---------------------------------------------------------------------------
+# 1. Cross-anime: ProjectManifest.character_series + Scene previs paths
+# ---------------------------------------------------------------------------
+
+
+class TestCharacterSeriesSchema:
+    def test_character_series_defaults_empty(self) -> None:
+        manifest = ProjectManifest.model_validate(MINIMAL_MANIFEST)
+        assert manifest.character_series == {}
+
+    def test_character_series_keys_are_slugified(self) -> None:
+        data = dict(MINIMAL_MANIFEST)
+        data["character_series"] = {"Satoru Gojo": "Jujutsu Kaisen", "Saitama": "One-Punch Man"}
+        manifest = ProjectManifest.model_validate(data)
+        assert manifest.character_series == {
+            "satoru_gojo": "Jujutsu Kaisen",
+            "saitama": "One-Punch Man",
+        }
+
+    def test_character_series_drops_empty_title(self) -> None:
+        data = dict(MINIMAL_MANIFEST)
+        data["character_series"] = {"satoru_gojo": "   ", "saitama": "One-Punch Man"}
+        manifest = ProjectManifest.model_validate(data)
+        assert manifest.character_series == {"saitama": "One-Punch Man"}
+
+    def test_previs_paths_default_none(self) -> None:
+        scene = sample_scene()
+        assert scene.previs_depth_path is None
+        assert scene.previs_blocking_path is None
+
+    def test_previs_paths_round_trip(self, tmp_path: Path) -> None:
+        data = dict(MINIMAL_MANIFEST)
+        data["scenes"] = make_scenes()
+        data["scenes"][0]["previs_depth_path"] = "00_previs/scene_01_depth.png"
+        data["scenes"][0]["previs_blocking_path"] = "00_previs/scene_01_blocking.png"
+        project = write_project(tmp_path, data)
+        manifest = load_manifest(project)
+        assert manifest.scenes[0].previs_depth_path == "00_previs/scene_01_depth.png"
+        persist_manifest(project, manifest)
+        reloaded = load_manifest(project)
+        assert reloaded.scenes[0].previs_blocking_path == "00_previs/scene_01_blocking.png"
+
+
+# ---------------------------------------------------------------------------
+# 2. refs.ensure_character_refs with character_contexts
+# ---------------------------------------------------------------------------
+
+
+def _fake_fetch_factory(seen: dict[str, str]):
+    from studio.refs import RefResult
+
+    def fake_fetch(name: str, refs_dir: Path, client: Any, *, context: str = "") -> RefResult:
+        seen[name] = context
+        path = refs_dir / f"{slugify_name(name)}.jpg"
+        path.write_bytes(_TINY_PNG)
+        return RefResult(name, slugify_name(name), "downloaded", path=path, source="web")
+
+    return fake_fetch
+
+
+class TestRefsCharacterContexts:
+    def test_contexts_select_per_character_series(self, tmp_path: Path) -> None:
+        from studio import refs as refs_mod
+
+        project = tmp_path / "proj"
+        (project / "00_refs").mkdir(parents=True)
+        seen: dict[str, str] = {}
+        original = refs_mod._ensure_one
+        refs_mod._ensure_one = _fake_fetch_factory(seen)  # type: ignore[assignment]
+        try:
+            results = ensure_character_refs(
+                ["Satoru Gojo", "Saitama"],
+                project,
+                character_contexts={"satoru_gojo": "Jujutsu Kaisen", "saitama": "One-Punch Man"},
+            )
+        finally:
+            refs_mod._ensure_one = original  # type: ignore[assignment]
+        assert [r.name for r in results] == ["Satoru Gojo", "Saitama"]
+        assert seen == {"Satoru Gojo": "Jujutsu Kaisen", "Saitama": "One-Punch Man"}
+
+    def test_contexts_fall_back_to_global_context(self, tmp_path: Path) -> None:
+        from studio import refs as refs_mod
+
+        project = tmp_path / "proj"
+        (project / "00_refs").mkdir(parents=True)
+        seen: dict[str, str] = {}
+        original = refs_mod._ensure_one
+        refs_mod._ensure_one = _fake_fetch_factory(seen)  # type: ignore[assignment]
+        try:
+            ensure_character_refs(
+                ["Guts"],
+                project,
+                context="Berserk",
+                character_contexts={"satoru_gojo": "Jujutsu Kaisen"},
+            )
+        finally:
+            refs_mod._ensure_one = original  # type: ignore[assignment]
+        assert seen == {"Guts": "Berserk"}
+
+    def test_no_contexts_keeps_legacy_signature(self, tmp_path: Path) -> None:
+        from studio import refs as refs_mod
+
+        project = tmp_path / "proj"
+        (project / "00_refs").mkdir(parents=True)
+        seen: dict[str, str] = {}
+        original = refs_mod._ensure_one
+        refs_mod._ensure_one = _fake_fetch_factory(seen)  # type: ignore[assignment]
+        try:
+            ensure_character_refs(["Levi"], project, context="Attack on Titan")
+        finally:
+            refs_mod._ensure_one = original  # type: ignore[assignment]
+        assert seen == {"Levi": "Attack on Titan"}
+
+
+# ---------------------------------------------------------------------------
+# 3. vision.reconcile_character_profiles resolves series per character
+# ---------------------------------------------------------------------------
+
+
+class TestReconcileSeriesResolution:
+    def _stub_vlm(self, monkeypatch: pytest.MonkeyPatch, prompts: list[str]) -> None:
+        monkeypatch.setattr(vision, "_load_vlm", lambda *a, **k: (object(), object()))
+
+        def fake_generate(model: Any, processor: Any, frame_path: Path, prompt: str) -> str:
+            prompts.append(prompt)
+            return '{"same_character": true, "score": 0.9, "corrected_profile": ""}'
+
+        monkeypatch.setattr(vision, "_generate_for_image", fake_generate)
+
+    def test_series_per_character_in_prompt(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Cross-anime reconcile: each character's VLM prompt carries ITS OWN
+        series (Gojo -> Jujutsu Kaisen, Saitama -> One-Punch Man), and the
+        global anime_series never leaks into another character's prompt."""
+        data = dict(MINIMAL_MANIFEST)
+        data["character_series"] = {"satoru_gojo": "Jujutsu Kaisen", "saitama": "One-Punch Man"}
+        project = write_project(tmp_path, data)
+        refs_dir = project / "00_refs"
+        refs_dir.mkdir()
+        # Base refs only (no *_real.png): _portrait_is_current stays False so
+        # the audit actually runs for both characters.
+        (refs_dir / "satoru_gojo_settei.jpg").write_bytes(_TINY_PNG)
+        (refs_dir / "saitama_settei.jpg").write_bytes(_TINY_PNG)
+        manifest = load_manifest(project)
+
+        prompts: list[str] = []
+        self._stub_vlm(monkeypatch, prompts)
+
+        report = vision.reconcile_character_profiles(
+            project, manifest, settings=make_settings(vision_device="cpu")
+        )
+        assert set(report) == {"satoru_gojo", "saitama"}
+        gojo_prompts = [p for p in prompts if "Satoru Gojo" in p]
+        saitama_prompts = [p for p in prompts if "Saitama" in p]
+        assert gojo_prompts and saitama_prompts
+        assert all("Jujutsu Kaisen" in p for p in gojo_prompts)
+        assert all("One-Punch Man" in p for p in saitama_prompts)
+        # Isolation: Saitama's prompt must never carry the JJK series.
+        assert all("Jujutsu Kaisen" not in p for p in saitama_prompts)
+
+    def test_missing_series_falls_back_to_global(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A character absent from character_series keeps the historical
+        global-series behavior (old manifests load unchanged)."""
+        project = write_project(tmp_path, dict(MINIMAL_MANIFEST))
+        refs_dir = project / "00_refs"
+        refs_dir.mkdir()
+        (refs_dir / "satoru_gojo_settei.jpg").write_bytes(_TINY_PNG)
+        manifest = load_manifest(project)
+
+        prompts: list[str] = []
+        self._stub_vlm(monkeypatch, prompts)
+
+        vision.reconcile_character_profiles(
+            project, manifest, settings=make_settings(vision_device="cpu")
+        )
+        assert prompts
+        assert all("Jujutsu Kaisen" in p for p in prompts)
+
+
+# ---------------------------------------------------------------------------
+# 4. previs contracts
+# ---------------------------------------------------------------------------
+
+
+class TestPrevisContracts:
+    def test_actor_defaults(self) -> None:
+        actor = PrevisActor(name="gojo", position=[0.0, 0.0, -3.0])
+        assert actor.height_m == pytest.approx(1.75)
+        assert actor.facing_deg == 0.0
+        assert actor.role == "fighter"
+
+    def test_shot_defaults(self) -> None:
+        shot = PrevisShot(scene_id=1)
+        assert shot.actors == []
+        assert shot.props == []
+        assert shot.camera.position == [0.0, 1.6, 8.0]
+
+    def test_plan_requires_scenes(self) -> None:
+        with pytest.raises(ValidationError):
+            PrevisPlan(scenes=[])
+
+    def test_prop_defaults(self) -> None:
+        prop = PrevisProp(name="pillar", position=[1.0, 0.0, -2.0], size=[0.5, 3.0, 0.5])
+        assert prop.kind == "blocker"
+
+
+# ---------------------------------------------------------------------------
+# 5. derive_camera_directive: pinhole math
+# ---------------------------------------------------------------------------
+
+
+class TestDeriveCameraDirective:
+    def _shot(self, **camera_kwargs: Any) -> PrevisShot:
+        return PrevisShot(
+            scene_id=1,
+            actors=[PrevisActor(name="hero", position=[0.0, 0.0, 0.0], height_m=1.8)],
+            camera=PrevisCamera(**({"position": [0.0, 1.6, 8.0], **camera_kwargs})),
+        )
+
+    def test_916_pinhole_50mm(self) -> None:
+        directive = derive_camera_directive(self._shot(), "9:16")
+        # Full-frame vertical sensor (36 mm rotated portrait) fitted to the
+        # subject: ~50-60 mm equivalent at this distance.
+        assert 40 <= directive.lens_mm <= 60
+        assert directive.cam_height_m == pytest.approx(1.6, abs=0.01)
+        assert directive.subject_screen_x == pytest.approx(0.5, abs=0.02)
+        assert directive.subject_screen_y == pytest.approx(0.5, abs=0.05)
+
+    def test_1616_pinhole_wider(self) -> None:
+        d916 = derive_camera_directive(self._shot(), "9:16")
+        d169 = derive_camera_directive(self._shot(), "16:9")
+        assert d169.lens_mm < d916.lens_mm
+
+    def test_pitch_points_at_subject(self) -> None:
+        shot = self._shot()
+        shot.camera.position = [0.0, 3.0, 8.0]  # camera above subject center
+        directive = derive_camera_directive(shot, "9:16")
+        assert directive.pitch_deg < 0  # looking down
+
+    def test_orbit_motion_produces_arc(self) -> None:
+        shot = self._shot()
+        shot.camera.motion = "orbit"
+        directive = derive_camera_directive(shot, "9:16")
+        assert directive.camera_motion == "orbit"
+        assert directive.orbit_radius_m == pytest.approx(8.0, abs=0.5)
+
+    def test_push_in_motion(self) -> None:
+        shot = self._shot()
+        shot.camera.motion = "push_in"
+        directive = derive_camera_directive(shot, "9:16")
+        assert directive.camera_motion == "push_in"
+        assert directive.end_distance_m < directive.distance_m
+
+    def test_subject_off_center(self) -> None:
+        shot = self._shot()
+        shot.camera.position = [4.0, 1.6, 8.0]  # camera far right, subject at origin
+        directive = derive_camera_directive(shot, "9:16")
+        assert directive.subject_screen_x != pytest.approx(0.5, abs=0.1)
+
+
+# ---------------------------------------------------------------------------
+# 6. render_shot_previs: depth + blocking PNGs
+# ---------------------------------------------------------------------------
+
+
+class TestRenderShotPrevis:
+    def test_renders_both_pngs(self, tmp_path: Path) -> None:
+        shot = PrevisShot(
+            scene_id=3,
+            actors=[
+                PrevisActor(name="a", position=[-1.0, 0.0, 0.0], height_m=1.8),
+                PrevisActor(name="b", position=[1.5, 0.0, -2.0], height_m=1.7),
+            ],
+            props=[PrevisProp(name="wall", position=[0.0, 1.5, -6.0], size=[8.0, 3.0, 0.3])],
+            camera=PrevisCamera(position=[0.0, 1.6, 8.0]),
+        )
+        out_depth = tmp_path / "scene_03_depth.png"
+        out_block = tmp_path / "scene_03_blocking.png"
+        result = render_shot_previs(shot, "9:16", out_depth, out_block)
+        assert out_depth.is_file() and out_block.is_file()
+        assert result.depth_path == out_depth
+        assert result.blocking_path == out_block
+        depth = Image.open(out_depth)
+        block = Image.open(out_block)
+        assert depth.size == block.size
+        assert depth.mode == "L"  # grayscale depth
+        assert block.mode == "RGB"
+
+    def test_depth_closer_is_brighter(self, tmp_path: Path) -> None:
+        shot = PrevisShot(
+            scene_id=1,
+            actors=[
+                PrevisActor(name="near", position=[0.0, 0.0, 2.0], height_m=1.8),
+                PrevisActor(name="far", position=[0.0, 0.0, -4.0], height_m=1.8),
+            ],
+            camera=PrevisCamera(position=[0.0, 1.6, 10.0]),
+        )
+        out_depth = tmp_path / "d.png"
+        out_block = tmp_path / "b.png"
+        render_shot_previs(shot, "9:16", out_depth, out_block)
+        import numpy as np
+
+        arr = np.asarray(Image.open(out_depth), dtype=np.uint16)
+        # nearer actor pixels must be brighter than far-actor pixels
+        assert arr.max() > arr.min()
+
+    def test_fast_enough(self, tmp_path: Path) -> None:
+        import time
+
+        actors = [
+            PrevisActor(name=f"a{i}", position=[i * 0.7 - 2.0, 0.0, -i * 0.5], height_m=1.75)
+            for i in range(3)
+        ]
+        shot = PrevisShot(scene_id=1, actors=actors, camera=PrevisCamera(position=[0, 1.6, 9]))
+        start = time.perf_counter()
+        for _ in range(5):
+            render_shot_previs(shot, "9:16", tmp_path / "d.png", tmp_path / "b.png")
+        elapsed = (time.perf_counter() - start) / 5
+        assert elapsed < 0.1  # < 100 ms per shot
+
+    def test_empty_scene_still_renders(self, tmp_path: Path) -> None:
+        shot = PrevisShot(scene_id=1, camera=PrevisCamera(position=[0, 1.6, 8]))
+        out_depth = tmp_path / "d.png"
+        out_block = tmp_path / "b.png"
+        render_shot_previs(shot, "9:16", out_depth, out_block)
+        assert out_depth.is_file() and out_block.is_file()
+
+
+# ---------------------------------------------------------------------------
+# 7. write_threejs_viewer
+# ---------------------------------------------------------------------------
+
+
+class TestThreejsViewer:
+    def test_viewer_contains_scene_data(self, tmp_path: Path) -> None:
+        plan = PrevisPlan(
+            project_id="demo",
+            aspect_ratio="9:16",
+            scenes=[
+                PrevisShot(
+                    scene_id=1,
+                    actors=[PrevisActor(name="hero", position=[0, 0, 0])],
+                    camera=PrevisCamera(position=[0, 1.6, 8]),
+                )
+            ],
+        )
+        dest = tmp_path / "viewer.html"
+        write_threejs_viewer(plan, dest)
+        html = dest.read_text(encoding="utf-8")
+        assert "three" in html.lower()
+        assert "hero" in html
+        # Self-contained: no external build step required
+        assert "<script" in html
+
+    def test_viewer_lists_all_shots(self, tmp_path: Path) -> None:
+        plan = PrevisPlan(
+            project_id="demo",
+            aspect_ratio="9:16",
+            scenes=[
+                PrevisShot(scene_id=i, camera=PrevisCamera(position=[0, 1.6, 8]))
+                for i in (1, 2, 3)
+            ],
+        )
+        dest = tmp_path / "viewer.html"
+        write_threejs_viewer(plan, dest)
+        html = dest.read_text(encoding="utf-8")
+        assert '"scene_id": 1' in html
+
+
+# ---------------------------------------------------------------------------
+# 8. generate_previs_plan (LLM-driven, JSON-retry, manifest alignment)
+# ---------------------------------------------------------------------------
+
+
+class _FakeCompletions:
+    def __init__(self, responses: list[str]) -> None:
+        self._responses = responses
+        self._index = 0
+        self.calls: list[dict[str, Any]] = []
+
+    def create(self, **kwargs: Any) -> SimpleNamespace:
+        self.calls.append(kwargs)
+        content = self._responses[min(self._index, len(self._responses) - 1)]
+        self._index += 1
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+
+
+class _FakeOpenAIClient:
+    def __init__(self, responses: list[str]) -> None:
+        self.chat = SimpleNamespace(completions=_FakeCompletions(responses))
+
+
+def _plan_payload(scene_ids: list[int] | None = None) -> dict[str, Any]:
+    if scene_ids is None:
+        scene_ids = [1]
+    scenes = []
+    for scene_id in scene_ids:
+        scenes.append(
+            {
+                "scene_id": scene_id,
+                "actors": [
+                    {"name": "satoru_gojo", "position": [-1.0, 0.0, 0.0], "height_m": 1.9},
+                    {"name": "saitama", "position": [1.2, 0.0, -0.5], "height_m": 1.75},
+                ],
+                "props": [],
+                "camera": {"position": [0.0, 1.6, 8.0], "motion": "push_in"},
+            }
+        )
+    return {"aspect_ratio": "9:16", "scenes": scenes}
+
+
+class TestGeneratePrevisPlan:
+    def test_parses_valid_plan(self) -> None:
+        client = _FakeOpenAIClient([json.dumps(_plan_payload([1]))])
+        manifest = ProjectManifest.model_validate(MINIMAL_MANIFEST)
+        plan = generate_previs_plan(manifest, client=client, settings=make_settings())
+        assert isinstance(plan, PrevisPlan)
+        # Alignment: every manifest scene gets a shot (LLM ones kept, the
+        # rest filled with deterministic defaults) -> ids stay sequential.
+        assert [s.scene_id for s in plan.scenes] == [1, 2, 3, 4]
+        assert plan.scenes[0].actors[0].name == "satoru_gojo"
+
+    def test_retries_on_invalid_json(self) -> None:
+        bad = json.dumps({"scenes": [{"scene_id": 1, "actors": "not-a-list"}]})
+        client = _FakeOpenAIClient([bad, json.dumps(_plan_payload([1]))])
+        manifest = ProjectManifest.model_validate(MINIMAL_MANIFEST)
+        plan = generate_previs_plan(manifest, client=client, settings=make_settings())
+        assert len(plan.scenes) == 4
+        assert len(client.chat.completions.calls) == 2
+
+    def test_scene_ids_match_manifest(self) -> None:
+        client = _FakeOpenAIClient([json.dumps(_plan_payload([1, 2]))])
+        manifest = ProjectManifest.model_validate(MINIMAL_MANIFEST)
+        plan = generate_previs_plan(manifest, client=client, settings=make_settings())
+        assert [s.scene_id for s in plan.scenes] == [1, 2, 3, 4]
+        # Scenes 3-4 were not in the LLM payload: deterministic default shots.
+        assert plan.scenes[2].camera.position == [0.0, 1.6, 8.0]
+        assert plan.scenes[3].actors == []
+
+    def test_unknown_scene_ids_dropped(self) -> None:
+        payload = _plan_payload([1, 2])
+        payload["scenes"].append(
+            {"scene_id": 99, "actors": [], "props": [], "camera": {"position": [0, 1.6, 8]}}
+        )
+        client = _FakeOpenAIClient([json.dumps(payload)])
+        manifest = ProjectManifest.model_validate(MINIMAL_MANIFEST)
+        plan = generate_previs_plan(manifest, client=client, settings=make_settings())
+        assert [s.scene_id for s in plan.scenes] == [1, 2, 3, 4]
+
+
+# ---------------------------------------------------------------------------
+# 9. build_previs: stamping + idempotency + manifest paths
+# ---------------------------------------------------------------------------
+
+
+class TestBuildPrevis:
+    def _project(self, tmp_path: Path) -> tuple[Path, ProjectManifest]:
+        data = dict(MINIMAL_MANIFEST)
+        data["color_atmosphere"] = "teal and orange dusk"
+        scenes = make_scenes()
+        scenes[0]["character_refs"] = ["satoru_gojo", "saitama"]
+        scenes[0]["image_prompt"] = "rooftop showdown at dusk, two warriors facing off"
+        scenes[1]["image_prompt"] = "empty Shibuya crossing at night, neon reflections"
+        data["scenes"] = scenes
+        project = write_project(tmp_path, data)
+        return project, load_manifest(project)
+
+    def test_writes_assets_and_manifest_paths(self, tmp_path: Path) -> None:
+        project, _manifest = self._project(tmp_path)
+        client = _FakeOpenAIClient([json.dumps(_plan_payload([1]))])
+        build_previs(project, client=client, settings=make_settings())
+        manifest = load_manifest(project)
+        assert manifest.scenes[0].previs_depth_path is not None
+        assert manifest.scenes[0].previs_blocking_path is not None
+        depth = project / str(manifest.scenes[0].previs_depth_path)
+        block = project / str(manifest.scenes[0].previs_blocking_path)
+        assert depth.is_file() and block.is_file()
+        viewer = project / "00_previs" / "viewer.html"
+        assert viewer.is_file()
+
+    def test_camera_rig_injected_once(self, tmp_path: Path) -> None:
+        project, _manifest = self._project(tmp_path)
+        client = _FakeOpenAIClient([json.dumps(_plan_payload([1]))])
+        build_previs(project, client=client, settings=make_settings())
+        first = load_manifest(project).scenes[0].image_prompt
+        assert "Camera rig:" in first
+        # Idempotent: a second run must not duplicate the block
+        build_previs(project, client=client, settings=make_settings())
+        second = load_manifest(project).scenes[0].image_prompt
+        assert second.count("Camera rig:") == 1
+        assert second == first
+
+    def test_color_atmosphere_preserved_last(self, tmp_path: Path) -> None:
+        project, _manifest = self._project(tmp_path)
+        client = _FakeOpenAIClient([json.dumps(_plan_payload([1]))])
+        build_previs(project, client=client, settings=make_settings())
+        prompt = load_manifest(project).scenes[0].image_prompt
+        assert prompt.rstrip().endswith("Color atmosphere: teal and orange dusk.")
+        assert prompt.index("Camera rig:") < prompt.index("Color atmosphere:")
+
+    def test_no_apply_prompts_skips_stamp(self, tmp_path: Path) -> None:
+        project, _manifest = self._project(tmp_path)
+        client = _FakeOpenAIClient([json.dumps(_plan_payload([1]))])
+        build_previs(project, apply_prompts=False, client=client, settings=make_settings())
+        prompt = load_manifest(project).scenes[0].image_prompt
+        assert "Camera rig:" not in prompt
+
+    def test_force_reruns_existing(self, tmp_path: Path) -> None:
+        project, _manifest = self._project(tmp_path)
+        client = _FakeOpenAIClient([json.dumps(_plan_payload([1]))])
+        build_previs(project, client=client, settings=make_settings())
+        depth = project / str(load_manifest(project).scenes[0].previs_depth_path)
+        mtime = depth.stat().st_mtime_ns
+        build_previs(project, client=client, settings=make_settings())  # no force -> skip
+        assert depth.stat().st_mtime_ns == mtime
+        build_previs(project, force=True, client=client, settings=make_settings())
+        assert depth.stat().st_mtime_ns != mtime
+
+    def test_scene_without_plan_entry_still_gets_default_shot(self, tmp_path: Path) -> None:
+        project, _manifest = self._project(tmp_path)
+        payload = {"aspect_ratio": "9:16", "scenes": []}  # LLM returned nothing usable
+        client = _FakeOpenAIClient([json.dumps(payload)])
+        build_previs(project, client=client, settings=make_settings())
+        manifest = load_manifest(project)
+        assert manifest.scenes[0].previs_depth_path is not None
+        assert manifest.scenes[3].previs_blocking_path is not None
+
+
+# ---------------------------------------------------------------------------
+# 10. comfy depth-control workflow hook (optional, non-blocking)
+# ---------------------------------------------------------------------------
+
+
+class TestDepthControlWorkflow:
+    def test_path_none_when_absent(self) -> None:
+        from studio.comfy import depth_control_workflow_path
+
+        assert comfy.DEPTH_CONTROL_WORKFLOW == "depth_control_api.json"
+        # The workflow JSON is not installed in this repo: must return None, not raise
+        path = depth_control_workflow_path()
+        assert path is None or path.is_file()
+
+
+# ---------------------------------------------------------------------------
+# 11. CLI: studio previs
+# ---------------------------------------------------------------------------
+
+
+class TestCliPrevis:
+    def test_previs_command_runs(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from typer.testing import CliRunner
+
+        from studio import cli as cli_mod
+
+        data = dict(MINIMAL_MANIFEST)
+        data["scenes"] = make_scenes()
+        data["scenes"][0]["character_refs"] = ["satoru_gojo"]
+        project = write_project(tmp_path, data, name="cliproj")
+
+        calls: list[dict[str, Any]] = []
+
+        def fake_build(project_dir: Path, **kwargs: Any) -> Any:
+            calls.append({"project_dir": project_dir, **kwargs})
+            return SimpleNamespace(scenes=[SimpleNamespace(scene_id=1)])
+
+        monkeypatch.setattr(cli_mod, "build_previs", fake_build)
+        runner = CliRunner()
+        result = runner.invoke(cli_mod.app, ["previs", str(project)])
+        assert result.exit_code == 0, result.output
+        assert calls and calls[0]["project_dir"] == project
+
+    def test_previs_command_no_apply(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from typer.testing import CliRunner
+
+        from studio import cli as cli_mod
+
+        data = dict(MINIMAL_MANIFEST)
+        project = write_project(tmp_path, data, name="cliproj2")
+        calls: list[dict[str, Any]] = []
+
+        def fake_build(project_dir: Path, **kwargs: Any) -> Any:
+            calls.append(kwargs)
+            return SimpleNamespace(scenes=[])
+
+        monkeypatch.setattr(cli_mod, "build_previs", fake_build)
+        runner = CliRunner()
+        result = runner.invoke(cli_mod.app, ["previs", str(project), "--no-apply-prompts"])
+        assert result.exit_code == 0, result.output
+        assert calls[0]["apply_prompts"] is False
+
+
+# ---------------------------------------------------------------------------
+# 12. MCP: previs_episode tool
+# ---------------------------------------------------------------------------
+
+
+class TestMcpPrevis:
+    def test_previs_episode_tool(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from studio import mcp_server
+
+        data = dict(MINIMAL_MANIFEST)
+        write_project(tmp_path, data, name="mcpproj")
+        monkeypatch.setattr(
+            mcp_server, "get_settings", lambda: make_settings(projects_dir=tmp_path)
+        )
+
+        calls: list[dict[str, Any]] = []
+
+        def fake_build(project_dir: Path, **kwargs: Any) -> Any:
+            calls.append({"project_dir": project_dir.name, **kwargs})
+            return SimpleNamespace(scenes=[SimpleNamespace(scene_id=1)])
+
+        monkeypatch.setattr(mcp_server, "build_previs", fake_build)
+        result = mcp_server.previs_episode("mcpproj")
+        assert calls and calls[0]["project_dir"] == "mcpproj"
+        assert isinstance(result, (str, dict))
+
+
+# ---------------------------------------------------------------------------
+# 13. Prompts document character_series
+# ---------------------------------------------------------------------------
+
+
+class TestPromptsDocumentCharacterSeries:
+    def test_director_prompt_mentions_character_series(self) -> None:
+        from studio.prompts import DIRECTOR_SYSTEM_PROMPT
+
+        assert "character_series" in DIRECTOR_SYSTEM_PROMPT

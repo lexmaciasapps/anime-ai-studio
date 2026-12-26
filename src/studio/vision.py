@@ -1041,7 +1041,7 @@ def reconcile_character_profiles(
         targets.append((slug, name, manifest.character_profiles.get(slug, ""), refs))
     if not targets:
         return {}
-    series = manifest.anime_series or manifest.title
+    global_series = manifest.anime_series or manifest.title
 
     uses_cuda = settings.vision_device.startswith("cuda")
     if uses_cuda:
@@ -1055,6 +1055,10 @@ def reconcile_character_profiles(
     changed = False
     try:
         for slug, name, profile, refs in targets:
+            # Cross-anime: a character listed in manifest.character_series is
+            # judged against ITS OWN canon, not the episode-global series
+            # (Gojo vs Saitama must never compare Saitama against JJK media).
+            series = manifest.character_series.get(slug) or global_series
             observed: list[str] = []
             discrepancy = False
             corrected = ""

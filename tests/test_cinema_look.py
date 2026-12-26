@@ -1045,7 +1045,7 @@ def test_render_cli_web_refs_default_on_and_no_web_refs_opt_out(
     web_ref_calls: list[Any] = []
     image_calls: list[Any] = []
 
-    def fake_ensure_refs(characters, project, context=None):
+    def fake_ensure_refs(characters, project, context=None, character_contexts=None):
         web_ref_calls.append((list(characters), project, context))
         return []
 
@@ -1279,7 +1279,7 @@ def test_render_cli_web_refs_runs_before_casting(
     )
     calls: list[tuple] = []
 
-    def fake_ensure(characters, project, *, client=None, context=""):
+    def fake_ensure(characters, project, *, client=None, context="", character_contexts=None):
         calls.append(("ensure", list(characters), context))
         return []
 
@@ -1346,7 +1346,7 @@ def test_mcp_render_episode_web_refs_runs_before_casting(
     )
     calls: list[tuple] = []
 
-    def fake_ensure(characters, project_dir, *, client=None, context=""):
+    def fake_ensure(characters, project_dir, *, client=None, context="", character_contexts=None):
         calls.append(("ensure", list(characters), context))
         return []
 

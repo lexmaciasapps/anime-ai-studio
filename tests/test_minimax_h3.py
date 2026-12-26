@@ -904,7 +904,13 @@ def test_refs_cli_uses_the_series_context_when_available(
     (project / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
     captured: dict[str, str] = {}
 
-    def fake_ensure(characters: Any, project_dir: Any, *, context: str = "") -> list:
+    def fake_ensure(
+        characters: Any,
+        project_dir: Any,
+        *,
+        context: str = "",
+        character_contexts: Any = None,
+    ) -> list:
         captured["context"] = context
         return []
 
@@ -921,7 +927,13 @@ def test_refs_cli_falls_back_to_the_title_context(
     (project / "manifest.json").write_text(json.dumps(make_manifest()), encoding="utf-8")
     captured: dict[str, str] = {}
 
-    def fake_ensure(characters: Any, project_dir: Any, *, context: str = "") -> list:
+    def fake_ensure(
+        characters: Any,
+        project_dir: Any,
+        *,
+        context: str = "",
+        character_contexts: Any = None,
+    ) -> list:
         captured["context"] = context
         return []
 
@@ -944,7 +956,9 @@ def test_mcp_render_episode_uses_the_series_context_for_refs(
     (project / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
     captured: dict[str, str] = {}
 
-    def fake_ensure(characters: Any, *args: Any, context: str = "") -> list:
+    def fake_ensure(
+        characters: Any, *args: Any, context: str = "", character_contexts: Any = None
+    ) -> list:
         captured["context"] = context
         return []
 
@@ -1036,7 +1050,9 @@ def test_mcp_cast_episode_uses_the_series_context_for_refs(
     (project / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
     captured: dict[str, str] = {}
 
-    def fake_ensure(characters: Any, *args: Any, context: str = "") -> list:
+    def fake_ensure(
+        characters: Any, *args: Any, context: str = "", character_contexts: Any = None
+    ) -> list:
         captured["context"] = context
         return []
 

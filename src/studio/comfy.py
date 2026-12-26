@@ -65,6 +65,11 @@ MINIMAX_H3_WORKFLOW = "minimax_h3_fl2va_api.json"
 #: stereo audio track: multi-character scenes animate the cast portraits
 #: directly, no keyframe and no Qwen Edit face-fusion in between).
 MINIMAX_H3_REF2VA_WORKFLOW = "minimax_h3_ref2va_api.json"
+#: FASE B pre-vis: OPTIONAL depth-control workflow that consumes the NumPy
+#: Z-buffer depth maps (00_previs/scene_XX_depth.png) as a ControlNet-style
+#: spatial condition. NEVER mandatory: when the JSON is not installed the
+#: keyframe render proceeds on the numeric Camera rig directives alone.
+DEPTH_CONTROL_WORKFLOW = "depth_control_api.json"
 
 # Z-Image-Turbo native keyframe resolution (the spec pins environment shots to it).
 Z_IMAGE_WIDTH = 720
@@ -292,6 +297,17 @@ def minimax_h3_workflow_path() -> Path | None:
 def minimax_h3_ref2va_workflow_path() -> Path | None:
     """Path to the MiniMax H3 Ref2VA workflow JSON, or None when not installed."""
     path = _workflow_dir() / MINIMAX_H3_REF2VA_WORKFLOW
+    return path if path.is_file() else None
+
+
+def depth_control_workflow_path() -> Path | None:
+    """Path to the optional FASE B depth-control workflow JSON, or None.
+
+    The pre-vis depth maps are useful without this workflow (the numeric
+    Camera rig directives are stamped into every image prompt either way),
+    so a missing file is never an error: callers simply skip the depth pass.
+    """
+    path = _workflow_dir() / DEPTH_CONTROL_WORKFLOW
     return path if path.is_file() else None
 
 
