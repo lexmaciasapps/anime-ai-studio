@@ -1243,6 +1243,24 @@ def render(
                         character_profiles=manifest.character_profiles,
                     )
                     failures += _print_results("casting", _result_rows(cast_results, lambda r: r.name))
+        # FASE A Continuity Engine: render the empty environment anchor plates
+        # (00_refs/env_<slug>.png) BEFORE the keyframes, so every shot living
+        # in a master location grounds its sky/lighting/palette on the same
+        # zero-people plate. Sibling of the casting preflight (outside the
+        # v2v_frames_ready branch): plates are a manifest-level continuity
+        # concern, and the env_ prefix never contaminates character casting.
+        if manifest.locations and stage in ("all", "images"):
+            console.print("Rendering environment anchor plates (Continuity Engine) ...")
+            env_results = comfy.render_environments(
+                project_dir,
+                manifest,
+                settings=settings,
+                client=client,
+                force=force,
+            )
+            failures += _print_results(
+                "environments", _result_rows(env_results, lambda r: r.name)
+            )
         if stage in ("all", "images"):
             console.print("Rendering keyframes (stage: images) ...")
             image_results = comfy.render_images(
@@ -1340,6 +1358,31 @@ def render(
                         f"[green]Supervisor ({sup_backend}): all keyframes "
                         "match.[/green]"
                     )
+        # FASE A Continuity Engine: on the clips stage, top up ONLY the plates
+        # genuinely missing (force=False — approved anchors are never
+        # re-rendered). An "all" run already rendered them in the images
+        # preflight, so this is a no-op there.
+        if manifest.locations and stage == "clips":
+            missing_plates = [
+                loc_id
+                for loc_id in manifest.locations
+                if comfy._find_environment_image(project_dir, loc_id) is None
+            ]
+            if missing_plates:
+                console.print(
+                    "Topping up missing environment anchor plates "
+                    "(Continuity Engine) ..."
+                )
+                env_results = comfy.render_environments(
+                    project_dir,
+                    manifest,
+                    settings=settings,
+                    client=client,
+                    force=False,
+                )
+                failures += _print_results(
+                    "environments", _result_rows(env_results, lambda r: r.name)
+                )
         if stage in ("all", "clips"):
             console.print(f"Rendering clips (stage: clips, backend: {backend}) ...")
             clip_results = comfy.render_clips(

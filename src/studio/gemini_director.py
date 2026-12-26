@@ -39,6 +39,7 @@ from studio.schemas import (
     DEFAULT_NEGATIVE_PROMPT,
     CameraMovement,
     ProjectManifest,
+    ScreenDirection,
     slugify_name,
 )
 from studio.styles import load_style_bible, style_bible_prompt_block
@@ -212,6 +213,43 @@ class GeminiPlannedScene(BaseModel):
             "shot. 0 keeps the shot fully visible from frame one."
         ),
     )
+    location_id: str | None = Field(
+        default=None,
+        description=(
+            "Continuity Engine: id of the master location this shot lives in "
+            "(a key of the plan's `locations` registry). Grounds the shot on "
+            "the same empty environment plate across consecutive cuts. None "
+            "when the shot has no fixed location."
+        ),
+    )
+    screen_direction: ScreenDirection | None = Field(
+        default=None,
+        description=(
+            "Continuity Engine: 180-degree axis this shot crosses "
+            "(left_to_right / right_to_left / toward_camera / "
+            "away_from_camera / top_down / static). Keeps consecutive shots "
+            "from flipping screen direction. None = direction-free."
+        ),
+    )
+    damage_state: str = Field(
+        default="",
+        description=(
+            "Continuity Engine: cumulative wardrobe/wound state at this point "
+            "of the reel (e.g. 'blood streak on the left cheek'). Carried "
+            "forward so damage never resets between cuts. Empty = pristine."
+        ),
+    )
+    continue_from_scene: int | None = Field(
+        default=None,
+        description=(
+            "Continuity Engine: 1-based index of the shot this one directly "
+            "continues. The renderer resolves that shot's last frame as an "
+            "extra reference for exact lighting/wardrobe/damage continuity. "
+            "Must be a BACKWARD reference (lower than this shot's index); "
+            "self/forward/out-of-range references are sanitized to None by "
+            "plan_to_manifest (this LLM-facing boundary stays lenient)."
+        ),
+    )
 
     @model_validator(mode="after")
     def _validate_window(self) -> GeminiPlannedScene:
@@ -248,6 +286,34 @@ class GeminiCharacterProfile(BaseModel):
     )
 
 
+class GeminiLocation(BaseModel):
+    """One master location of the reel (Continuity Engine).
+
+    A structured object: ``location_id`` is the stable slug scenes reference
+    via ``location_id``, ``description`` is the English EMPTY-environment
+    prompt the renderer turns into a zero-people location plate
+    (``00_refs/env_<slug>.png``) that grounds sky/lighting/palette across
+    consecutive cuts.
+    """
+
+    location_id: str = Field(
+        min_length=1,
+        description=(
+            "Stable identifier for the location (slugified downstream, e.g. "
+            "'Dojo Hall' -> 'dojo_hall'). Scenes reference it via their "
+            "location_id field."
+        ),
+    )
+    description: str = Field(
+        min_length=10,
+        description=(
+            "English EMPTY-environment description (setting, sky, lighting, "
+            "ground, atmosphere) — ZERO people/characters. Used verbatim as "
+            "the environment anchor plate prompt."
+        ),
+    )
+
+
 class GeminiVideoPlan(BaseModel):
     """The full creative plan Gemini returns for one source video."""
 
@@ -279,6 +345,15 @@ class GeminiVideoPlan(BaseModel):
             "One structured casting sheet per character (name, gender, "
             "age_appearance, profile). A plan listing characters MUST ship "
             "one profile per name."
+        ),
+    )
+    locations: list[GeminiLocation] = Field(
+        default_factory=list,
+        description=(
+            "Continuity Engine: 1-3 master locations of the reel. Each becomes "
+            "an empty environment plate (zero people) that consecutive scenes "
+            "in the same location ground their sky/lighting/palette on. Empty "
+            "list = no location anchoring (historical behavior)."
         ),
     )
     grade_preset: Literal["none", "amber_epic", "cold_noir"] = Field(
@@ -604,6 +679,33 @@ object.
   ruins, broken roofs, storms or battlefield smoke that the source does not
   contain. The 35mm aesthetic lives in lighting/grain/motion, NEVER in the
   location.
+
+# CONTINUITY ENGINE (LOCATIONS, 180° AXIS, VISUAL CHAINING)
+- Declare 1-3 MASTER LOCATIONS in `locations`: each is `{location_id,
+  description}` where `description` is an English EMPTY-environment prompt
+  (setting, sky, lighting, ground, atmosphere) with ZERO people — the
+  renderer turns it into an empty location plate that consecutive shots in
+  the same place ground their sky/lighting/palette on. Keep the list short
+  and canonical (e.g. "dojo_hall", "ruined_street", "forest_clearing").
+- Every shot that lives in one of those places sets `location_id` to that
+  location's id; shots with no fixed location leave it null.
+- `screen_direction` records the 180° axis each shot crosses
+  (left_to_right / right_to_left / toward_camera / away_from_camera /
+  top_down / static). Consecutive shots of the same action MUST keep the
+  axis coherent — never flip a character's screen direction between adjacent
+  shots without an intentional camera move.
+- `damage_state` is the CUMULATIVE wardrobe/wound state at that point of the
+  reel (e.g. "blood streak on the left cheek, torn cloak"): once damage
+  appears it is carried forward and never resets between cuts.
+- `continue_from_scene` marks a shot that DIRECTLY continues the previous
+  one (same fight beat, same location, continuous action): set it to the
+  1-based index of that shot. It must be a BACKWARD reference (lower than
+  the shot's own index); the renderer chains the previous shot's last frame
+  as an extra reference so lighting/wardrobe/damage continue exactly.
+- Fluid combat shots run 4.0-5.5 s and may carry timed internal beats in
+  `motion_prompt` (e.g. "0.0-2.0s he draws and steps in; 2.0-4.5s the blade
+  crosses, sparks fly and he rolls back"), so one continuous shot replaces
+  several choppy cuts.
 
 # MANIFEST FIELDS (STUDIO CONTRACT)
 - image_prompt and motion_prompt are ALWAYS in English.
@@ -1403,6 +1505,19 @@ def plan_to_manifest(
                 "shot_type": scene.shot_type,
                 "has_clear_face": scene.has_clear_face,
                 "crop_anchor": scene.crop_anchor,
+                # FASE A Continuity Engine: location anchor, 180° axis,
+                # cumulative damage and direct-continuation reference. The
+                # manifest Scene validator slugifies location_id; here we only
+                # sanitize continue_from_scene into a strict backward ref.
+                "location_id": scene.location_id,
+                "screen_direction": scene.screen_direction,
+                "damage_state": scene.damage_state,
+                "continue_from_scene": (
+                    scene.continue_from_scene
+                    if scene.continue_from_scene is not None
+                    and 1 <= scene.continue_from_scene < index
+                    else None
+                ),
             }
         )
     # Same total-duration absorption as the local Director finalizer: the
@@ -1439,6 +1554,15 @@ def plan_to_manifest(
         "character_profiles": {
             slugify_name(p.name): f"{p.age_appearance} ({p.gender}). {p.profile}"
             for p in plan.character_profiles
+        },
+        # FASE A Continuity Engine: the plan's master locations become the
+        # manifest location registry (slug -> empty-environment description).
+        # Keys are slugified here; the ProjectManifest validator drops any
+        # empty-slug key defensively.
+        "locations": {
+            slugify_name(loc.location_id): loc.description
+            for loc in plan.locations
+            if slugify_name(loc.location_id)
         },
         # Live-Action Actor-First default (False): keyframes route through the
         # classic Qwen Edit character path with the cast portraits. True is

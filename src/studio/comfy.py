@@ -2075,6 +2075,194 @@ V2V_SAFE_NEGATIVE = (
     "panels, oversized eyes, doll face, subtitles, watermark, text"
 )
 
+# FASE A Continuity Engine: the empty location plate prompt (zero people,
+# consistent sky/ground/atmosphere) and its negative — the v2v safe negative
+# plus every people blocker, so a stray figure on the plate can never leak
+# into the keyframes and clips grounded on it.
+ENVIRONMENT_ANCHOR_PROMPT = (
+    "Ultra-photorealistic 35mm cinema empty location plate, completely "
+    "uninhabited setting with zero people and zero characters, consistent "
+    "sky, lighting, ground and atmosphere: {description}"
+)
+ENV_SAFE_NEGATIVE = (
+    V2V_SAFE_NEGATIVE + ", person, human, character, crowd, portrait, silhouette"
+)
+
+
+def _find_environment_image(project_dir: Path, location_id: str | None) -> Path | None:
+    """The ``00_refs/env_<slug>.png`` (or ``.jpg``) plate for a location, or None.
+
+    Casting safety: the ``env_`` prefix can never collide with a character
+    pattern — ``_find_character_image``/``refs.find_character_refs`` probe
+    exact ``<slug>_settei``/``<slug>_1..3``/``<slug>_real``/``<slug>`` names
+    and ``supervisor._ref_portraits`` globs ``*_real.*`` only.
+    """
+    if not location_id:
+        return None
+    refs_dir = project_dir / "00_refs"
+    if not refs_dir.is_dir():
+        return None
+    for suffix in (".png", ".jpg"):
+        candidate = refs_dir / f"env_{slugify_name(location_id)}{suffix}"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def render_environments(
+    project_dir: Path,
+    manifest: ProjectManifest,
+    *,
+    settings: Settings | None = None,
+    client: httpx.Client | None = None,
+    force: bool = False,
+) -> list[CastResult]:
+    """Render one empty Z-Image-Turbo location plate per manifest location.
+
+    FASE A Continuity Engine: each ``(location_id, description)`` entry of
+    ``manifest.locations`` becomes ``00_refs/env_<slug>.png`` — a completely
+    uninhabited 35mm plate (``ENVIRONMENT_ANCHOR_PROMPT`` +
+    ``ENV_SAFE_NEGATIVE``) at the project aspect (720x1280 / 1280x720) that
+    keyframes and clips ground their sky/lighting/palette on. Existing plates
+    are skipped unless ``force``. Cast portraits (``*_real.png``) are NEVER
+    touched, and the ``env_`` prefix is invisible to
+    ``refs.find_character_refs`` / ``supervisor._ref_portraits``.
+    """
+    settings = settings or get_settings()
+    base_url = settings.comfyui_url
+    owns_client = client is None
+    client = client or default_client()
+    landscape = manifest.aspect_ratio == "16:9"
+    width = Z_IMAGE_LANDSCAPE_WIDTH if landscape else Z_IMAGE_WIDTH
+    height = Z_IMAGE_LANDSCAPE_HEIGHT if landscape else Z_IMAGE_HEIGHT
+    results: list[CastResult] = []
+    try:
+        for loc_id, description in manifest.locations.items():
+            if not loc_id or not description.strip():
+                continue
+            dest = project_dir / "00_refs" / f"env_{slugify_name(loc_id)}.png"
+            if dest.is_file() and not force:
+                results.append(
+                    CastResult(
+                        loc_id,
+                        "skipped",
+                        path=dest,
+                        detail="environment anchor exists",
+                    )
+                )
+                continue
+            try:
+                client_id = uuid.uuid4().hex
+                prompt = ENVIRONMENT_ANCHOR_PROMPT.format(
+                    description=description.strip()
+                )
+                atmosphere = (manifest.color_atmosphere or "").strip()
+                if atmosphere:
+                    prompt = f"{prompt} Color atmosphere: {atmosphere}."
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                workflow = patch_z_image_workflow(
+                    load_workflow(Z_IMAGE_WORKFLOW),
+                    prompt=prompt,
+                    negative_prompt=ENV_SAFE_NEGATIVE,
+                    width=width,
+                    height=height,
+                    seed=_new_seed(),
+                )
+                prompt_id = queue_prompt(client, base_url, workflow, client_id)
+                entry = wait_for_completion(
+                    client, base_url, prompt_id, client_id=client_id
+                )
+                items = extract_output_items(entry)
+                if not items:
+                    raise RuntimeError(
+                        "ComfyUI returned no output for the environment plate"
+                    )
+                download_view(client, base_url, items[0], dest)
+            except _RENDER_ERRORS as exc:
+                results.append(CastResult(loc_id, "failed", detail=str(exc)))
+                continue
+            results.append(
+                CastResult(
+                    loc_id,
+                    "rendered",
+                    path=dest,
+                    detail="environment anchor plate (Z-Image-Turbo)",
+                )
+            )
+    finally:
+        if owns_client:
+            client.close()
+    return results
+
+
+def _extract_last_frame(clip_path: Path, dest: Path) -> Path | None:
+    """Write the last frame of ``clip_path`` to ``dest`` via ffmpeg, or None.
+
+    FASE A visual chaining: ``-sseof -0.15`` seeks 0.15s before the end so
+    the grabbed frame IS the clip's final frame (the exact pose/lighting the
+    next scene must continue from). Fail-soft: a missing clip, a broken
+    ffmpeg or an empty output all return None — the caller falls back to the
+    previous keyframe instead of failing the render.
+    """
+    if not clip_path.is_file():
+        return None
+    try:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-sseof",
+                "-0.15",
+                "-i",
+                str(clip_path),
+                "-frames:v",
+                "1",
+                str(dest),
+            ],
+            check=True,
+            capture_output=True,
+        )
+    except (subprocess.CalledProcessError, OSError):
+        return None
+    if not dest.is_file() or dest.stat().st_size == 0:
+        return None
+    return dest
+
+
+def _resolve_continuity_frame(
+    project_dir: Path,
+    manifest: ProjectManifest,
+    scene: Scene,
+    *,
+    temp_dir: Path,
+) -> Path | None:
+    """The previous shot's final frame (or keyframe), or None.
+
+    Priority 1: the previous scene's rendered clip — its LAST frame is
+    extracted into ``temp_dir`` (``cont_<prev>.png``) so the chain continues
+    from the exact animated end-state. Priority 2: the previous scene's
+    keyframe (already on disk). None when the scene has no backward
+    ``continue_from_scene`` reference, the reference is defensive-invalid
+    (self/forward/unknown), or the previous scene has neither asset on disk.
+    """
+    if scene.continue_from_scene is None or scene.continue_from_scene >= scene.scene_id:
+        return None
+    prev = next(
+        (s for s in manifest.scenes if s.scene_id == scene.continue_from_scene), None
+    )
+    if prev is None:
+        return None
+    if prev.clip_path:
+        clip = project_dir / prev.clip_path
+        frame = _extract_last_frame(clip, temp_dir / f"cont_{prev.scene_id:02d}.png")
+        if frame is not None:
+            return frame
+    if prev.image_path:
+        image = project_dir / prev.image_path
+        if image.is_file():
+            return image
+    return None
+
 
 def _v2v_keyframe_prompt(
     landscape: bool,
@@ -2195,6 +2383,7 @@ def _render_one_image(
     use_refs: bool = True,
     character_profiles: dict[str, str] | None = None,
     qa_note: str = "",
+    manifest: ProjectManifest | None = None,
 ) -> tuple[Path, int]:
     base_url = settings.comfyui_url
     client_id = uuid.uuid4().hex
@@ -2291,6 +2480,40 @@ def _render_one_image(
         prompt = scene.image_prompt
         if qa_note.strip():
             prompt = f"{prompt}{qa_note}"
+        # FASE A Continuity Engine: the previous shot's final frame (visual
+        # chaining) or the scene's empty environment plate (location anchor)
+        # ride as an extra reference picture — never beyond the 3-image cap.
+        continuity_clause = ""
+        if manifest is not None and len(uploaded_images) < _MAX_REF_IMAGES:
+            with TemporaryDirectory(prefix="studio_cont_") as cont_dir:
+                continuity_frame = _resolve_continuity_frame(
+                    project_dir, manifest, scene, temp_dir=Path(cont_dir)
+                )
+                if continuity_frame is not None:
+                    slot = len(uploaded_images) + 1
+                    uploaded_images.append(
+                        upload_image(client, base_url, continuity_frame)
+                    )
+                    continuity_clause = (
+                        f" Preserve exact lighting, sky, background "
+                        f"environment, wardrobe and visible blood/damage "
+                        f"continuity from picture {slot}."
+                    )
+                elif scene.location_id:
+                    env_plate = _find_environment_image(project_dir, scene.location_id)
+                    if env_plate is not None:
+                        slot = len(uploaded_images) + 1
+                        uploaded_images.append(upload_image(client, base_url, env_plate))
+                        continuity_clause = (
+                            f" Place the subject inside the exact location, "
+                            f"sky, lighting and color palette shown in picture "
+                            f"{slot}."
+                        )
+        if continuity_clause:
+            prompt = f"{prompt}{continuity_clause}"
+        damage = scene.damage_state.strip()
+        if damage:
+            prompt = f"{prompt} Visible damage/blood state: {damage}."
         workflow = patch_qwen_edit_workflow(
             load_workflow(QWEN_WORKFLOW),
             uploaded_images=uploaded_images,
@@ -2304,18 +2527,36 @@ def _render_one_image(
             seed=seed,
         )
     else:
-        # Qwen Edit follows the prompt's orientation; the fixed-size Z-Image
-        # environment path switches to its landscape resolution for 16:9 reels.
-        width = Z_IMAGE_LANDSCAPE_WIDTH if landscape else Z_IMAGE_WIDTH
-        height = Z_IMAGE_LANDSCAPE_HEIGHT if landscape else Z_IMAGE_HEIGHT
-        workflow = patch_z_image_workflow(
-            load_workflow(Z_IMAGE_WORKFLOW),
-            prompt=scene.image_prompt,
-            negative_prompt=scene.negative_prompt,
-            width=width,
-            height=height,
-            seed=seed,
+        # FASE A Continuity Engine: an environment-only scene with a location
+        # plate on disk grounds the shot through Qwen Edit (the empty plate
+        # rides as picture 1) instead of pure Z-Image T2I — the sky, ground
+        # and palette stay locked to the master location across scenes.
+        env_plate = (
+            _find_environment_image(project_dir, scene.location_id)
+            if manifest is not None and scene.location_id
+            else None
         )
+        if env_plate is not None:
+            workflow = patch_qwen_edit_workflow(
+                load_workflow(QWEN_WORKFLOW),
+                uploaded_images=[upload_image(client, base_url, env_plate)],
+                prompt=scene.image_prompt,
+                negative_prompt=V2V_SAFE_NEGATIVE,
+                seed=seed,
+            )
+        else:
+            # Qwen Edit follows the prompt's orientation; the fixed-size Z-Image
+            # environment path switches to its landscape resolution for 16:9 reels.
+            width = Z_IMAGE_LANDSCAPE_WIDTH if landscape else Z_IMAGE_WIDTH
+            height = Z_IMAGE_LANDSCAPE_HEIGHT if landscape else Z_IMAGE_HEIGHT
+            workflow = patch_z_image_workflow(
+                load_workflow(Z_IMAGE_WORKFLOW),
+                prompt=scene.image_prompt,
+                negative_prompt=scene.negative_prompt,
+                width=width,
+                height=height,
+                seed=seed,
+            )
     prompt_id = queue_prompt(client, base_url, workflow, client_id)
     entry = wait_for_completion(client, base_url, prompt_id, client_id=client_id)
     items = extract_output_items(entry)
@@ -2466,6 +2707,7 @@ def render_images(
                     manifest.v2v_mode,
                     use_refs,
                     manifest.character_profiles,
+                    manifest=manifest,
                 )
             except _RENDER_ERRORS as exc:
                 results.append(SceneRenderResult(target.scene_id, "failed", detail=str(exc)))
@@ -2631,6 +2873,7 @@ def qa_retry_keyframes(
                     use_refs,
                     manifest.character_profiles,
                     qa_note=qa_note,
+                    manifest=manifest,
                 )
             except _RENDER_ERRORS as exc:
                 results.append(
@@ -3069,6 +3312,8 @@ def _ref2va_clip_prompt(
     character_profiles: dict[str, str] | None = None,
     *,
     body_sheet_picture: int | None = None,
+    continuity_picture: int | None = None,
+    env_picture: int | None = None,
 ) -> str:
     """The MiniMax H3 Ref2VA clip prompt: visual direction + native-audio clause.
 
@@ -3112,6 +3357,33 @@ def _ref2va_clip_prompt(
             f"{visual} The last reference <Picture {body_sheet_picture}> is a "
             "HEADLESS full-body costume sheet: copy its wardrobe, materials "
             "and silhouette exactly; never use the sheet's head or face."
+        )
+    # FASE A Continuity Engine: cumulative damage/wardrobe state and the
+    # 180-degree screen-direction axis pin the scene's continuity contract
+    # into the prompt itself (no reference picture required).
+    damage = scene.damage_state.strip()
+    if damage:
+        visual = f"{visual} Continuity damage state: {damage.rstrip('.')}."
+    if scene.screen_direction:
+        visual = (
+            f"{visual} Screen direction axis: "
+            f"{scene.screen_direction.replace('_', ' ')}."
+        )
+    if continuity_picture is not None:
+        # Visual chaining: the previous shot's final frame rides as an extra
+        # <Picture N> slot so lighting, wardrobe and damage continue exactly.
+        visual = (
+            f"{visual} Match exact lighting, sky, environment, "
+            f"blood/damage continuity and color palette from <Picture "
+            f"{continuity_picture}> (previous shot reference)."
+        )
+    if env_picture is not None:
+        # Location anchor: the empty environment plate pins the sky, ground
+        # and palette to the master location.
+        visual = (
+            f"{visual} Match the exact location, sky, lighting, ground and "
+            f"color palette from <Picture {env_picture}> (empty environment "
+            "anchor plate)."
         )
     if "audio:" in visual.lower():
         return visual
@@ -3199,6 +3471,7 @@ def _render_one_clip_h3_ref2va(
     landscape: bool = False,
     hq: bool = False,
     duration_sec: float | None = None,
+    manifest: ProjectManifest | None = None,
 ) -> tuple[Path, int]:
     """One MiniMax H3 Ref2VA clip: 00_refs portraits -> mp4 (no keyframe).
 
@@ -3235,9 +3508,6 @@ def _render_one_clip_h3_ref2va(
         if body_sheet is not None and len(ref_paths) < 3
         else None
     )
-    prompt = _ref2va_clip_prompt(
-        scene, ref_slugs, character_profiles, body_sheet_picture=body_sheet_picture
-    )
     with TemporaryDirectory(prefix="studio_ref2va_") as tmp_dir:
         upload_paths = [
             _normalize_ref_aspect(path, landscape=landscape, dest_dir=Path(tmp_dir))
@@ -3249,6 +3519,32 @@ def _render_one_clip_h3_ref2va(
                     body_sheet, landscape=landscape, dest_dir=Path(tmp_dir)
                 )
             )
+        # FASE A Continuity Engine: while a picture slot remains under the
+        # 3-image cap, the previous shot's final frame (visual chaining) or
+        # the scene's empty environment plate (location anchor) rides along
+        # as the next <Picture N>. Continuity wins; the two are exclusive.
+        continuity_picture: int | None = None
+        env_picture: int | None = None
+        if manifest is not None and len(upload_paths) < 3:
+            continuity_frame = _resolve_continuity_frame(
+                project_dir, manifest, scene, temp_dir=Path(tmp_dir)
+            )
+            if continuity_frame is not None:
+                continuity_picture = len(upload_paths) + 1
+                upload_paths.append(continuity_frame)
+            elif scene.location_id:
+                env_plate = _find_environment_image(project_dir, scene.location_id)
+                if env_plate is not None:
+                    env_picture = len(upload_paths) + 1
+                    upload_paths.append(env_plate)
+        prompt = _ref2va_clip_prompt(
+            scene,
+            ref_slugs,
+            character_profiles,
+            body_sheet_picture=body_sheet_picture,
+            continuity_picture=continuity_picture,
+            env_picture=env_picture,
+        )
         uploaded_refs = [upload_image(client, base_url, path) for path in upload_paths]
         workflow = patch_minimax_h3_ref2va_workflow(
             load_workflow(MINIMAX_H3_REF2VA_WORKFLOW),
@@ -3492,6 +3788,7 @@ def render_clips(
                             h3_height,
                             landscape=manifest.aspect_ratio == "16:9",
                             hq=hq,
+                            manifest=manifest,
                         )
                     except _RENDER_ERRORS as exc:
                         results.append(

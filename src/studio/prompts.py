@@ -354,6 +354,9 @@ DIRECTOR_SYSTEM_PROMPT = DIRECTOR_SYSTEM_PROMPT + CINEMATIC_CONTINUITY_RULES + "
   "character_profiles": {
     "snake_case_slug_of_each_character": "non-negotiable live-action physical description in ENGLISH (ethnicity, exact hair color/style, exact eye color, facial tattoos/marks with color, iconic wardrobe), 100% faithful to the anime canon"
   },
+  "locations": {
+    "snake_case_location_id": "ENGLISH empty-environment description (setting, sky, lighting, ground, atmosphere) with ZERO people; 1-3 master locations the scenes anchor on via location_id"
+  },
   "is_aigc": true,
   "scenes": [
     {
@@ -368,11 +371,22 @@ DIRECTOR_SYSTEM_PROMPT = DIRECTOR_SYSTEM_PROMPT + CINEMATIC_CONTINUITY_RULES + "
       "motion_prompt": ">=10 chars, ENGLISH, camera and subject motion for I2V",
       "camera_movement": "static|push_in|pull_out|pan_left|pan_right|tilt_up|orbit|handheld_shake",
       "sfx_cue": ">=3 chars of sound design",
-      "end_image_prompt": "optional: the ending pose/action/energy moment this scene evolves into for the First-Last-Frame-to-Video route (actor identity, wardrobe and environment stay pinned from the keyframe); empty string or omitted for scenes without a clear ending state"
+      "end_image_prompt": "optional: the ending pose/action/energy moment this scene evolves into for the First-Last-Frame-to-Video route (actor identity, wardrobe and environment stay pinned from the keyframe); empty string or omitted for scenes without a clear ending state",
+      "location_id": "optional continuity field: snake_case id of the master location this scene lives in (a key of the manifest 'locations' registry); omit for scenes with no fixed location",
+      "screen_direction": "optional continuity field: the 180-degree axis this scene crosses (left_to_right|right_to_left|toward_camera|away_from_camera|top_down|static); keep consecutive shots of the same action on a coherent axis; omit when direction-free",
+      "damage_state": "optional continuity field: cumulative wardrobe/wound state at this point of the reel (e.g. 'blood streak on the left cheek'); carried forward so damage never resets between cuts; empty string when pristine",
+      "continue_from_scene": "optional continuity field: scene_id of the shot this scene directly continues (a BACKWARD reference, lower than this scene_id); the renderer chains that shot's last frame for exact lighting/wardrobe/damage continuity; omit for non-continuous cuts"
     }
   ]
 }
 - scene_id values must be sequential starting at 1; include at least 4 scenes.
+- CONTINUITY ENGINE (optional fields): declare the reel's 1-3 master locations in a
+  top-level "locations" object (snake_case id -> ENGLISH empty-environment description
+  with zero people). Each scene anchors its location with "location_id", keeps the
+  180-degree axis with "screen_direction", carries wounds forward with "damage_state",
+  and marks direct continuations with "continue_from_scene" (backward references only).
+  All four are optional and default to empty/None, so omitting them keeps the historical
+  behavior.
 - end_image_prompt describes ONLY the new pose/action/energy state: never identity,
   wardrobe or environment (those stay pinned from the keyframe). A scene whose action
   resolves in a single held pose keeps it empty.

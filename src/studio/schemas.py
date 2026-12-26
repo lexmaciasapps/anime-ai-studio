@@ -20,6 +20,15 @@ CameraMovement = Literal[
 
 AssetStatus = Literal["pending", "rendered", "approved", "needs_redo"]
 
+ScreenDirection = Literal[
+    "left_to_right",
+    "right_to_left",
+    "toward_camera",
+    "away_from_camera",
+    "top_down",
+    "static",
+]
+
 DEFAULT_NEGATIVE_PROMPT = (
     "anime, cartoon, 2d, 3d render, cgi, illustration, painting, drawing, watermark, "
     "signature, logo, text, letters, words, subtitles, black bars, letterbox, borders, "
@@ -236,6 +245,52 @@ class Scene(BaseModel):
             "small values give dip-to-black transitions."
         ),
     )
+    location_id: str | None = Field(
+        default=None,
+        description=(
+            "Continuity Engine: slug of the master location this scene lives "
+            "in (key of ProjectManifest.locations). The render preflight "
+            "grounds the shot on the matching empty environment plate "
+            "(00_refs/env_<slug>.png). Non-empty values are slugified; empty "
+            "becomes None (old manifests load unchanged)."
+        ),
+    )
+    screen_direction: ScreenDirection | None = Field(
+        default=None,
+        description=(
+            "Continuity Engine: 180-degree axis the scene crosses, so "
+            "consecutive shots never flip screen direction by accident. None "
+            "keeps the historical direction-free behavior."
+        ),
+    )
+    damage_state: str = Field(
+        default="",
+        description=(
+            "Continuity Engine: cumulative wardrobe/wound state at this point "
+            "of the reel (e.g. 'blood streak on the left cheek'). The render "
+            "prompts carry it forward so damage never resets between cuts. "
+            "Empty keeps the historical prompts untouched."
+        ),
+    )
+    continue_from_scene: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Continuity Engine: scene_id of the shot this scene directly "
+            "continues. The render resolves the previous scene's last clip "
+            "frame (or keyframe) as an extra reference picture for exact "
+            "lighting/wardrobe/damage continuity. Must be a BACKWARD "
+            "reference (< scene_id); self/forward references are rejected."
+        ),
+    )
+
+    @field_validator("location_id")
+    @classmethod
+    def _normalize_location_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        slug = slugify_name(value)
+        return slug or None
 
     @field_validator("character_refs")
     @classmethod
@@ -443,6 +498,18 @@ class ProjectManifest(BaseModel):
             "historical prompt-only look (old manifests load unchanged)."
         ),
     )
+    locations: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Continuity Engine: master location registry — slug to English "
+            "EMPTY-environment description (keys slugified; empty keys "
+            "dropped). The render preflight turns each entry into a "
+            "00_refs/env_<slug>.png plate (Z-Image, zero people) that "
+            "keyframes and clips ground their lighting/sky/palette on. "
+            "Empty keeps the historical behavior (old manifests load "
+            "unchanged)."
+        ),
+    )
     final_video_path: str | None = Field(
         default=None,
         description=(
@@ -488,12 +555,32 @@ class ProjectManifest(BaseModel):
             )
         return normalized
 
+    @field_validator("locations")
+    @classmethod
+    def _normalize_locations(cls, value: dict[str, str]) -> dict[str, str]:
+        normalized: dict[str, str] = {}
+        for key, description in value.items():
+            slug = slugify_name(key)
+            if slug and description.strip():
+                normalized[slug] = description.strip()
+        return normalized
+
     @model_validator(mode="after")
     def _validate_scene_sequence(self) -> ProjectManifest:
         scene_ids = [scene.scene_id for scene in self.scenes]
         expected = list(range(1, len(scene_ids) + 1))
         if scene_ids != expected:
             raise ValueError("scene_id values must be sequential starting at 1")
+        for scene in self.scenes:
+            if (
+                scene.continue_from_scene is not None
+                and scene.continue_from_scene >= scene.scene_id
+            ):
+                raise ValueError(
+                    f"scene {scene.scene_id}: continue_from_scene must be a "
+                    "backward reference (< scene_id); self/forward references "
+                    "would chain into the future"
+                )
         total = sum(scene.duration_sec for scene in self.scenes)
         if not _MIN_TOTAL_DURATION <= total <= _MAX_TOTAL_DURATION:
             raise ValueError(

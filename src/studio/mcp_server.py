@@ -633,6 +633,20 @@ def render_episode(
                         character_profiles=manifest.character_profiles,
                     )
                 )
+        # FASE A Continuity Engine (mirrors the CLI): render the empty
+        # environment anchor plates (00_refs/env_<slug>.png) BEFORE the
+        # keyframes, so every shot living in a master location grounds its
+        # sky/lighting/palette on the same zero-people plate.
+        if manifest.locations and stage in ("all", "images"):
+            summary["environments"] = _asset_rows(
+                comfy.render_environments(
+                    project_dir,
+                    manifest,
+                    settings=settings,
+                    client=client,
+                    force=force,
+                )
+            )
         if stage in ("all", "images"):
             raw_image_results = comfy.render_images(
                 project_dir,
@@ -672,6 +686,26 @@ def render_episode(
                     for verdict in verdicts
                 ]
                 summary["qa_retry"] = _asset_rows(retries)
+        # FASE A Continuity Engine: on the clips stage, top up ONLY the plates
+        # genuinely missing (force=False — approved anchors are never
+        # re-rendered). An "all" run already rendered them in the images
+        # preflight, so this is a no-op there.
+        if manifest.locations and stage == "clips":
+            missing_plates = [
+                loc_id
+                for loc_id in manifest.locations
+                if comfy._find_environment_image(project_dir, loc_id) is None
+            ]
+            if missing_plates:
+                summary["environments"] = _asset_rows(
+                    comfy.render_environments(
+                        project_dir,
+                        manifest,
+                        settings=settings,
+                        client=client,
+                        force=False,
+                    )
+                )
         if stage in ("all", "clips"):
             summary["clips"] = _asset_rows(
                 comfy.render_clips(

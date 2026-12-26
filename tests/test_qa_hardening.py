@@ -368,6 +368,7 @@ def test_qa_retry_reinforces_absurd_artifact_positively(
         character_profiles: dict[str, str],
         *,
         qa_note: str = "",
+        manifest: Any = None,
     ) -> tuple[Path, int]:
         captured_notes.append(qa_note)
         return project_dir / "01_images" / "scene_01.png", 123

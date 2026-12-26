@@ -1121,7 +1121,8 @@ def test_qa_retry_keyframes_applies_targeted_reinforcements(
                     landscape: bool = False, v2v_mode: bool = False,
                     use_refs: bool = True,
                     character_profiles: dict[str, str] | None = None,
-                    qa_note: str = "") -> tuple[Path, int]:
+                    qa_note: str = "",
+                    manifest: Any = None) -> tuple[Path, int]:
         rendered.append(scene.scene_id)
         use_refs_by_scene[scene.scene_id] = use_refs
         qa_note_by_scene[scene.scene_id] = qa_note
@@ -1214,7 +1215,8 @@ def test_qa_retry_keyframes_skips_doll_eyes_reinforcement_for_faceless_scenes(
                     landscape: bool = False, v2v_mode: bool = False,
                     use_refs: bool = True,
                     character_profiles: dict[str, str] | None = None,
-                    qa_note: str = "") -> tuple[Path, int]:
+                    qa_note: str = "",
+                    manifest: Any = None) -> tuple[Path, int]:
         rendered.append(scene.scene_id)
         qa_note_by_scene[scene.scene_id] = qa_note
         dest = project_dir / "01_images" / comfy.scene_asset_filename(scene.scene_id, "png")
@@ -1284,7 +1286,8 @@ def test_qa_retry_keyframes_render_failure_is_reported(
                     landscape: bool = False, v2v_mode: bool = False,
                     use_refs: bool = True,
                     character_profiles: dict[str, str] | None = None,
-                    qa_note: str = "") -> tuple[Path, int]:
+                    qa_note: str = "",
+                    manifest: Any = None) -> tuple[Path, int]:
         raise RuntimeError("ComfyUI exploded")
 
     monkeypatch.setattr(comfy, "_render_one_image", fake_render)
