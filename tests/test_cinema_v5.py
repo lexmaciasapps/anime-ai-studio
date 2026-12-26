@@ -422,11 +422,33 @@ def test_effective_clip_duration_uses_the_narration_wav(tmp_path: Path) -> None:
     manifest = ProjectManifest.model_validate(_manifest_dict())
     scene = manifest.scenes[0]
     scene.audio_path = "03_audio/scene_01.wav"
-    _write_wav(tmp_path / "03_audio" / "scene_01.wav", 3.0)
-    # audio 3.0 s + the assembly tail (0.35 s) -> the clip is natively the
-    # length of the narration + tail, so eff_dur == clip_dur and the setpts
-    # ratio in assembly stays exactly 1.0 (no slow-motion stretch).
-    assert comfy._effective_clip_duration(tmp_path, scene) == pytest.approx(3.35)
+    _write_wav(tmp_path / "03_audio" / "scene_01.wav", 5.0)
+    # audio 5.0 s + the assembly tail (0.35 s) = 5.35 s: longer than the
+    # planned scene (4.0 s) and below the 6.0 s cap, so the narration drives
+    # the clip length and eff_dur == clip_dur (setpts ratio stays exactly 1.0).
+    assert comfy._effective_clip_duration(tmp_path, scene) == pytest.approx(5.35)
+
+
+def test_effective_clip_duration_never_shrinks_below_the_scene(tmp_path: Path) -> None:
+    manifest = ProjectManifest.model_validate(_manifest_dict())
+    scene = manifest.scenes[0]
+    scene.audio_path = "03_audio/scene_01.wav"
+    _write_wav(tmp_path / "03_audio" / "scene_01.wav", 2.0)
+    # audio 2.0 s + tail = 2.35 s is SHORTER than the planned 4.0 s scene:
+    # the clip must keep the scene plan length. Shrinking below the scene
+    # would truncate the scene and force a setpts slow-motion stretch.
+    assert comfy._effective_clip_duration(tmp_path, scene) == pytest.approx(4.0)
+
+
+def test_effective_clip_duration_capped_at_six_seconds(tmp_path: Path) -> None:
+    manifest = ProjectManifest.model_validate(_manifest_dict())
+    scene = manifest.scenes[0]
+    scene.audio_path = "03_audio/scene_01.wav"
+    _write_wav(tmp_path / "03_audio" / "scene_01.wav", 7.0)
+    # audio 7.0 s + tail = 7.35 s: past what the Wan 2.2 I2V workflow can
+    # render in one pass, so the effective duration clamps at 6.0 s and the
+    # assembly's setpts stretches the clip to cover the narration.
+    assert comfy._effective_clip_duration(tmp_path, scene) == pytest.approx(6.0)
 
 
 def test_effective_clip_duration_missing_wav_falls_back(tmp_path: Path) -> None:
@@ -443,7 +465,9 @@ def test_render_one_clip_sizes_the_workflow_to_the_narration(
     manifest = ProjectManifest.model_validate(_manifest_dict())
     scene = manifest.scenes[0]
     scene.audio_path = "03_audio/scene_01.wav"
-    _write_wav(tmp_path / "03_audio" / "scene_01.wav", 3.0)
+    # 5.0 s narration + 0.35 s tail = 5.35 s: above the 4.0 s scene and below
+    # the 6.0 s cap, so the clamp keeps the narration-driven length.
+    _write_wav(tmp_path / "03_audio" / "scene_01.wav", 5.0)
     keyframe = tmp_path / "01_images" / "scene_01.png"
     keyframe.parent.mkdir(parents=True)
     keyframe.write_bytes(b"png")
@@ -474,7 +498,7 @@ def test_render_one_clip_sizes_the_workflow_to_the_narration(
         tmp_path, scene, keyframe, settings, object(), 576, 1024
     )
     assert path.name == "scene_01.mp4"
-    assert captured["duration_sec"] == pytest.approx(3.35)
+    assert captured["duration_sec"] == pytest.approx(5.35)
 
 
 # ---------------------------------------------------------------------------

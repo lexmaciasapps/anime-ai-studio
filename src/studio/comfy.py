@@ -3017,14 +3017,16 @@ NARRATION_TAIL_SEC = 0.35
 
 
 def _effective_clip_duration(project_dir: Path, scene: Scene) -> float:
-    """Narration-exact clip length: wav duration + tail, else the scene plan.
+    """Narration-derived clip length, clamped to the scene plan and 6.0 s.
 
     Cinema v5 exact TTS->clip timing: when the scene's narration wav already
-    exists on disk, clips render at ``wav + NARRATION_TAIL_SEC`` so the
-    assembly's ``eff_dur`` (``max(clip_dur, audio_dur + TAIL_PAD)``) equals
-    the clip length — the setpts stretch disappears and the clip plays at
-    its native speed. Scenes without a wav on disk (``audio_path`` unset or
-    the file missing) keep their planned ``duration_sec``.
+    exists on disk, clips render at ``max(scene, wav + NARRATION_TAIL_SEC)``
+    capped at 6.0 s. The floor keeps a short narration from truncating the
+    planned scene (and from forcing a setpts slow-motion stretch); the cap
+    keeps the length inside what the Wan 2.2 I2V workflow renders in one
+    pass — the assembly's setpts stretches a clamped clip to cover the
+    narration. Scenes without a wav on disk (``audio_path`` unset or the
+    file missing) keep their planned ``duration_sec``.
     """
     audio_rel = scene.audio_path
     if audio_rel:
@@ -3033,7 +3035,8 @@ def _effective_clip_duration(project_dir: Path, scene: Scene) -> float:
             import soundfile as sf
 
             info = sf.info(str(audio_path))
-            return float(info.duration) + NARRATION_TAIL_SEC
+            narration = float(info.duration) + NARRATION_TAIL_SEC
+            return round(min(6.0, max(float(scene.duration_sec), narration)), 3)
     return float(scene.duration_sec)
 
 

@@ -105,7 +105,12 @@ class PrevisActor(BaseModel):
         default_factory=lambda: [0.0, 0.0, 0.0],
         description="Feet position [x, y, z] in world metres; the default camera looks down -Z.",
     )
-    height_m: float = Field(default=1.75, gt=0.2, le=4.0, description="Standing height in metres.")
+    height_m: float = Field(
+        default=1.75,
+        gt=0.2,
+        le=100.0,
+        description="Standing height in metres (cross-anime crossovers block giants/titans).",
+    )
     facing_deg: float = Field(
         default=0.0,
         description="Yaw in degrees; 0 faces -Z (toward the default camera), +90 faces +X.",
@@ -323,7 +328,10 @@ def _ray_dirs(frame: _CameraFrame) -> np.ndarray:
     ndc_x, ndc_y = np.meshgrid(px, py)
     d_x = ndc_x * frame.tan_h
     d_y = ndc_y * frame.tan_v
-    d_z = -np.ones_like(ndc_x)
+    # frame.forward points AT the scene (see _project_points: visible = rel @
+    # forward > 0), so rays travel along +forward. Flipping this sign sends
+    # every ray backwards and blanks the whole rasterizer.
+    d_z = np.ones_like(ndc_x)
     dirs = (
         d_x[..., None] * frame.right
         + d_y[..., None] * frame.up
@@ -441,8 +449,11 @@ def _rasterize_box(
         return
     sub = dirs[y0_px:y1_px, x0:x1]
     origin = frame.position.astype(np.float32)
-    t_near = np.full(sub.shape[:2], np.inf, dtype=np.float32)
-    t_far = np.full(sub.shape[:2], -np.inf, dtype=np.float32)
+    # Slab method: intersect the ray with each axis slab. t_near starts at
+    # -inf and t_far at +inf so the maximum/minimum below SHRINK the interval;
+    # inverted seeds would keep the interval empty and blank every prop.
+    t_near = np.full(sub.shape[:2], -np.inf, dtype=np.float32)
+    t_far = np.full(sub.shape[:2], np.inf, dtype=np.float32)
     for axis in range(3):
         d = sub[..., axis]
         d_safe = np.where(np.abs(d) < 1e-12, 1e-12, d)
@@ -748,6 +759,17 @@ renderer.setAnimationLoop(() => {{ controls.update(); renderer.render(scene, cam
 """
 
 
+def _hex_color(rgb: tuple[int, int, int]) -> str:
+    """CSS hex string for an RGB tuple — the format Three.js ``Color.set`` parses.
+
+    ``MeshLambertMaterial({ color })`` runs ``Color.set(value)``, which only
+    understands numbers/strings/Colors: an ``[r, g, b]`` array is silently
+    ignored and the mesh renders default white instead of the blocking colour.
+    """
+    r, g, b = rgb
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
 def write_threejs_viewer(plan: PrevisPlan, dest: Path) -> Path:
     """Write the self-contained interactive Three.js viewer for ``plan``.
 
@@ -761,8 +783,8 @@ def write_threejs_viewer(plan: PrevisPlan, dest: Path) -> Path:
     html = _VIEWER_TEMPLATE.format(
         project_id=plan.project_id or "previs",
         plan_json=plan_json,
-        palette_json=json.dumps([list(color) for color in ACTOR_PALETTE]),
-        prop_color_json=json.dumps(list(PROP_COLOR)),
+        palette_json=json.dumps([_hex_color(color) for color in ACTOR_PALETTE]),
+        prop_color_json=json.dumps(_hex_color(PROP_COLOR)),
     )
     dest.write_text(html, encoding="utf-8")
     return dest
@@ -982,21 +1004,43 @@ def build_previs(
     ``00_previs/`` (skipping existing assets unless ``force``), writes
     ``00_previs/viewer.html``, persists the asset paths on the manifest and —
     when ``apply_prompts`` — injects the numeric ``Camera rig:`` clause into
-    every scene's ``image_prompt``. An unrepairable LLM plan falls back to
-    deterministic default shots: the pre-vis never blocks the pipeline.
+    every scene's ``image_prompt``. The LLM plan is cached to
+    ``00_previs/previs.json`` and reused on later runs; ``force`` regenerates
+    it. An unrepairable LLM plan falls back to deterministic default shots:
+    the pre-vis never blocks the pipeline.
     """
     project_dir = Path(project_dir)
     manifest = load_manifest(project_dir)
     previs_dir = project_dir / "00_previs"
     previs_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        plan = generate_previs_plan(manifest, client=client, settings=settings)
-    except PrevisError:
-        plan = PrevisPlan(
-            project_id=manifest.project_id,
-            aspect_ratio=manifest.aspect_ratio,
-            scenes=[_default_shot(scene) for scene in manifest.scenes],
-        )
+    plan_path = previs_dir / "previs.json"
+    plan: PrevisPlan | None = None
+    if not force and plan_path.is_file():
+        try:
+            plan = PrevisPlan.model_validate_json(plan_path.read_text(encoding="utf-8"))
+        except ValidationError:
+            plan = None  # corrupt cache: fall through to LLM generation
+    if plan is not None:
+        # The manifest may have grown since the plan was cached: give every
+        # scene a shot so the per-scene lookup below never misses.
+        covered = {shot.scene_id for shot in plan.scenes}
+        for scene in manifest.scenes:
+            if scene.scene_id not in covered:
+                plan.scenes.append(_default_shot(scene))
+    if plan is None:
+        try:
+            plan = generate_previs_plan(manifest, client=client, settings=settings)
+        except PrevisError:
+            # Deterministic fallback. Deliberately NOT cached: a transient
+            # LLM failure must not pin the degraded plan until --force.
+            plan = PrevisPlan(
+                project_id=manifest.project_id,
+                aspect_ratio=manifest.aspect_ratio,
+                scenes=[_default_shot(scene) for scene in manifest.scenes],
+            )
+        else:
+            cached = plan.model_dump_json(indent=2, ensure_ascii=False)
+            plan_path.write_text(cached, encoding="utf-8")
     shots_by_id = {shot.scene_id: shot for shot in plan.scenes}
     for scene in manifest.scenes:
         shot = shots_by_id[scene.scene_id]

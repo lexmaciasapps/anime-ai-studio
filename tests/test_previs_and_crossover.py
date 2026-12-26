@@ -27,6 +27,8 @@ from studio import comfy, vision
 from studio.comfy import load_manifest, persist_manifest
 from studio.config import Settings
 from studio.previs import (
+    ACTOR_PALETTE,
+    PROP_COLOR,
     PrevisActor,
     PrevisCamera,
     PrevisPlan,
@@ -334,6 +336,13 @@ class TestPrevisContracts:
         prop = PrevisProp(name="pillar", position=[1.0, 0.0, -2.0], size=[0.5, 3.0, 0.5])
         assert prop.kind == "blocker"
 
+    def test_actor_accepts_titan_height(self) -> None:
+        # Cross-anime crossovers block giants/titans/kaiju (Attack on Titan's
+        # 15 m-class colossals, Godzilla-scale creatures): the height cap must
+        # not reject a 17 m performer.
+        actor = PrevisActor(name="beast_titan", height_m=17.0)
+        assert actor.height_m == pytest.approx(17.0)
+
 
 # ---------------------------------------------------------------------------
 # 5. derive_camera_directive: pinhole math
@@ -456,6 +465,49 @@ class TestRenderShotPrevis:
         render_shot_previs(shot, "9:16", out_depth, out_block)
         assert out_depth.is_file() and out_block.is_file()
 
+    def test_blocking_paints_actor_palette_color(self, tmp_path: Path) -> None:
+        """An actor in front of the camera MUST paint ACTOR_PALETTE pixels.
+
+        Regression guard for the ray-direction bug: ``frame.forward`` points at
+        the scene, so ``_ray_dirs`` must shoot rays ALONG +forward. When it
+        flipped the sign (``d_z = -1``) every ray travelled backwards, the
+        actor sat at ``t < 0`` and the blocking diagram was 100% background —
+        zero pixels of the actor's palette colour.
+        """
+        import numpy as np
+
+        shot = PrevisShot(
+            scene_id=1,
+            actors=[PrevisActor(name="hero", position=[0.0, 0.0, 0.0], height_m=1.8)],
+            camera=PrevisCamera(position=[0.0, 1.6, 8.0]),
+        )
+        out_block = tmp_path / "scene_01_blocking.png"
+        render_shot_previs(shot, "9:16", tmp_path / "d.png", out_block)
+        arr = np.asarray(Image.open(out_block).convert("RGB"))
+        target = np.array(ACTOR_PALETTE[0], dtype=np.uint8)
+        assert np.all(arr == target, axis=-1).sum() > 0
+
+    def test_blocking_paints_prop_color(self, tmp_path: Path) -> None:
+        """A prop in front of the camera MUST paint PROP_COLOR pixels.
+
+        Regression guard for the slab-method bug: ``_rasterize_box`` must seed
+        ``t_near = -inf`` / ``t_far = +inf``. Inverted seeds made every box
+        intersection empty, so props never appeared in the blocking diagram.
+        """
+        import numpy as np
+
+        shot = PrevisShot(
+            scene_id=1,
+            actors=[],
+            props=[PrevisProp(name="pillar", position=[0.0, 1.0, 0.0], size=[1.0, 2.0, 1.0])],
+            camera=PrevisCamera(position=[0.0, 1.6, 8.0]),
+        )
+        out_block = tmp_path / "scene_01_blocking.png"
+        render_shot_previs(shot, "9:16", tmp_path / "d.png", out_block)
+        arr = np.asarray(Image.open(out_block).convert("RGB"))
+        target = np.array(PROP_COLOR, dtype=np.uint8)
+        assert np.all(arr == target, axis=-1).sum() > 0
+
 
 # ---------------------------------------------------------------------------
 # 7. write_threejs_viewer
@@ -496,6 +548,34 @@ class TestThreejsViewer:
         write_threejs_viewer(plan, dest)
         html = dest.read_text(encoding="utf-8")
         assert '"scene_id": 1' in html
+
+    def test_viewer_serializes_colors_as_hex(self, tmp_path: Path) -> None:
+        """Three.js materials need CSS hex strings, not ``[r, g, b]`` arrays.
+
+        ``MeshLambertMaterial({ color })`` runs ``Color.set(value)``, which only
+        understands numbers/strings/Colors — an array is silently ignored and the
+        mesh renders default white. Serialize the blocking palette as ``#rrggbb``
+        so the viewer paints each actor/prop the exact colour of the PNGs.
+        """
+        plan = PrevisPlan(
+            project_id="demo",
+            aspect_ratio="9:16",
+            scenes=[
+                PrevisShot(
+                    scene_id=1,
+                    actors=[PrevisActor(name="hero", position=[0, 0, 0])],
+                    camera=PrevisCamera(position=[0, 1.6, 8]),
+                )
+            ],
+        )
+        dest = tmp_path / "viewer.html"
+        write_threejs_viewer(plan, dest)
+        html = dest.read_text(encoding="utf-8")
+        r0, g0, b0 = ACTOR_PALETTE[0]
+        pr, pg, pb = PROP_COLOR
+        assert f'"#{r0:02x}{g0:02x}{b0:02x}"' in html  # actor palette hex
+        assert f'"#{pr:02x}{pg:02x}{pb:02x}"' in html  # prop colour hex
+        assert f"[{r0}, {g0}, {b0}]" not in html  # no raw [r, g, b] arrays
 
 
 # ---------------------------------------------------------------------------
@@ -655,6 +735,28 @@ class TestBuildPrevis:
         manifest = load_manifest(project)
         assert manifest.scenes[0].previs_depth_path is not None
         assert manifest.scenes[3].previs_blocking_path is not None
+
+    def test_previs_json_persisted_and_reused(self, tmp_path: Path) -> None:
+        """The plan is cached to 00_previs/previs.json and reused when not forced.
+
+        Re-running the pre-vis must not pay for another LLM round-trip when the
+        staging plan is already on disk; ``force=True`` is the only way to
+        regenerate it.
+        """
+        project, _manifest = self._project(tmp_path)
+        client = _FakeOpenAIClient([json.dumps(_plan_payload([1]))])
+        build_previs(project, client=client, settings=make_settings())
+        plan_path = project / "00_previs" / "previs.json"
+        assert plan_path.is_file()
+        cached = json.loads(plan_path.read_text(encoding="utf-8"))
+        assert [s["scene_id"] for s in cached["scenes"]] == [1, 2, 3, 4]
+        calls_after_first = len(client.chat.completions.calls)
+        # Second run without force: reuse the cached plan, never call the LLM.
+        build_previs(project, client=client, settings=make_settings())
+        assert len(client.chat.completions.calls) == calls_after_first
+        # force=True regenerates: the LLM is called again and the plan re-persisted.
+        build_previs(project, force=True, client=client, settings=make_settings())
+        assert len(client.chat.completions.calls) > calls_after_first
 
 
 # ---------------------------------------------------------------------------
