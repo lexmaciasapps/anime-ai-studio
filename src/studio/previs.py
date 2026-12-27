@@ -140,6 +140,14 @@ class PrevisCamera(BaseModel):
         default_factory=lambda: [0.0, 1.6, 8.0],
         description="Camera position [x, y, z] in world metres (1.6 m = eye level).",
     )
+    look_at: list[float] | None = Field(
+        default=None,
+        description=(
+            "Optional aim point [x, y, z]. When set (or when the subject "
+            "centroid is NOT in front along -Z), the rig yaws freely to aim "
+            "at it — reverse shots, side profiles and top-downs included."
+        ),
+    )
     motion: CameraMovement = Field(
         default="static",
         description="Camera move over the shot (same vocabulary as Scene.camera_movement).",
@@ -234,15 +242,24 @@ class _CameraFrame:
     tan_v: float
     width: int
     height: int
+    yaw_rad: float = 0.0
+    pitch_rad: float = 0.0
 
 
 def _camera_frame(shot: PrevisShot, aspect_ratio: str) -> tuple[_CameraFrame, np.ndarray, float]:
     """Build the camera frame for a shot.
 
-    The rig TILTS (pitch solves the vertical aim on the subject centroid) but
-    keeps its yaw on the default -Z axis: horizontal offsets therefore surface
-    as off-center ``subject_screen_x`` — the framing error the director must
-    correct, not something the rig silently hides.
+    Two rig modes, decided by the shot itself:
+
+    - LEGACY (-Z rig, byte-identical to the historical behaviour): no
+      ``look_at`` AND the subject centroid in front along -Z. The rig TILTS
+      (pitch solves the vertical aim) but keeps its yaw on -Z, so horizontal
+      offsets surface as off-center ``subject_screen_x`` — the framing error
+      the director must correct, not something the rig silently hides.
+    - 360° rig: ``look_at`` is set OR the centroid is NOT in front along -Z
+      (reverse shots, side profiles, top-downs). The rig yaws AND pitches to
+      aim at ``look_at`` (or the centroid when no aim point is given), so any
+      world position rasterizes; ``yaw_deg`` reports the horizontal turn.
 
     Returns ``(frame, target, lens_mm)``.
     """
@@ -254,19 +271,44 @@ def _camera_frame(shot: PrevisShot, aspect_ratio: str) -> tuple[_CameraFrame, np
     lens_mm = min(max(sensor_h * distance * SUBJECT_FRAME_FILL / subject_h, 12.0), 200.0)
     tan_h = (sensor_w / 2.0) / lens_mm
     tan_v = (sensor_h / 2.0) / lens_mm
-    horiz = max(math.hypot(rel[0], rel[2]), 1e-6)
-    pitch = math.atan2(rel[1], horiz)
-    cos_p, sin_p = math.cos(pitch), math.sin(pitch)
+    look_at = shot.camera.look_at
+    legacy_rig = look_at is None and rel[2] < -0.1
+    if legacy_rig:
+        # Historical basis — kept byte-identical for every legacy shot.
+        horiz = max(math.hypot(rel[0], rel[2]), 1e-6)
+        pitch = math.atan2(rel[1], horiz)
+        cos_p, sin_p = math.cos(pitch), math.sin(pitch)
+        right = np.array([1.0, 0.0, 0.0])
+        up = np.array([0.0, cos_p, sin_p])
+        forward = np.array([0.0, sin_p, -cos_p])
+        yaw_rad = 0.0
+    else:
+        # 360° rig: aim at look_at when given, else at the subject centroid.
+        aim = (
+            np.array(look_at, dtype=np.float64) - cam_pos
+            if look_at is not None
+            else rel
+        )
+        horiz = max(math.hypot(aim[0], aim[2]), 1e-6)
+        pitch = math.atan2(aim[1], horiz)
+        yaw_rad = math.atan2(aim[0], -aim[2]) if horiz > 1e-6 else 0.0
+        cos_y, sin_y = math.cos(yaw_rad), math.sin(yaw_rad)
+        cos_p, sin_p = math.cos(pitch), math.sin(pitch)
+        right = np.array([cos_y, 0.0, sin_y])
+        up = np.array([-sin_y * sin_p, cos_p, cos_y * sin_p])
+        forward = np.array([sin_y * cos_p, sin_p, -cos_y * cos_p])
     width, height = RASTER_SIZES.get(aspect_ratio, RASTER_SIZES["9:16"])
     frame = _CameraFrame(
         position=cam_pos,
-        right=np.array([1.0, 0.0, 0.0]),
-        up=np.array([0.0, cos_p, sin_p]),
-        forward=np.array([0.0, sin_p, -cos_p]),
+        right=right,
+        up=up,
+        forward=forward,
         tan_h=tan_h,
         tan_v=tan_v,
         width=width,
         height=height,
+        yaw_rad=yaw_rad,
+        pitch_rad=pitch,
     )
     return frame, target, lens_mm
 
@@ -291,7 +333,10 @@ def derive_camera_directive(shot: PrevisShot, aspect_ratio: str) -> CameraDirect
     ndc_y = (y_c / d_c) / frame.tan_v
     subject_screen_x = round(0.5 + ndc_x / 2.0, 4)
     subject_screen_y = round(0.5 - ndc_y / 2.0, 4)
-    pitch_deg = math.degrees(math.atan2(rel[1], max(math.hypot(rel[0], rel[2]), 1e-6)))
+    # Rig aim angles (single source of truth: _camera_frame). Legacy shots
+    # keep yaw 0.0 and the historical atan2(rel_y, horiz) pitch bit-for-bit.
+    pitch_deg = math.degrees(frame.pitch_rad)
+    yaw_deg = math.degrees(frame.yaw_rad)
     motion = shot.camera.motion
     if motion == "push_in":
         end_distance = distance * 0.6
@@ -303,7 +348,7 @@ def derive_camera_directive(shot: PrevisShot, aspect_ratio: str) -> CameraDirect
         lens_mm=round(lens_mm, 2),
         cam_height_m=round(float(frame.position[1]), 3),
         pitch_deg=round(pitch_deg, 2),
-        yaw_deg=0.0,
+        yaw_deg=round(yaw_deg, 2),
         fov_h_deg=round(math.degrees(2.0 * math.atan(frame.tan_h)), 2),
         fov_v_deg=round(math.degrees(2.0 * math.atan(frame.tan_v)), 2),
         distance_m=round(distance, 3),
@@ -670,9 +715,13 @@ const groups = PLAN.scenes.map((shot, index) => {{
   const grid = new THREE.GridHelper(30, 30, 0x333344, 0x222230);
   group.add(grid);
   let sumX = 0, sumZ = 0, count = 0;
+  let actorIdx = 0;
   for (const actor of shot.actors) {{
     const [x, y, z] = actor.position;
-    const color = PALETTE[(index + shot.actors.indexOf(actor)) % PALETTE.length];
+    // Palette by the actor's index WITHIN the scene — the same mapping the
+    // Python blocking PNGs use (never rotated by the scene index).
+    const color = PALETTE[actorIdx % PALETTE.length];
+    actorIdx += 1;
     const body = new THREE.Mesh(
       new THREE.CylinderGeometry(0.28, 0.28, actor.height_m, 16),
       new THREE.MeshLambertMaterial({{ color }})
@@ -708,8 +757,11 @@ const groups = PLAN.scenes.map((shot, index) => {{
     new THREE.MeshBasicMaterial({{ color: 0x5f7da5 }})
   );
   camMarker.position.set(cam.position[0], cam.position[1], cam.position[2]);
-  const target = count > 0 ? new THREE.Vector3(sumX / count, 0.9, sumZ / count)
-                           : new THREE.Vector3(0, 0.9, 0);
+  // The aim point wins over the actor centroid: a shot with look_at is framed
+  // on THAT point (reverse/side/top-down rigs, rule-of-thirds framing).
+  const target = cam.look_at ? new THREE.Vector3(cam.look_at[0], cam.look_at[1], cam.look_at[2])
+                 : count > 0 ? new THREE.Vector3(sumX / count, 0.9, sumZ / count)
+                 : new THREE.Vector3(0, 0.9, 0);
   camMarker.lookAt(target);
   camMarker.rotateX(-Math.PI / 2);
   group.add(camMarker);
@@ -811,14 +863,19 @@ tells the story (distance, height advantage, circling), facing_deg pointing \
 at the opponent (0 = toward -Z, 90 = toward +X, 180 = away, -90 = toward -X).
 - "props": optional static blockers that justify the geography.
 - "camera": position (start at [0, 1.6, 8] eye level unless the shot demands \
-otherwise) and motion from: static, push_in, pull_out, pan_left, pan_right, \
+otherwise), optional "look_at": [x, y, z] aim point — set it whenever the shot \
+is NOT the default front-on rig (reverse shots behind the cast, side profiles, \
+top-downs, rule-of-thirds off-center framing); the rig then yaws freely to \
+aim at that point, and omit it only for the classic -Z front-on shot — plus \
+motion from: static, push_in, pull_out, pan_left, pan_right, \
 tilt_up, orbit, handheld_shake.
 
 Reply with ONE JSON object only, no prose:
 {"scenes": [{"scene_id": 1, "actors": [{"name": "slug", "position": [x, y, z], \
 "height_m": 1.75, "facing_deg": 0, "role": "fighter"}], "props": [{"name": \
 "pillar", "position": [x, y, z], "size": [w, h, d], "kind": "blocker"}], \
-"camera": {"position": [x, y, z], "motion": "push_in"}, "notes": ""}]}
+"camera": {"position": [x, y, z], "look_at": [x, y, z], "motion": "push_in"}, \
+"notes": ""}]}
 
 Cover EVERY scene_id you are given, in order. Never invent scene ids."""
 
@@ -925,7 +982,12 @@ def generate_previs_plan(
             model=settings.llm_model,
             messages=messages,
             temperature=0.2,
-            max_tokens=4096,
+            # Qwen4 on Strata: thinking OFF for pre-vis. The plan is rigid
+            # JSON staging — a <think> block only burns tokens (and with
+            # max_tokens=4096 it truncated 12-18 scene plans into the
+            # deterministic fallback). 8192 leaves room for the full episode.
+            max_tokens=8192,
+            extra_body={"top_k": 20, "reasoning_effort": "none"},
         )
         raw = response.choices[0].message.content or ""
         try:
@@ -961,10 +1023,17 @@ def generate_previs_plan(
 
 
 def _directive_clause(directive: CameraDirective) -> str:
-    """The deterministic 'Camera rig:' sentence stamped into image prompts."""
+    """The deterministic 'Camera rig:' sentence stamped into image prompts.
+
+    The yaw fragment only appears when the rig actually turned (360° shots):
+    legacy -Z rigs (yaw 0.0) produce the EXACT historical clause.
+    """
+    yaw_fragment = (
+        f", yaw {directive.yaw_deg:+.1f}deg" if abs(directive.yaw_deg) > 1e-9 else ""
+    )
     clause = (
         f"{directive.lens_mm:.0f}mm full-frame lens at {directive.cam_height_m:.2f}m camera "
-        f"height, pitch {directive.pitch_deg:+.1f}deg, subject at screen "
+        f"height, pitch {directive.pitch_deg:+.1f}deg{yaw_fragment}, subject at screen "
         f"({directive.subject_screen_x:.2f}, {directive.subject_screen_y:.2f}), "
         f"{directive.distance_m:.1f}m from the cast, {directive.camera_motion} camera move"
     )

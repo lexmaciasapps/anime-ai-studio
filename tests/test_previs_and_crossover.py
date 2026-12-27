@@ -863,3 +863,132 @@ class TestPromptsDocumentCharacterSeries:
         from studio.prompts import DIRECTOR_SYSTEM_PROMPT
 
         assert "character_series" in DIRECTOR_SYSTEM_PROMPT
+
+
+# ---------------------------------------------------------------------------
+# 14. FASE B.2: look_at + 360° camera, no-thinking plan, consistent viewer
+# ---------------------------------------------------------------------------
+
+
+class TestLookAtAndCamera360:
+    """Reverse shots, side profiles, top-down aims and rule-of-thirds framing.
+
+    The legacy -Z rig (no ``look_at`` and the subject centroid in front along
+    -Z) must stay byte-identical; the 360° rig only activates when
+    ``look_at`` is set or the centroid is NOT in front along -Z.
+    """
+
+    def _shot(self, **camera_kwargs: Any) -> PrevisShot:
+        return PrevisShot(
+            scene_id=1,
+            actors=[PrevisActor(name="hero", position=[0.0, 0.0, 0.0], height_m=1.8)],
+            camera=PrevisCamera(**camera_kwargs),
+        )
+
+    def test_reverse_shot_visible_yaw_180(self, tmp_path: Path) -> None:
+        """Camera behind the subject (looking +Z): the actor MUST rasterize
+        and the directive MUST report a ~180° yaw + a yaw clause."""
+        import numpy as np
+
+        from studio.previs import _directive_clause
+
+        shot = self._shot(position=[0.0, 1.6, -8.0])
+        directive = derive_camera_directive(shot, "9:16")
+        assert abs(abs(directive.yaw_deg) - 180.0) < 1.0
+        assert 0.0 <= directive.subject_screen_x <= 1.0
+        assert 0.0 <= directive.subject_screen_y <= 1.0
+        out_block = tmp_path / "b.png"
+        render_shot_previs(shot, "9:16", tmp_path / "d.png", out_block)
+        arr = np.asarray(Image.open(out_block).convert("RGB"))
+        target = np.array(ACTOR_PALETTE[0], dtype=np.uint8)
+        assert np.all(arr == target, axis=-1).sum() > 0
+        assert "yaw" in _directive_clause(directive)
+
+    def test_side_profile_yaw_minus_90_visible(self, tmp_path: Path) -> None:
+        """Side profile (camera on +X): yaw -90°, actor still rasterizes."""
+        import numpy as np
+
+        shot = self._shot(position=[8.0, 1.6, 0.0])
+        directive = derive_camera_directive(shot, "9:16")
+        assert directive.yaw_deg == pytest.approx(-90.0, abs=0.5)
+        out_block = tmp_path / "b.png"
+        render_shot_previs(shot, "9:16", tmp_path / "d.png", out_block)
+        arr = np.asarray(Image.open(out_block).convert("RGB"))
+        target = np.array(ACTOR_PALETTE[0], dtype=np.uint8)
+        assert np.all(arr == target, axis=-1).sum() > 0
+
+    def test_top_down_look_at_stays_finite(self, tmp_path: Path) -> None:
+        """Top-down aim: no NaN, no exception, PNGs still produced."""
+        import math
+
+        shot = self._shot(position=[0.0, 10.0, 0.0], look_at=[0.0, 0.0, 0.0])
+        directive = derive_camera_directive(shot, "9:16")
+        for value in (
+            directive.lens_mm,
+            directive.pitch_deg,
+            directive.yaw_deg,
+            directive.distance_m,
+            directive.subject_screen_x,
+            directive.subject_screen_y,
+        ):
+            assert math.isfinite(value)
+        result = render_shot_previs(shot, "9:16", tmp_path / "d.png", tmp_path / "b.png")
+        assert result.depth_path.is_file() and result.blocking_path.is_file()
+
+    def test_look_at_off_center_rule_of_thirds(self) -> None:
+        """A look_at point displaced from the actor breaks the centered
+        framing (intentional off-center / rule-of-thirds); the legacy +Z ->
+        -Z rig without look_at stays exactly centered with yaw 0."""
+        shot = self._shot(position=[0.0, 1.6, 8.0], look_at=[3.0, 0.9, 0.0])
+        directive = derive_camera_directive(shot, "9:16")
+        assert directive.subject_screen_x != pytest.approx(0.5, abs=0.1)
+
+        legacy = self._shot(position=[0.0, 1.6, 8.0])
+        legacy_directive = derive_camera_directive(legacy, "9:16")
+        assert legacy_directive.subject_screen_x == pytest.approx(0.5, abs=0.02)
+        assert legacy_directive.yaw_deg == 0.0
+
+    def test_legacy_framing_clause_unchanged(self) -> None:
+        """Backward compatibility: yaw 0.0 produces the EXACT historical
+        clause (no 'yaw' fragment anywhere in it)."""
+        from studio.previs import _directive_clause
+
+        shot = self._shot(position=[0.0, 1.6, 8.0])
+        directive = derive_camera_directive(shot, "9:16")
+        assert directive.yaw_deg == 0.0
+        assert "yaw" not in _directive_clause(directive)
+
+    def test_generate_previs_plan_disables_thinking(self) -> None:
+        """Qwen4 on Strata must not burn tokens in <think>: no reasoning +
+        a generous max_tokens so 12-18 scene plans never truncate into the
+        deterministic fallback."""
+        client = _FakeOpenAIClient([json.dumps(_plan_payload([1]))])
+        manifest = ProjectManifest.model_validate(MINIMAL_MANIFEST)
+        generate_previs_plan(manifest, client=client, settings=make_settings())
+        call = client.chat.completions.calls[0]
+        assert call["extra_body"] == {"top_k": 20, "reasoning_effort": "none"}
+        assert call["max_tokens"] >= 8192
+
+    def test_viewer_palette_index_and_look_at(self, tmp_path: Path) -> None:
+        """The viewer colors actors by their index WITHIN the scene (the
+        same mapping the Python blocking PNGs use — never rotating between
+        scenes) and the camera marker/orbit target respect ``cam.look_at``."""
+        plan = PrevisPlan(
+            project_id="x",
+            aspect_ratio="9:16",
+            scenes=[
+                PrevisShot(
+                    scene_id=1,
+                    actors=[
+                        PrevisActor(name="a", position=[-1.0, 0.0, 0.0]),
+                        PrevisActor(name="b", position=[1.0, 0.0, 0.0]),
+                    ],
+                    camera=PrevisCamera(position=[0.0, 1.6, 8.0], look_at=[0.0, 0.9, 0.0]),
+                )
+            ],
+        )
+        html = write_threejs_viewer(plan, tmp_path / "viewer.html").read_text(encoding="utf-8")
+        assert "actorIdx % PALETTE.length" in html
+        assert "cam.look_at" in html
+        # The old scene-index-rotated mapping must be gone.
+        assert "shot.actors.indexOf(actor)" not in html

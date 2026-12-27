@@ -27,6 +27,7 @@ Everything is mocked: no GPU, no network, no model downloads, no ffmpeg.
 
 from __future__ import annotations
 
+import copy
 import io
 import json
 import subprocess
@@ -1306,3 +1307,564 @@ def test_mcp_render_episode_clips_stage_tops_up_missing_plates(
     (project / "00_refs" / "env_dojo_hall.png").write_bytes(png_bytes())
     mcp_server.render_episode("ep1", stage="clips", no_unload=True, auto_qa=False)
     assert ("environments",) not in calls
+
+
+# ---------------------------------------------------------------------------
+# 10. FASE B: env-plate prompt anchor, depth-ControlNet keyframes, CLI --previs
+# ---------------------------------------------------------------------------
+
+#: The SHIPPED depth-ControlNet workflow (Z-Image-Turbo + ImageScale +
+#: ModelPatchLoader + QwenImageDiffsynthControlnet), loaded from the repo so
+#: the patcher is tested against the real graph, not only a synthetic one.
+REAL_DEPTH_WORKFLOW = (
+    Path(__file__).resolve().parents[1] / "workflows" / "depth_control_api.json"
+)
+
+
+def _depth_control_workflow() -> dict[str, Any]:
+    """Synthetic ControlNet Depth workflow (API format, structural only).
+
+    Mirrors the shape every real depth workflow shares: a depth ``LoadImage``
+    (identified by its ``_meta.title``), ``ControlNetApplyAdvanced`` between
+    the CLIP text encoders and the ``KSampler``, an ``EmptySD3LatentImage``
+    and a save node — zero hard-coded ids the patcher may rely on.
+    """
+    return {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "sd21-unet.safetensors"}},
+        "2": {
+            "class_type": "CLIPTextEncode",
+            "_meta": {"title": "positive"},
+            "inputs": {"text": "", "clip": ["9", 0]},
+        },
+        "3": {
+            "class_type": "CLIPTextEncode",
+            "_meta": {"title": "negative"},
+            "inputs": {"text": "", "clip": ["9", 0]},
+        },
+        "4": {
+            "class_type": "LoadImage",
+            "_meta": {"title": "Depth Map"},
+            "inputs": {"image": "old_depth.png"},
+        },
+        "5": {
+            "class_type": "ControlNetLoader",
+            "inputs": {"control_net_name": "control-net.safetensors"},
+        },
+        "6": {
+            "class_type": "ControlNetApplyAdvanced",
+            "inputs": {
+                "positive": ["2", 0],
+                "negative": ["3", 0],
+                "control_net": ["5", 0],
+                "image": ["4", 0],
+                "strength": 0.4,
+            },
+        },
+        "7": {
+            "class_type": "EmptySD3LatentImage",
+            "inputs": {"width": 512, "height": 512, "batch_size": 1},
+        },
+        "8": {
+            "class_type": "KSampler",
+            "inputs": {
+                "model": ["1", 0],
+                "positive": ["6", 0],
+                "negative": ["6", 1],
+                "latent_image": ["7", 0],
+                "seed": 11,
+                "steps": 20,
+                "cfg": 6.0,
+                "sampler_name": "euler",
+                "scheduler": "normal",
+                "denoise": 1.0,
+            },
+        },
+        "9": {"class_type": "CLIPLoader", "inputs": {"clip_name": "clip.safetensors"}},
+        "10": {"class_type": "VAEDecode", "inputs": {"samples": ["8", 0], "vae": ["11", 0]}},
+        "11": {"class_type": "VAELoader", "inputs": {"vae_name": "vae.safetensors"}},
+        "12": {"class_type": "SaveImage", "inputs": {"filename_prefix": "previs", "images": ["10", 0]}},
+    }
+
+
+def _stage_depth_workflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workflow: dict[str, Any]
+) -> Path:
+    """Stage a synthetic depth workflow JSON and point ``depth_control_workflow_path`` at it."""
+    wf_path = tmp_path / "depth_control_api.json"
+    wf_path.write_text(json.dumps(workflow), encoding="utf-8")
+    monkeypatch.setattr(comfy, "depth_control_workflow_path", lambda: wf_path)
+    return wf_path
+
+
+class TestDepthControlWorkflowPatcher:
+    """``patch_depth_control_workflow`` is structural: title-traced depth
+    LoadImage, polarity-traced CLIP encoders, latent resize, seed, optional
+    strength — and NEVER mutates the workflow it receives."""
+
+    def test_patches_without_mutating_original(self) -> None:
+        original = _depth_control_workflow()
+        frozen = copy.deepcopy(original)
+        patched = comfy.patch_depth_control_workflow(
+            original,
+            depth_image="upload_7.png",
+            prompt="a rainy dojo at dawn",
+            negative_prompt="blurry, low quality",
+            width=720,
+            height=1280,
+            seed=4242,
+            strength=0.75,
+        )
+        assert original == frozen  # deepcopy discipline: the input is untouched
+        assert patched is not original
+        # depth LoadImage located by title, fed the uploaded depth map
+        depth_id = comfy.find_nodes_by_title(patched, "Depth Map")[0]
+        assert patched[depth_id]["inputs"]["image"] == "upload_7.png"
+        # CLIP encoders patched through ControlNetApplyAdvanced
+        assert patched["2"]["inputs"]["text"] == "a rainy dojo at dawn"
+        assert patched["3"]["inputs"]["text"] == "blurry, low quality"
+        # latent resized to the reel geometry
+        assert patched["7"]["inputs"]["width"] == 720
+        assert patched["7"]["inputs"]["height"] == 1280
+        # seed + strength
+        assert patched["8"]["inputs"]["seed"] == 4242
+        assert patched["6"]["inputs"]["strength"] == 0.75
+
+    def test_strength_none_keeps_workflow_strength(self) -> None:
+        patched = comfy.patch_depth_control_workflow(
+            _depth_control_workflow(),
+            depth_image="d.png",
+            prompt="p",
+            negative_prompt="n",
+            width=512,
+            height=512,
+            seed=1,
+        )
+        assert patched["6"]["inputs"]["strength"] == 0.4
+
+    def test_depth_node_falls_back_to_single_load_image(self) -> None:
+        """No title match -> the unique LoadImage node is the depth input."""
+        workflow = _depth_control_workflow()
+        workflow["4"]["_meta"] = {"title": "reference plate"}
+        patched = comfy.patch_depth_control_workflow(
+            workflow,
+            depth_image="d.png",
+            prompt="p",
+            negative_prompt="n",
+            width=64,
+            height=64,
+            seed=2,
+        )
+        assert patched["4"]["inputs"]["image"] == "d.png"
+
+    def test_plain_control_net_apply_traces_conditioning(self) -> None:
+        """The simpler ControlNetApply (single 'conditioning' input) also
+        traces to the CLIP encoders without error."""
+        workflow = _depth_control_workflow()
+        workflow["6"] = {
+            "class_type": "ControlNetApply",
+            "inputs": {
+                "conditioning": ["2", 0],
+                "control_net": ["5", 0],
+                "image": ["4", 0],
+                "strength": 0.5,
+            },
+        }
+        workflow["8"]["inputs"]["positive"] = ["6", 0]
+        workflow["8"]["inputs"]["negative"] = ["6", 0]
+        patched = comfy.patch_depth_control_workflow(
+            workflow,
+            depth_image="d.png",
+            prompt="pos",
+            negative_prompt="neg",
+            width=64,
+            height=64,
+            seed=3,
+            strength=0.6,
+        )
+        assert patched["6"]["inputs"]["strength"] == 0.6
+        assert patched["2"]["inputs"]["text"] in ("pos", "neg")
+
+
+class TestRealDepthControlWorkflow:
+    """The SHIPPED ``workflows/depth_control_api.json`` (Z-Image-Turbo +
+    ImageScale + ModelPatchLoader + QwenImageDiffsynthControlnet, CLIP
+    encoders wired straight into the KSampler) patches correctly at 16:9
+    with the full model patch and strength 0.65 — the input is never
+    mutated."""
+
+    def test_real_workflow_patches_at_16_9(self) -> None:
+        original = json.loads(REAL_DEPTH_WORKFLOW.read_text(encoding="utf-8"))
+        frozen = copy.deepcopy(original)
+        patched = comfy.patch_depth_control_workflow(
+            original,
+            depth_image="upload_depth.png",
+            prompt="a rainy Shibuya alley at night, neon reflections",
+            negative_prompt="cartoon, anime, illustration",
+            width=1280,
+            height=720,
+            seed=99,
+            strength=0.65,
+            model_patch=comfy.DEPTH_MODEL_PATCHES["full"],
+        )
+        assert original == frozen  # deepcopy discipline: the input is untouched
+        assert patched is not original
+        # depth LoadImage (title "Depth Map") fed the uploaded depth map
+        depth_id = comfy.find_nodes_by_title(patched, "Depth Map")[0]
+        assert patched[depth_id]["inputs"]["image"] == "upload_depth.png"
+        # the ImageScale fed by the depth LoadImage resized to the 16:9 reel
+        # geometry (the raw depth sheet must match the latent, not stay 216x384)
+        scale_ids = comfy.find_nodes_by_class(patched, "ImageScale")
+        assert len(scale_ids) == 1
+        assert comfy._link_target(patched[scale_ids[0]]["inputs"]["image"]) == depth_id
+        assert patched[scale_ids[0]]["inputs"]["width"] == 1280
+        assert patched[scale_ids[0]]["inputs"]["height"] == 720
+        # latent resized to the same 16:9 geometry
+        latent_ids = comfy.find_nodes_by_class(patched, "EmptySD3LatentImage")
+        assert len(latent_ids) == 1
+        assert patched[latent_ids[0]]["inputs"]["width"] == 1280
+        assert patched[latent_ids[0]]["inputs"]["height"] == 720
+        # ModelPatchLoader switched to the full-quality sheet
+        loader_ids = comfy.find_nodes_by_class(patched, "ModelPatchLoader")
+        assert len(loader_ids) == 1
+        assert patched[loader_ids[0]]["inputs"]["name"] == comfy.DEPTH_MODEL_PATCHES["full"]
+        # strength landed on the QwenImageDiffsynthControlnet node
+        cn_ids = comfy.find_nodes_by_class(patched, "QwenImageDiffsynthControlnet")
+        assert len(cn_ids) == 1
+        assert patched[cn_ids[0]]["inputs"]["strength"] == 0.65
+        # both CLIP encoders patched (KSampler -> encoders, direct wiring)
+        positive, negative = comfy.depth_control_text_encode_nodes(patched)
+        assert (
+            patched[positive]["inputs"]["text"]
+            == "a rainy Shibuya alley at night, neon reflections"
+        )
+        assert patched[negative]["inputs"]["text"] == "cartoon, anime, illustration"
+        # seed landed on the KSampler
+        ksampler_id = comfy.find_nodes_by_class(patched, "KSampler")[0]
+        assert patched[ksampler_id]["inputs"]["seed"] == 99
+
+
+class TestRenderOneImageDepthRoute:
+    """Depth ControlNet activates ONLY for non-v2v, character-less scenes
+    with the workflow JSON installed, a depth map on disk and ``use_depth``;
+    every missing piece degrades cleanly to env-plate Qwen Edit / Z-Image."""
+
+    def _scene_with_depth_map(self, tmp_path: Path, *, name: str) -> tuple[Path, ProjectManifest]:
+        project = _write_project(tmp_path, make_manifest(), name=name)
+        manifest = _load_manifest(project)
+        scene = manifest.scenes[0]
+        scene.previs_depth_path = "00_previs/scene_01_depth.png"
+        depth_file = project / "00_previs" / "scene_01_depth.png"
+        depth_file.parent.mkdir(parents=True, exist_ok=True)
+        depth_file.write_bytes(png_bytes())
+        return project, manifest
+
+    def test_depth_route_uploads_map_and_runs_controlnet(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        project, manifest = self._scene_with_depth_map(tmp_path, name="depth_on")
+        _stage_depth_workflow(tmp_path, monkeypatch, _depth_control_workflow())
+        client, state = make_comfy_mock(view_content=png_bytes(), save_node="195")
+
+        path, _ = comfy._render_one_image(project, manifest.scenes[0], make_settings(), client)
+
+        assert path.is_file()
+        assert state["uploads"] == 1  # the depth map is the only upload
+        sent = state["workflows"][0]
+        assert len(comfy.find_nodes_by_class(sent, "ControlNetApplyAdvanced")) == 1
+        depth_id = comfy.find_nodes_by_title(sent, "Depth Map")[0]
+        assert sent[depth_id]["inputs"]["image"] == "upload_1.png"
+        assert len(comfy.find_nodes_by_class(sent, "EmptySD3LatentImage")) == 1
+
+    def test_missing_workflow_json_degrades_to_z_image(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        project, manifest = self._scene_with_depth_map(tmp_path, name="depth_nowf")
+        monkeypatch.setattr(comfy, "depth_control_workflow_path", lambda: None)
+        client, state = make_comfy_mock(view_content=png_bytes(), save_node="9")
+
+        comfy._render_one_image(project, manifest.scenes[0], make_settings(), client)
+
+        assert state["uploads"] == 0
+        sent = state["workflows"][0]
+        assert comfy.find_nodes_by_class(sent, "ControlNetApplyAdvanced") == []
+        assert len(comfy.find_nodes_by_class(sent, "EmptySD3LatentImage")) == 1
+
+    def test_missing_depth_file_degrades_to_z_image(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        project, manifest = self._scene_with_depth_map(tmp_path, name="depth_nofile")
+        _stage_depth_workflow(tmp_path, monkeypatch, _depth_control_workflow())
+        (project / "00_previs" / "scene_01_depth.png").unlink()  # manifest points nowhere
+        client, state = make_comfy_mock(view_content=png_bytes(), save_node="9")
+
+        comfy._render_one_image(project, manifest.scenes[0], make_settings(), client)
+
+        assert state["uploads"] == 0
+        sent = state["workflows"][0]
+        assert comfy.find_nodes_by_class(sent, "ControlNetApplyAdvanced") == []
+
+    def test_character_scene_keeps_qwen_edit(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Scenes WITH character_refs never take the depth route: Qwen Edit +
+        cast portraits keep priority even with a depth map on disk."""
+        project = _write_project(
+            tmp_path,
+            make_manifest(characters=["Levi"]),
+            name="depth_chars",
+        )
+        (project / "00_refs" / "levi_real.png").write_bytes(png_bytes())
+        data = json.loads((project / "manifest.json").read_text(encoding="utf-8"))
+        data["scenes"][0]["character_refs"] = ["levi"]
+        data["scenes"][0]["previs_depth_path"] = "00_previs/scene_01_depth.png"
+        (project / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+        depth_file = project / "00_previs" / "scene_01_depth.png"
+        depth_file.parent.mkdir(parents=True, exist_ok=True)
+        depth_file.write_bytes(png_bytes())
+        manifest = ProjectManifest.model_validate(data)
+        _stage_depth_workflow(tmp_path, monkeypatch, _depth_control_workflow())
+        client, state = make_comfy_mock(view_content=png_bytes(), save_node="195")
+
+        comfy._render_one_image(
+            project, manifest.scenes[0], make_settings(), client, manifest=manifest
+        )
+
+        assert state["uploads"] == 1  # the cast portrait only
+        sent = state["workflows"][0]
+        assert comfy.find_nodes_by_class(sent, "ControlNetApplyAdvanced") == []
+        assert comfy.find_nodes_by_class(sent, "TextEncodeQwenImageEditPlus")
+
+    def test_use_depth_false_skips_the_route(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        project, manifest = self._scene_with_depth_map(tmp_path, name="depth_off")
+        _stage_depth_workflow(tmp_path, monkeypatch, _depth_control_workflow())
+        client, state = make_comfy_mock(view_content=png_bytes(), save_node="9")
+
+        comfy._render_one_image(
+            project, manifest.scenes[0], make_settings(), client, use_depth=False
+        )
+
+        assert state["uploads"] == 0
+        sent = state["workflows"][0]
+        assert comfy.find_nodes_by_class(sent, "ControlNetApplyAdvanced") == []
+
+
+class TestDepthModeSelection:
+    """``depth_mode`` picks the depth-ControlNet model patch end to end and
+    rejects unknown modes with a clear ValueError BEFORE any GPU upload;
+    the depth route never activates inside ``v2v_mode``."""
+
+    def test_invalid_depth_mode_raises_before_upload(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        project, manifest = TestRenderOneImageDepthRoute()._scene_with_depth_map(
+            tmp_path, name="depth_bogus"
+        )
+        _stage_depth_workflow(tmp_path, monkeypatch, _depth_control_workflow())
+        client, state = make_comfy_mock(view_content=png_bytes(), save_node="9")
+
+        with pytest.raises(ValueError, match="depth_mode"):
+            comfy._render_one_image(
+                project, manifest.scenes[0], make_settings(), client, depth_mode="ultra"
+            )
+
+        assert state["uploads"] == 0  # failed before touching the GPU
+
+    def test_render_images_invalid_depth_mode_raises(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Fail-fast at the public boundary: the ValueError escapes
+        render_images instead of being swallowed as a per-scene failure."""
+        project, manifest = TestRenderOneImageDepthRoute()._scene_with_depth_map(
+            tmp_path, name="depth_bogus2"
+        )
+        _stage_depth_workflow(tmp_path, monkeypatch, _depth_control_workflow())
+        client, state = make_comfy_mock(view_content=png_bytes(), save_node="9")
+
+        with pytest.raises(ValueError, match="depth_mode"):
+            comfy.render_images(
+                project,
+                manifest,
+                settings=make_settings(),
+                client=client,
+                depth_mode="ultra",
+            )
+
+        assert state["uploads"] == 0
+
+    def test_depth_mode_full_sends_full_model_patch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """End-to-end: depth_mode='full' reaches the shipped workflow's
+        ModelPatchLoader through _render_one_image -> patcher, and the
+        ImageScale rides the 9:16 Z-Image geometry."""
+        project, manifest = TestRenderOneImageDepthRoute()._scene_with_depth_map(
+            tmp_path, name="depth_full"
+        )
+        real = json.loads(REAL_DEPTH_WORKFLOW.read_text(encoding="utf-8"))
+        _stage_depth_workflow(tmp_path, monkeypatch, real)
+        client, state = make_comfy_mock(view_content=png_bytes(), save_node="9")
+
+        comfy._render_one_image(
+            project, manifest.scenes[0], make_settings(), client, depth_mode="full"
+        )
+
+        sent = state["workflows"][0]
+        assert state["uploads"] == 1  # the depth map is the only upload
+        loader_ids = comfy.find_nodes_by_class(sent, "ModelPatchLoader")
+        assert len(loader_ids) == 1
+        assert sent[loader_ids[0]]["inputs"]["name"] == comfy.DEPTH_MODEL_PATCHES["full"]
+        scale_ids = comfy.find_nodes_by_class(sent, "ImageScale")
+        assert len(scale_ids) == 1
+        assert sent[scale_ids[0]]["inputs"]["width"] == comfy.Z_IMAGE_WIDTH
+        assert sent[scale_ids[0]]["inputs"]["height"] == comfy.Z_IMAGE_HEIGHT
+
+    def test_v2v_mode_never_takes_the_depth_route(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Docstring contract: the depth route activates ONLY outside
+        v2v_mode — a v2v scene with a depth map on disk falls through to
+        the environment routes without uploading the map."""
+        project, manifest = TestRenderOneImageDepthRoute()._scene_with_depth_map(
+            tmp_path, name="depth_v2v"
+        )
+        manifest.v2v_mode = True
+        _stage_depth_workflow(tmp_path, monkeypatch, _depth_control_workflow())
+        client, state = make_comfy_mock(view_content=png_bytes(), save_node="9")
+
+        comfy._render_one_image(
+            project, manifest.scenes[0], make_settings(), client, v2v_mode=True
+        )
+
+        assert state["uploads"] == 0  # no depth upload: Z-Image T2I route
+        sent = state["workflows"][0]
+        assert comfy.find_nodes_by_class(sent, "ControlNetApplyAdvanced") == []
+
+
+class TestEnvPlatePromptAnchor:
+    """The environment-only Qwen Edit branch anchors the plate as picture 1
+    with an explicit continuity clause (and appends the QA retry note)."""
+
+    ANCHOR = (
+        "Keep the exact location, sky, lighting and color palette shown in picture 1."
+    )
+
+    def _env_project(self, tmp_path: Path, *, name: str, image_prompt: str | None = None) -> Path:
+        project = _write_project(
+            tmp_path, make_manifest(locations={"Dojo Hall": "dojo"}), name=name
+        )
+        (project / "00_refs" / "env_dojo_hall.png").write_bytes(png_bytes())
+        data = json.loads((project / "manifest.json").read_text(encoding="utf-8"))
+        data["scenes"][0]["location_id"] = "dojo_hall"
+        if image_prompt is not None:
+            data["scenes"][0]["image_prompt"] = image_prompt
+        (project / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+        return project
+
+    def test_prompt_anchors_picture_1(self, tmp_path: Path) -> None:
+        project = self._env_project(tmp_path, name="env_anchor")
+        manifest = _load_manifest(project)
+        client, state = make_comfy_mock(view_content=png_bytes(), save_node="195")
+
+        results = comfy.render_images(
+            project, manifest, settings=make_settings(), client=client, scene=1
+        )
+
+        assert results[0].status == "rendered"
+        prompt = json.dumps(state["workflows"][0])
+        assert self.ANCHOR in prompt
+
+    def test_duplicate_picture_1_clause_is_not_stamped_twice(self, tmp_path: Path) -> None:
+        project = self._env_project(
+            tmp_path,
+            name="env_dedup",
+            image_prompt=(
+                "Empty hallway at dawn. Keep the exact location, sky, lighting "
+                "and color palette shown in picture 1."
+            ),
+        )
+        manifest = _load_manifest(project)
+        client, state = make_comfy_mock(view_content=png_bytes(), save_node="195")
+
+        comfy.render_images(project, manifest, settings=make_settings(), client=client, scene=1)
+
+        prompt = json.dumps(state["workflows"][0])
+        assert prompt.count(self.ANCHOR) == 1
+
+    def test_qa_note_is_appended(self, tmp_path: Path) -> None:
+        project = self._env_project(tmp_path, name="env_qa")
+        manifest = _load_manifest(project)
+        client, state = make_comfy_mock(view_content=png_bytes(), save_node="195")
+
+        comfy._render_one_image(
+            project,
+            manifest.scenes[0],
+            make_settings(),
+            client,
+            qa_note=", exactly one figure, no extra people",
+        )
+
+        prompt = json.dumps(state["workflows"][0])
+        assert "exactly one figure, no extra people" in prompt
+
+
+def test_z_image_prompt_appends_qa_note(tmp_path: Path) -> None:
+    """The Z-Image T2I fallback also carries the QA retry note (it used to
+    drop it entirely on the environment-only routes)."""
+    project = _write_project(tmp_path, make_manifest(), name="zqa_note")
+    manifest = _load_manifest(project)
+    client, state = make_comfy_mock(view_content=png_bytes(), save_node="9")
+
+    comfy._render_one_image(
+        project,
+        manifest.scenes[0],
+        make_settings(),
+        client,
+        qa_note=", no text overlays",
+    )
+
+    prompt = json.dumps(state["workflows"][0])
+    assert "no text overlays" in prompt
+
+
+class TestCliBuildPrevisFlag:
+    """``studio build --previs`` runs the FASE B 3D pre-vis right before the
+    images stage; the default (and ``--no-previs``) never touches it."""
+
+    def test_previs_flag_runs_before_images(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        project = _write_project(tmp_path, make_manifest(), name="cli_previs")
+        calls: list[tuple] = []
+        monkeypatch.setattr(
+            cli, "render", lambda project_dir, **kw: calls.append(("render", kw))
+        )
+        monkeypatch.setattr(
+            cli, "build_previs", lambda project_dir, **kw: calls.append(("previs", project_dir))
+        )
+        result = CliRunner().invoke(
+            cli.app,
+            ["build", str(project), "--previs", "--stop-after-images", "--no-unload"],
+        )
+        assert result.exit_code == 0, result.output
+        assert [name for name, _ in calls] == ["previs", "render"]
+        assert calls[1][1]["stage"] == "images"
+
+    def test_default_skips_previs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        project = _write_project(tmp_path, make_manifest(), name="cli_noprevis")
+        calls: list[tuple] = []
+        monkeypatch.setattr(
+            cli, "render", lambda project_dir, **kw: calls.append(("render", kw))
+        )
+        monkeypatch.setattr(
+            cli, "build_previs", lambda project_dir, **kw: calls.append(("previs", project_dir))
+        )
+        result = CliRunner().invoke(
+            cli.app,
+            ["build", str(project), "--stop-after-images", "--no-unload"],
+        )
+        assert result.exit_code == 0, result.output
+        assert [name for name, _ in calls] == ["render"]

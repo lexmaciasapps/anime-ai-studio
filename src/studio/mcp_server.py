@@ -486,6 +486,7 @@ def render_episode(
     auto_qa: bool = True,
     no_refs: bool = False,
     web_refs: bool = True,
+    depth_mode: str = "lite",
 ) -> dict:
     """Render keyframes and clips through ComfyUI (stage: all|images|clips).
 
@@ -513,6 +514,9 @@ def render_episode(
     search context; existing references are never overwritten); set it False
     to cast from whatever 00_refs/ already holds. Either way the Director's
     casting sheets are reconciled against the references on disk before casting.
+    ``depth_mode`` selects the FASE B depth-ControlNet model patch for
+    character-less pre-vis keyframes: "lite" (default, 8-step distilled
+    sheet) or "full" (full-quality variant); anything else raises ValueError.
     The summary gains ``qa_audit`` (per-keyframe verdicts) and ``qa_retry``
     (re-render outcomes) keys when the audit runs.
     """
@@ -659,6 +663,7 @@ def render_episode(
                 force=force,
                 use_refs=not no_refs,
                 video_backend=video_backend,
+                depth_mode=depth_mode,
             )
             summary["images"] = _asset_rows(raw_image_results)
             # Auto-QA (mirrors the CLI): audit every keyframe with one VLM

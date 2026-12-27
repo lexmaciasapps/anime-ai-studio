@@ -703,7 +703,12 @@ def test_render_and_build_help_advertise_the_ref2va_backend() -> None:
 
     runner = CliRunner()
     for command in ("render", "build"):
-        result = runner.invoke(cli.app, [command, "--help"])
+        # Render wider than CliRunner's 80-column default: the help table
+        # folds the backend choice list to the terminal width, so at 80
+        # columns a new option can push 'minimax_h3_ref2va' across a
+        # wrap/truncation boundary even though the option fully advertises
+        # it. The assertion is about the help text, not the layout.
+        result = runner.invoke(cli.app, [command, "--help"], env={"COLUMNS": "120"})
         assert result.exit_code == 0
         assert "--backend" in result.output
         assert "minimax_h3_ref2va" in result.output

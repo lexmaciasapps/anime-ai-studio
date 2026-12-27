@@ -1,0 +1,231 @@
+{
+  "9": {
+    "inputs": {
+      "filename_prefix": "ComfyUI",
+      "images": [
+        "65",
+        0
+      ]
+    },
+    "class_type": "SaveImage",
+    "_meta": {
+      "title": "Save Image",
+      "cnr_id": "comfy-core",
+      "ver": "0.50.0"
+    }
+  },
+  "62": {
+    "inputs": {
+      "clip_name": "qwen_3_4b.safetensors",
+      "type": "lumina2",
+      "device": "default"
+    },
+    "class_type": "CLIPLoader",
+    "_meta": {
+      "title": "Load CLIP",
+      "cnr_id": "comfy-core",
+      "ver": "0.50.0"
+    }
+  },
+  "63": {
+    "inputs": {
+      "vae_name": "ae.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "Load VAE",
+      "cnr_id": "comfy-core",
+      "ver": "0.50.0"
+    }
+  },
+  "65": {
+    "inputs": {
+      "samples": [
+        "70",
+        0
+      ],
+      "vae": [
+        "63",
+        0
+      ]
+    },
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "VAE Decode",
+      "cnr_id": "comfy-core",
+      "ver": "0.50.0"
+    }
+  },
+  "66": {
+    "inputs": {
+      "unet_name": "z_image_turbo_bf16.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "Load Diffusion Model",
+      "cnr_id": "comfy-core",
+      "ver": "0.50.0"
+    }
+  },
+  "67": {
+    "inputs": {
+      "text": "35mm film still from a live-action dark fantasy movie, medium close-up portrait of a handsome young Japanese man in his early 20s with sharp features and a cold arrogant smirk, short spiky muted dusty-pink hair with dark shaved undercut sides, symmetrical jet-black ink tribal markings tattooed across his forehead, nose bridge, cheeks and chin, piercing glowing blood-red eyes with dark eyeliner shadows, wearing a wet loose ivory-white Japanese kimono with thick black lapel collar and dark scarf, standing at night in rainy 1989 Shibuya Tokyo with blurred neon signs behind him, wet skin texture, raindrops on hair and face, dramatic teal and crimson rim lighting, 85mm anamorphic lens, shallow depth of field, photorealistic cinema",
+      "clip": [
+        "62",
+        0
+      ]
+    },
+    "class_type": "CLIPTextEncode",
+    "_meta": {
+      "title": "CLIP Text Encode (Prompt)",
+      "cnr_id": "comfy-core",
+      "ver": "0.50.0"
+    }
+  },
+  "68": {
+    "inputs": {
+      "width": 720,
+      "height": 1280,
+      "batch_size": 1
+    },
+    "class_type": "EmptySD3LatentImage",
+    "_meta": {
+      "title": "EmptySD3LatentImage",
+      "cnr_id": "comfy-core",
+      "ver": "0.50.0"
+    }
+  },
+  "69": {
+    "inputs": {
+      "shift": 3,
+      "sampling": "flow",
+      "model": [
+        "66",
+        0
+      ]
+    },
+    "class_type": "ModelSamplingAuraFlow",
+    "_meta": {
+      "title": "ModelSamplingAuraFlow",
+      "cnr_id": "comfy-core",
+      "ver": "0.50.0"
+    }
+  },
+  "70": {
+    "inputs": {
+      "seed": 744572988746161,
+      "steps": 8,
+      "cfg": 1,
+      "sampler_name": "res_multistep",
+      "scheduler": "simple",
+      "denoise": 1,
+      "model": [
+        "75",
+        0
+      ],
+      "positive": [
+        "67",
+        0
+      ],
+      "negative": [
+        "71",
+        0
+      ],
+      "latent_image": [
+        "68",
+        0
+      ]
+    },
+    "class_type": "KSampler",
+    "_meta": {
+      "title": "KSampler",
+      "cnr_id": "comfy-core",
+      "ver": "0.50.0"
+    }
+  },
+  "71": {
+    "inputs": {
+      "text": "cartoon, anime, illustration, 2d, cgi, 3d render, video game, drawing, painting, cel shading, smooth plastic skin, oversaturated, watermark, logo, text overlay, distorted anatomy, extra limbs, low resolution, blurry\n",
+      "clip": [
+        "62",
+        0
+      ]
+    },
+    "class_type": "CLIPTextEncode",
+    "_meta": {
+      "title": "CLIP Text Encode (Prompt)",
+      "cnr_id": "comfy-core",
+      "ver": "0.50.0"
+    }
+  },
+  "72": {
+    "inputs": {
+      "image": "images (2).jpeg"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "Depth Map",
+      "cnr_id": "comfy-core",
+      "ver": "0.50.0"
+    }
+  },
+  "73": {
+    "inputs": {
+      "upscale_method": "lanczos",
+      "width": 720,
+      "height": 1280,
+      "crop": "disabled",
+      "image": [
+        "72",
+        0
+      ]
+    },
+    "class_type": "ImageScale",
+    "_meta": {
+      "title": "Upscale Image",
+      "cnr_id": "comfy-core",
+      "ver": "0.50.0"
+    }
+  },
+  "74": {
+    "inputs": {
+      "name": "Z-Image-Turbo-Fun-Controlnet-Union-2.1-lite-2602-8steps.safetensors"
+    },
+    "class_type": "ModelPatchLoader",
+    "_meta": {
+      "title": "Load Model Patch",
+      "cnr_id": "comfy-core",
+      "ver": "0.50.0"
+    }
+  },
+  "75": {
+    "inputs": {
+      "strength": 0.7,
+      "start_percent": 0,
+      "end_percent": 1,
+      "model": [
+        "69",
+        0
+      ],
+      "model_patch": [
+        "74",
+        0
+      ],
+      "vae": [
+        "63",
+        0
+      ],
+      "image": [
+        "73",
+        0
+      ]
+    },
+    "class_type": "QwenImageDiffsynthControlnet",
+    "_meta": {
+      "title": "Apply Qwen Image DiffSynth ControlNet",
+      "cnr_id": "comfy-core",
+      "ver": "0.50.0"
+    }
+  }
+}

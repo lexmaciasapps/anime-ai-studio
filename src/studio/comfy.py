@@ -71,6 +71,15 @@ MINIMAX_H3_REF2VA_WORKFLOW = "minimax_h3_ref2va_api.json"
 #: keyframe render proceeds on the numeric Camera rig directives alone.
 DEPTH_CONTROL_WORKFLOW = "depth_control_api.json"
 
+#: FASE B depth-ControlNet model patches (Z-Image-Turbo-Fun-Controlnet-Union
+#: 2.1, 8-step route): ``depth_mode`` selects one for the workflow's
+#: ``ModelPatchLoader`` node — "lite" is the distilled sheet the shipped
+#: workflow installs by default, "full" the full-quality variant.
+DEPTH_MODEL_PATCHES: dict[str, str] = {
+    "lite": "Z-Image-Turbo-Fun-Controlnet-Union-2.1-lite-2602-8steps.safetensors",
+    "full": "Z-Image-Turbo-Fun-Controlnet-Union-2.1-2602-8steps.safetensors",
+}
+
 # Z-Image-Turbo native keyframe resolution (the spec pins environment shots to it).
 Z_IMAGE_WIDTH = 720
 Z_IMAGE_HEIGHT = 1280
@@ -521,6 +530,157 @@ def patch_z_image_workflow(
     latent = _require_single(patched, "EmptySD3LatentImage")
     patched[latent]["inputs"]["width"] = width
     patched[latent]["inputs"]["height"] = height
+    patched[_require_single(patched, "KSampler")]["inputs"]["seed"] = seed
+    return patched
+
+
+def _trace_conditioning(
+    workflow: dict[str, Any], node_id: str, input_key: str, target_class: str
+) -> str | None:
+    """Follow ``input_key`` links through ControlNet nodes until ``target_class``.
+
+    Like :func:`_trace_to_class`, intermediate conditioning nodes are
+    traversed via their ``conditioning`` input — but ``ControlNetApply`` /
+    ``ControlNetApplyAdvanced`` nodes first offer the SAME-polarity branch
+    (``positive`` / ``negative``) and only then fall back to ``conditioning``
+    (the plain ``ControlNetApply`` shape, which carries a single conditioning
+    link for both polarities).
+    """
+    seen: set[str] = set()
+    current, key = node_id, input_key
+    while current not in seen:
+        seen.add(current)
+        node = workflow.get(current)
+        if not isinstance(node, dict):
+            return None
+        link = _link_target((node.get("inputs") or {}).get(key))
+        if link is None:
+            return None
+        target = workflow.get(link)
+        if not isinstance(target, dict):
+            return None
+        if target.get("class_type") == target_class:
+            return link
+        if target.get("class_type") in ("ControlNetApply", "ControlNetApplyAdvanced"):
+            t_inputs = target.get("inputs") or {}
+            next_key = next(
+                (
+                    candidate
+                    for candidate in (key, "conditioning")
+                    if _link_target(t_inputs.get(candidate)) is not None
+                ),
+                None,
+            )
+            if next_key is None:
+                return None
+            current, key = link, next_key
+            continue
+        current, key = link, "conditioning"
+    return None
+
+
+def depth_control_text_encode_nodes(workflow: dict[str, Any]) -> tuple[str, str]:
+    """Return ``(positive_id, negative_id)`` CLIPTextEncode ids for a
+    depth-ControlNet workflow: KSampler -> ControlNetApply[Advanced] -> encoders.
+    """
+    ksampler = _require_single(workflow, "KSampler")
+    positive = _trace_conditioning(workflow, ksampler, "positive", "CLIPTextEncode")
+    negative = _trace_conditioning(workflow, ksampler, "negative", "CLIPTextEncode")
+    if positive is None or negative is None:
+        raise ValueError(
+            "could not trace the depth-ControlNet positive/negative text encoders"
+        )
+    return positive, negative
+
+
+def patch_depth_control_workflow(
+    workflow: dict[str, Any],
+    *,
+    depth_image: str,
+    prompt: str,
+    negative_prompt: str,
+    width: int,
+    height: int,
+    seed: int,
+    strength: float | None = None,
+    model_patch: str | None = None,
+) -> dict[str, Any]:
+    """Patch a ControlNet Depth workflow for a FASE B pre-vis depth map.
+
+    Purely structural — zero hard-coded node ids, every node located by class
+    or ``_meta.title``:
+
+    * the depth ``LoadImage`` is the one whose ``_meta.title`` contains
+      "depth" (case-insensitive), else the unique ``LoadImage`` node;
+    * an ``ImageScale`` node fed by that depth ``LoadImage`` is resized to
+      the reel geometry (the raw depth sheet must land at the same size as
+      the latent — critical for 16:9, where a 720x1280 sheet has to become
+      1280x720);
+    * the positive/negative ``CLIPTextEncode`` nodes are traced from the
+      ``KSampler`` through ``ControlNetApply``/``ControlNetApplyAdvanced``
+      (or wired straight into it, as the shipped Z-Image depth workflow);
+    * ``EmptySD3LatentImage`` (or ``EmptyLatentImage``) is resized to the
+      reel geometry;
+    * ``model_patch`` (when given) replaces the ``ModelPatchLoader`` node's
+      ``name`` — the depth-ControlNet sheet the workflow applies;
+    * ``strength`` is written only when given AND a ControlNet node exists
+      (``ControlNetApply`` / ``ControlNetApplyAdvanced`` /
+      ``QwenImageDiffsynthControlnet``; a workflow without ControlNet keeps
+      its own defaults);
+    * the seed lands on the ``KSampler``.
+
+    The input workflow is never mutated (deepcopy discipline).
+    """
+    patched = copy.deepcopy(workflow)
+
+    depth_nodes = [
+        node_id
+        for node_id, node in patched.items()
+        if isinstance(node, dict)
+        and node.get("class_type") == "LoadImage"
+        and "depth" in str((node.get("_meta") or {}).get("title", "")).lower()
+    ]
+    depth_id = depth_nodes[0] if depth_nodes else _require_single(patched, "LoadImage")
+    patched[depth_id]["inputs"]["image"] = depth_image
+
+    # The depth LoadImage usually feeds an ImageScale node: resize THAT node
+    # to the reel geometry as well, or the depth sheet stays at its native
+    # size and the ControlNet condition no longer matches the latent.
+    for node in patched.values():
+        if (
+            isinstance(node, dict)
+            and node.get("class_type") == "ImageScale"
+            and _link_target((node.get("inputs") or {}).get("image")) == depth_id
+        ):
+            node["inputs"]["width"] = width
+            node["inputs"]["height"] = height
+
+    positive, negative = depth_control_text_encode_nodes(patched)
+    patched[positive]["inputs"]["text"] = prompt
+    patched[negative]["inputs"]["text"] = negative_prompt
+
+    latent_ids = find_nodes_by_class(patched, "EmptySD3LatentImage") or find_nodes_by_class(
+        patched, "EmptyLatentImage"
+    )
+    if latent_ids:
+        patched[latent_ids[0]]["inputs"]["width"] = width
+        patched[latent_ids[0]]["inputs"]["height"] = height
+
+    if model_patch is not None:
+        patch_loader_ids = find_nodes_by_class(patched, "ModelPatchLoader")
+        if patch_loader_ids:
+            patched[patch_loader_ids[0]]["inputs"]["name"] = model_patch
+
+    if strength is not None:
+        apply_ids = (
+            find_nodes_by_class(patched, "ControlNetApply")
+            + find_nodes_by_class(patched, "ControlNetApplyAdvanced")
+            + find_nodes_by_class(patched, "QwenImageDiffsynthControlnet")
+        )
+        for apply_id in apply_ids:
+            if "strength" in (patched[apply_id].get("inputs") or {}):
+                patched[apply_id]["inputs"]["strength"] = strength
+
     patched[_require_single(patched, "KSampler")]["inputs"]["seed"] = seed
     return patched
 
@@ -2399,8 +2559,15 @@ def _render_one_image(
     use_refs: bool = True,
     character_profiles: dict[str, str] | None = None,
     qa_note: str = "",
+    use_depth: bool = True,
+    depth_mode: str = "lite",
     manifest: ProjectManifest | None = None,
 ) -> tuple[Path, int]:
+    if depth_mode not in DEPTH_MODEL_PATCHES:
+        raise ValueError(
+            f"unknown depth_mode '{depth_mode}' "
+            f"(expected one of: {', '.join(sorted(DEPTH_MODEL_PATCHES))})"
+        )
     base_url = settings.comfyui_url
     client_id = uuid.uuid4().hex
     seed = scene.seed
@@ -2543,6 +2710,28 @@ def _render_one_image(
             seed=seed,
         )
     else:
+        # FASE B depth-ControlNet route: a pre-vis depth map pins the exact
+        # staging geometry (camera position, actor placement, scale) before a
+        # single pixel is generated. Priority inside the no-character branch:
+        # depth ControlNet > env-plate Qwen Edit > Z-Image T2I. It activates
+        # ONLY outside v2v_mode, for character-less scenes, with the workflow
+        # JSON installed and the depth map on disk; every missing piece falls
+        # through to the next route (never an error).
+        depth_workflow_path = (
+            depth_control_workflow_path()
+            if (
+                use_depth
+                and not v2v_mode
+                and not scene.character_refs
+                and scene.previs_depth_path
+            )
+            else None
+        )
+        depth_map = (
+            project_dir / scene.previs_depth_path
+            if depth_workflow_path is not None and scene.previs_depth_path
+            else None
+        )
         # FASE A Continuity Engine: an environment-only scene with a location
         # plate on disk grounds the shot through Qwen Edit (the empty plate
         # rides as picture 1) instead of pure Z-Image T2I — the sky, ground
@@ -2552,11 +2741,37 @@ def _render_one_image(
             if manifest is not None and scene.location_id
             else None
         )
-        if env_plate is not None:
+        qa_note_clean = qa_note.strip().lstrip(",").strip()
+        if depth_workflow_path is not None and depth_map is not None and depth_map.is_file():
+            depth_prompt = scene.image_prompt
+            if qa_note_clean:
+                depth_prompt = f"{depth_prompt} {qa_note_clean}"
+            workflow = patch_depth_control_workflow(
+                json.loads(depth_workflow_path.read_text(encoding="utf-8")),
+                depth_image=upload_image(client, base_url, depth_map),
+                prompt=depth_prompt,
+                negative_prompt=scene.negative_prompt,
+                width=Z_IMAGE_LANDSCAPE_WIDTH if landscape else Z_IMAGE_WIDTH,
+                height=Z_IMAGE_LANDSCAPE_HEIGHT if landscape else Z_IMAGE_HEIGHT,
+                seed=seed,
+                model_patch=DEPTH_MODEL_PATCHES[depth_mode],
+            )
+        elif env_plate is not None:
+            # The plate IS picture 1: anchor the shot to it explicitly (and
+            # skip the clause when the prompt already references picture 1,
+            # so it is never stamped twice).
+            prompt = scene.image_prompt
+            if "picture 1" not in prompt.lower():
+                prompt = (
+                    f"{prompt} Keep the exact location, sky, lighting and "
+                    f"color palette shown in picture 1."
+                )
+            if qa_note_clean:
+                prompt = f"{prompt} {qa_note_clean}"
             workflow = patch_qwen_edit_workflow(
                 load_workflow(QWEN_WORKFLOW),
                 uploaded_images=[upload_image(client, base_url, env_plate)],
-                prompt=scene.image_prompt,
+                prompt=prompt,
                 negative_prompt=V2V_SAFE_NEGATIVE,
                 seed=seed,
             )
@@ -2565,9 +2780,12 @@ def _render_one_image(
             # environment path switches to its landscape resolution for 16:9 reels.
             width = Z_IMAGE_LANDSCAPE_WIDTH if landscape else Z_IMAGE_WIDTH
             height = Z_IMAGE_LANDSCAPE_HEIGHT if landscape else Z_IMAGE_HEIGHT
+            prompt = scene.image_prompt
+            if qa_note_clean:
+                prompt = f"{prompt} {qa_note_clean}"
             workflow = patch_z_image_workflow(
                 load_workflow(Z_IMAGE_WORKFLOW),
-                prompt=scene.image_prompt,
+                prompt=prompt,
                 negative_prompt=scene.negative_prompt,
                 width=width,
                 height=height,
@@ -2655,11 +2873,20 @@ def render_images(
     force: bool = False,
     use_refs: bool = True,
     video_backend: str = "auto",
+    use_depth: bool = True,
+    depth_mode: str = "lite",
 ) -> list[SceneRenderResult]:
     """Render keyframes for every selected scene (stage ``images``).
 
     Scenes with ``character_refs`` go through Qwen Edit (1-3 characters); scenes
-    without references go through Z-Image-Turbo text-to-image. In ``v2v_mode``
+    without references go through Z-Image-Turbo text-to-image. Character-less
+    scenes with a FASE B pre-vis depth map on disk AND the depth-ControlNet
+    workflow installed instead render through ControlNet Depth (``use_depth``),
+    then fall back to the env-plate Qwen Edit route, then Z-Image-Turbo.
+    ``depth_mode`` picks the depth-ControlNet model patch applied to the
+    workflow's ``ModelPatchLoader`` node (``"lite"`` default, ``"full"`` for
+    the full-quality sheet; anything else raises ``ValueError``). In
+    ``v2v_mode``
     manifests, a scene whose ``source_frame_path`` is on disk instead renders
     through Qwen Edit over that source frame (Bloque 7: shot-for-shot live-action
     remake of the source composition). ``use_refs=False`` (``studio render
@@ -2674,6 +2901,11 @@ def render_images(
     animates the ``00_refs`` portraits directly, so no Qwen Edit face-fusion
     keyframe (and no Auto-QA/Supervisor pass on a Ref2VA prompt) is needed.
     """
+    if depth_mode not in DEPTH_MODEL_PATCHES:
+        raise ValueError(
+            f"unknown depth_mode '{depth_mode}' "
+            f"(expected one of: {', '.join(sorted(DEPTH_MODEL_PATCHES))})"
+        )
     settings = settings or get_settings()
     selected = {
         candidate.scene_id
@@ -2723,6 +2955,8 @@ def render_images(
                     manifest.v2v_mode,
                     use_refs,
                     manifest.character_profiles,
+                    use_depth=use_depth,
+                    depth_mode=depth_mode,
                     manifest=manifest,
                 )
             except _RENDER_ERRORS as exc:

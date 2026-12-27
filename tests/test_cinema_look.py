@@ -217,7 +217,7 @@ def _flf2v_env(
 
     def fake_render_one_image(
         project_dir, scene, settings, client, landscape, v2v, use_refs, profiles,
-        manifest=None,
+        use_depth=True, depth_mode="lite", manifest=None,
     ):
         keyframe = (
             project_dir / "01_images" / comfy.scene_asset_filename(scene.scene_id, "png")

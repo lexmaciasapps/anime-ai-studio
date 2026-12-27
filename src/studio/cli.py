@@ -1144,6 +1144,18 @@ def render(
             ),
         ),
     ] = False,
+    depth_mode: Annotated[
+        Literal["lite", "full"],
+        typer.Option(
+            "--depth-mode",
+            help=(
+                "FASE B depth-ControlNet model patch for character-less "
+                "pre-vis keyframes: 'lite' (default) is the 8-step distilled "
+                "ControlNet sheet the workflow installs, 'full' the "
+                "full-quality variant."
+            ),
+        ),
+    ] = "lite",
 ) -> None:
     """Full pipeline: refs -> cast -> keyframes (images) -> Wan 2.2 clips (clips)."""
     manifest = _load_manifest(project_dir)
@@ -1301,6 +1313,7 @@ def render(
                 force=force,
                 use_refs=not no_refs,
                 video_backend=backend,
+                depth_mode=depth_mode,
             )
             failures += _print_results(
                 "images", _result_rows(image_results, lambda r: f"scene {r.scene_id:02d}")
@@ -2021,8 +2034,29 @@ def build(
             ),
         ),
     ] = False,
+    previs_step: Annotated[
+        bool,
+        typer.Option(
+            "--previs/--no-previs",
+            help="Run FASE B 3D spatial pre-vis before rendering keyframes.",
+        ),
+    ] = False,
+    depth_mode: Annotated[
+        Literal["lite", "full"],
+        typer.Option(
+            "--depth-mode",
+            help=(
+                "FASE B depth-ControlNet model patch for character-less "
+                "pre-vis keyframes: 'lite' (default) is the 8-step distilled "
+                "ControlNet sheet the workflow installs, 'full' the "
+                "full-quality variant."
+            ),
+        ),
+    ] = "lite",
 ) -> None:
     """Run everything pending: images -> tts -> clips -> foley -> music -> subtitles -> assemble."""
+    if previs_step:
+        build_previs(project_dir)
     render(
         project_dir,
         stage="images",
@@ -2034,6 +2068,7 @@ def build(
         backend=backend,
         no_qa=no_qa,
         supervise=supervise,
+        depth_mode=depth_mode,
     )
     if stop_after_images:
         console.print(
