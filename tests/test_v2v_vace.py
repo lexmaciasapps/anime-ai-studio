@@ -1386,13 +1386,17 @@ def test_v2v_safe_negative_blocks_2d_artifacts_and_text() -> None:
     """The v2v route names its known failure modes explicitly (it is the ONLY
     negative the v2v route uses — the classic routes stay empty): the 2D->real
     translation itself (2d/anime/lineart/cel shading/flat color), the
-    split-screen diptych, the doll-face/oversized-eyes artifact and burned-in
-    text. scene_06 came out a split-screen diptych with Pixar eyes; the
-    gon_vs_pitou_v5 keyframes kept 2D faces pasted onto the translation."""
+    split-screen diptych, the doll-face/oversized-eyes artifact, burned-in
+    text and the physical-camera artifacts (Cinema v7: the stamped previs
+    clause leaked 'camera' wording and the models rendered film crews into
+    the keyframes). scene_06 came out a split-screen diptych with Pixar
+    eyes; the gon_vs_pitou_v5 keyframes kept 2D faces pasted onto the
+    translation."""
     assert comfy.V2V_SAFE_NEGATIVE == (
         "2d, anime, anime face, lineart, cel shading, flat color, cartoon, "
         "illustration, drawing, 3d cgi, split screen, diptych, collage, two "
-        "panels, oversized eyes, doll face, subtitles, watermark, text"
+        "panels, oversized eyes, doll face, subtitles, watermark, text, "
+        "camera, cinema camera, tripod, film crew, production equipment"
     )
 
 

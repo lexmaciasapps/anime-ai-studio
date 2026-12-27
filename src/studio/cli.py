@@ -186,6 +186,17 @@ LetterboxOpt = Annotated[
         help="Cinematic letterbox bars: 2.39:1 (16:9) / 9:16 (9:16) inner frame (default off).",
     ),
 ]
+TiktokFrameOpt = Annotated[
+    bool,
+    typer.Option(
+        "--tiktok-frame/--no-tiktok-frame",
+        help=(
+            "Widescreen-in-vertical TikTok format: the reel renders at native "
+            "16:9 and assembly pads 1080x608 content into a 1080x1920 portrait "
+            "canvas (zero crop; default off)."
+        ),
+    ),
+]
 ColorAtmosphereOpt = Annotated[
     str,
     typer.Option(
@@ -270,11 +281,16 @@ def new(
     subtitle_style: SubtitleStyleOpt = "karaoke",
     show_hook: ShowHookOpt = True,
     letterbox: LetterboxOpt = False,
+    tiktok_frame: TiktokFrameOpt = False,
     color_atmosphere: ColorAtmosphereOpt = "",
     style_bible: StyleBibleOpt = "",
 ) -> None:
     """Generate a new episode project with the Director agent."""
     settings = get_settings()
+    if tiktok_frame:
+        # Cinema v7: the widescreen-in-vertical format is produced at native
+        # 16:9; assembly pads the 1080x608 content into the 1080x1920 canvas.
+        aspect = "16:9"
     console.print(
         Panel(
             f"LLM: [bold]{escape(settings.llm_model)}[/bold] @ {escape(settings.llm_base_url)}\n"
@@ -297,6 +313,7 @@ def new(
             subtitle_style=subtitle_style,
             show_hook=show_hook,
             letterbox=letterbox,
+            tiktok_frame=tiktok_frame,
             color_atmosphere=color_atmosphere,
             style_bible=style_bible or None,
         )
@@ -461,6 +478,7 @@ def from_video(
     subtitle_style: SubtitleStyleOpt = "karaoke",
     show_hook: ShowHookOpt = True,
     letterbox: LetterboxOpt = False,
+    tiktok_frame: TiktokFrameOpt = False,
     color_atmosphere: ColorAtmosphereOpt = "",
     style_bible: StyleBibleOpt = "",
 ) -> None:
@@ -481,6 +499,10 @@ def from_video(
     ``studio render`` (Qwen Edit keyframes + Wan VACE clips).
     """
     settings = get_settings()
+    if tiktok_frame:
+        # Cinema v7: the widescreen-in-vertical format is produced at native
+        # 16:9; assembly pads the 1080x608 content into the 1080x1920 canvas.
+        aspect = "16:9"
     plan = None
     if plan_json is not None:
         # Bring-Your-Own-Plan: the plan was produced by hand (AI Studio web via
@@ -674,6 +696,7 @@ def from_video(
                 subtitle_style=subtitle_style,
                 show_hook=show_hook,
                 letterbox=letterbox,
+                tiktok_frame=tiktok_frame,
                 color_atmosphere=color_atmosphere,
                 style_bible=style_bible or None,
             )
@@ -699,6 +722,7 @@ def from_video(
                 subtitle_style=subtitle_style,
                 show_hook=show_hook,
                 letterbox=letterbox,
+                tiktok_frame=tiktok_frame,
                 color_atmosphere=color_atmosphere,
                 style_bible=style_bible or None,
             )
@@ -917,7 +941,7 @@ def previs(
         bool,
         typer.Option(
             "--apply-prompts/--no-apply-prompts",
-            help="Stamp the numeric Camera rig clause into every scene image_prompt.",
+            help="Stamp the numeric Framing clause into every scene image_prompt.",
         ),
     ] = True,
     force: Annotated[
@@ -925,7 +949,7 @@ def previs(
         typer.Option("--force", help="Re-render pre-vis assets even when they already exist."),
     ] = False,
 ) -> None:
-    """FASE B: build the 3D spatial pre-vis (depth + blocking PNGs, Three.js viewer, Camera rig prompts)."""
+    """FASE B: build the 3D spatial pre-vis (depth + blocking PNGs, Three.js viewer, Framing prompts)."""
     plan = build_previs(project_dir, apply_prompts=apply_prompts, force=force)
     console.print(
         f"[green]Pre-vis built:[/green] {len(plan.scenes)} shot(s) blocked in "
@@ -1902,6 +1926,17 @@ def assemble(
             ),
         ),
     ] = None,
+    tiktok_frame: Annotated[
+        bool | None,
+        typer.Option(
+            "--tiktok-frame/--no-tiktok-frame",
+            help=(
+                "Widescreen-in-vertical TikTok format for this assembly: "
+                "1080x608 content padded into a 1080x1920 portrait canvas "
+                "(zero crop). Overrides manifest.tiktok_frame."
+            ),
+        ),
+    ] = None,
 ) -> None:
     """Assemble the studio draft reel 05_output/draft.mp4 with FFmpeg."""
     settings = get_settings()
@@ -1914,6 +1949,7 @@ def assemble(
             cinema_grade=not no_cinema_grade,
             grade_preset=grade_preset,
             letterbox=letterbox,
+            tiktok_frame=tiktok_frame,
         )
     except (RuntimeError, ValueError) as exc:
         console.print(f"[red]{escape(str(exc))}[/red]")

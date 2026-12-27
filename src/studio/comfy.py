@@ -68,7 +68,7 @@ MINIMAX_H3_REF2VA_WORKFLOW = "minimax_h3_ref2va_api.json"
 #: FASE B pre-vis: OPTIONAL depth-control workflow that consumes the NumPy
 #: Z-buffer depth maps (00_previs/scene_XX_depth.png) as a ControlNet-style
 #: spatial condition. NEVER mandatory: when the JSON is not installed the
-#: keyframe render proceeds on the numeric Camera rig directives alone.
+#: keyframe render proceeds on the numeric Framing directives alone.
 DEPTH_CONTROL_WORKFLOW = "depth_control_api.json"
 
 #: FASE B depth-ControlNet model patches (Z-Image-Turbo-Fun-Controlnet-Union
@@ -170,8 +170,13 @@ CASTING_PROMPT = (
     "facial marks exactly as drawn in picture 1. Only replace the 2D flat "
     "cel-shaded drawing style with realistic human skin pores, individual real "
     "hair strands, and natural fabric texture, shot on 85mm cinema lens with "
-    "crisp neutral lighting. Frame as a clean forward-facing head-and-shoulders "
-    "casting portrait with full hair clearly visible (no hood covering the hair), "
+    "crisp neutral lighting. Use realistic live-action skin, chitin, fur, "
+    "armor, hair, and fabric surface textures matching picture 1 exactly "
+    "(keep canonical helmets, head carapaces, crowns, horns, or bald heads "
+    "intact — never invent human hair or fabric clothing that is not drawn "
+    "in picture 1). Frame as a clean forward-facing head-and-shoulders "
+    "casting portrait with the full head and canonical headgear or hairstyle "
+    "clearly visible (no hood covering the hair), "
     "no hands blocking the face, and no weapons or blades held in front of the "
     "face or neck."
 )
@@ -313,7 +318,7 @@ def depth_control_workflow_path() -> Path | None:
     """Path to the optional FASE B depth-control workflow JSON, or None.
 
     The pre-vis depth maps are useful without this workflow (the numeric
-    Camera rig directives are stamped into every image prompt either way),
+    Framing directives are stamped into every image prompt either way),
     so a missing file is never an error: callers simply skip the depth pass.
     """
     path = _workflow_dir() / DEPTH_CONTROL_WORKFLOW
@@ -1570,12 +1575,29 @@ def _normalize_ref_aspect(image_path: Path, *, landscape: bool, dest_dir: Path) 
     16:9 projects and unreadable images all return ``image_path`` untouched
     (fail-safe: corrupt references and fake-byte fixtures keep uploading under
     their original names).
+
+    Cinema v7: references WITH an alpha channel (RGBA/LA mode or a ``transparency``
+    info chunk — settei sheets exported as transparent PNGs) are FIRST
+    composited onto the opaque studio background ``(28, 28, 32)`` and saved as
+    a temp PNG: Qwen Edit reads transparent pixels as unpredictable noise
+    (adult_gon_vs_meruem: white bleed around the casting portrait). The
+    flattened reference then flows through the aspect logic above.
     """
-    if landscape:
-        return image_path
     try:
         with Image.open(image_path) as img:
+            flat_path: Path | None = None
+            if img.mode in ("RGBA", "LA") or "transparency" in img.info:
+                rgba = img.convert("RGBA")
+                background = Image.new("RGBA", rgba.size, (28, 28, 32, 255))
+                flat = Image.alpha_composite(background, rgba).convert("RGB")
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                flat_path = dest_dir / f"{image_path.stem}_flat.png"
+                flat.save(flat_path, format="PNG")
             width, height = img.size
+            if landscape:
+                return flat_path if flat_path is not None else image_path
+            if flat_path is not None:
+                return flat_path
             if width <= height:
                 return image_path
             new_w = max(64, round(height * 0.75))
@@ -2248,7 +2270,8 @@ def _scene_uses_portrait_refs(scene: Scene) -> bool:
 V2V_SAFE_NEGATIVE = (
     "2d, anime, anime face, lineart, cel shading, flat color, cartoon, "
     "illustration, drawing, 3d cgi, split screen, diptych, collage, two "
-    "panels, oversized eyes, doll face, subtitles, watermark, text"
+    "panels, oversized eyes, doll face, subtitles, watermark, text, "
+    "camera, cinema camera, tripod, film crew, production equipment"
 )
 
 # FASE A Continuity Engine: the empty location plate prompt (zero people,
@@ -2427,6 +2450,18 @@ def _resolve_continuity_frame(
         (s for s in manifest.scenes if s.scene_id == scene.continue_from_scene), None
     )
     if prev is None:
+        return None
+    if (
+        scene.character_refs
+        and prev.character_refs
+        and set(scene.character_refs).isdisjoint(prev.character_refs)
+    ):
+        # Cinema v7: a HARD cast swap between two chained scenes. Carrying
+        # the previous scene's last frame would drag the old actor's face and
+        # body into the new scene (adult_gon_vs_meruem: Meruem's continuity
+        # frame bled into Gon's shots). Two non-empty, disjoint cast lists
+        # break the chain and let the scene start fresh; empty lists stay on
+        # the historical behavior (environment plates / untagged scenes).
         return None
     if prev.clip_path:
         clip = project_dir / prev.clip_path

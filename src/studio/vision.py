@@ -533,7 +533,7 @@ def scene_is_faceless(scene: Scene, faceless_markers: tuple[str, ...]) -> bool:
 #: markers in ``image_prompt`` OR in a referenced ``character_profiles``
 #: entry means the frame must read as a >15 m giant.
 _COLOSSAL_MARKER_RE = re.compile(
-    r"\b(titan|giant|colossal|kaiju|17-meter|towering|monstrous\s+giant)\b",
+    r"\b(titan|giant|colossal|kaiju|17-meter|monstrous\s+giant)\b",
     re.IGNORECASE,
 )
 
@@ -553,13 +553,17 @@ def scene_is_colossal(
     scene's ``character_refs`` are catalogued in ``character_profiles``,
     the referenced profiles decide (a colossal marker —
     :data:`_COLOSSAL_MARKER_RE`: titan/giant/colossal/kaiju/17-meter/
-    towering/monstrous giant, case-insensitive — inside ANY referenced
+    monstrous giant, case-insensitive — inside ANY referenced
     profile) and ``image_prompt`` is deliberately ignored. A human scene
     whose prompt mentions a colossal prop (``giant ankle``) must never be
     classified colossal: the levi_vs_beast_v4 scene-08 retry used that
     prompt-only signal and turned Levi into a 17-meter giant. The bare
     ``image_prompt`` regex survives ONLY as the uncatalogued fallback
-    (no ``character_refs`` or no slug carries a profile). Colossal scenes
+    (``character_refs`` non-empty but no slug carries a profile) — and an
+    EMPTY ``character_refs`` list is never colossal: the signal is about the
+    CAST, never the scenery (adult_gon_vs_meruem: environment plates with
+    "17-meter titan statue" or "towering canyon" wording fired
+    ``broken_scale`` on pure landscape shots). Colossal scenes
     also require a framing with full-body scale to judge: pure face
     close-ups and macro details (:data:`_NON_SCALE_SHOT_TYPES`) are always
     False. Used by auto-QA to brief the inspector about the >15 m scale
@@ -567,6 +571,10 @@ def scene_is_colossal(
     human shots.
     """
     if (scene.shot_type or "") in _NON_SCALE_SHOT_TYPES:
+        return False
+    if not scene.character_refs:
+        # Cinema v7: environment plates (empty cast) are never colossal —
+        # the signal is about the CAST, never the scenery.
         return False
     if character_profiles:
         referenced_profiles = [

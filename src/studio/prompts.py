@@ -355,7 +355,7 @@ DIRECTOR_SYSTEM_PROMPT = DIRECTOR_SYSTEM_PROMPT + CINEMATIC_CONTINUITY_RULES + "
     "snake_case_slug_of_each_character": "non-negotiable live-action physical description in ENGLISH (ethnicity, exact hair color/style, exact eye color, facial tattoos/marks with color, iconic wardrobe), 100% faithful to the anime canon"
   },
   "character_series": {
-    "snake_case_slug": "canonical anime series title this character belongs to (e.g. 'Jujutsu Kaisen'); ONLY for crossover episodes whose characters come from different series - omit entirely for single-series reels"
+    "snake_case_slug": "canonical anime series title this character belongs to (e.g. 'Jujutsu Kaisen'); MANDATORY for EVERY character slug - single-series reels repeat the same series for all characters, never omit a character (the reference/casting chain queries this for every slug)"
   },
   "locations": {
     "snake_case_location_id": "ENGLISH empty-environment description (setting, sky, lighting, ground, atmosphere) with ZERO people; 1-3 master locations the scenes anchor on via location_id"

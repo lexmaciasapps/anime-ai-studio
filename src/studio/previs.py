@@ -21,7 +21,7 @@ over a crossover episode (e.g. "Gojo vs Saitama en Shibuya"):
    viewer (``00_previs/viewer.html``) for human shot review — Three.js loads
    from CDN at view time; the file itself needs no build step.
 5. :func:`build_previs` orchestrates everything, persists the asset paths on
-   the manifest and injects a ``Camera rig:`` clause into every scene's
+   the manifest and injects a ``Framing:`` clause into every scene's
    ``image_prompt`` idempotently (the ``Color atmosphere:`` suffix always
    stays last).
 
@@ -61,6 +61,10 @@ SENSOR_SHORT_MM = 20.25
 #: ranges for typical 8 m stunt distances).
 SUBJECT_FRAME_FILL = 0.35
 
+#: Screen-span epsilon (metres) below which the cast is treated as stacked on
+#: one screen vertical and the historical height-only lens fit applies.
+_SPAN_EPS_M = 1e-6
+
 #: Raster resolutions for the pre-vis PNGs, keyed by aspect ratio: (width, height).
 #: Kept small on purpose — the whole shot must rasterize + save in < 100 ms.
 RASTER_SIZES: dict[str, tuple[int, int]] = {"9:16": (216, 384), "16:9": (384, 216)}
@@ -83,7 +87,9 @@ FOOTPRINT_COLOR = (95, 125, 165)
 _THINK_BLOCK_RE = re.compile(r"<think(?:ing)?\s*>.*?</think(?:ing)?>", re.DOTALL | re.IGNORECASE)
 _FENCED_BLOCK_RE = re.compile(r"```(?:json)?\s*\n?(.*?)```", re.DOTALL | re.IGNORECASE)
 
-_CAMERA_RIG_RE = re.compile(r"\s*Camera rig:.*?(?=\s*Color atmosphere:|\Z)", re.DOTALL)
+_CAMERA_RIG_RE = re.compile(
+    r"\s*(?:Camera rig|Framing):.*?(?=\s*Color atmosphere:|\Z)", re.DOTALL
+)
 _COLOR_ATMOSPHERE_RE = re.compile(r"\s*Color atmosphere:\s*.*\Z", re.DOTALL)
 
 
@@ -268,9 +274,6 @@ def _camera_frame(shot: PrevisShot, aspect_ratio: str) -> tuple[_CameraFrame, np
     rel = target - cam_pos
     distance = max(float(np.linalg.norm(rel)), 0.5)
     sensor_w, sensor_h = _sensor_dims(aspect_ratio)
-    lens_mm = min(max(sensor_h * distance * SUBJECT_FRAME_FILL / subject_h, 12.0), 200.0)
-    tan_h = (sensor_w / 2.0) / lens_mm
-    tan_v = (sensor_h / 2.0) / lens_mm
     look_at = shot.camera.look_at
     legacy_rig = look_at is None and rel[2] < -0.1
     if legacy_rig:
@@ -297,6 +300,31 @@ def _camera_frame(shot: PrevisShot, aspect_ratio: str) -> tuple[_CameraFrame, np
         right = np.array([cos_y, 0.0, sin_y])
         up = np.array([-sin_y * sin_p, cos_p, cos_y * sin_p])
         forward = np.array([sin_y * cos_p, sin_p, -cos_y * cos_p])
+    # Cinema v7: width-aware lens. The rig basis is built BEFORE the lens so
+    # the actors' positions project onto the rig right axis: ``span_x`` is
+    # the cast's horizontal screen span. A single actor (or actors stacked on
+    # one screen vertical) gives span_x == 0 and keeps the historical
+    # height-only fit byte-identical; a spread cast needs a WIDER lens so
+    # every actor lands inside the horizontal FOV (adult_gon_vs_meruem: the
+    # 56mm height fit cropped Meruem out of 9:16 two-shots).
+    lens_by_height = sensor_h * distance * SUBJECT_FRAME_FILL / subject_h
+    span_x = 0.0
+    if len(shot.actors) > 1:
+        offsets = np.array(
+            [
+                np.array(actor.position, dtype=np.float64) - cam_pos
+                for actor in shot.actors
+            ]
+        )
+        projected = offsets @ right
+        span_x = float(projected.max() - projected.min())
+    if span_x > _SPAN_EPS_M:
+        lens_mm = min(lens_by_height, sensor_w * distance * SUBJECT_FRAME_FILL / span_x)
+    else:
+        lens_mm = lens_by_height
+    lens_mm = min(max(lens_mm, 12.0), 200.0)
+    tan_h = (sensor_w / 2.0) / lens_mm
+    tan_v = (sensor_h / 2.0) / lens_mm
     width, height = RASTER_SIZES.get(aspect_ratio, RASTER_SIZES["9:16"])
     frame = _CameraFrame(
         position=cam_pos,
@@ -1023,19 +1051,25 @@ def generate_previs_plan(
 
 
 def _directive_clause(directive: CameraDirective) -> str:
-    """The deterministic 'Camera rig:' sentence stamped into image prompts.
+    """The deterministic 'Framing:' sentence stamped into image prompts.
 
-    The yaw fragment only appears when the rig actually turned (360° shots):
-    legacy -Z rigs (yaw 0.0) produce the EXACT historical clause.
+    Cinema v7: ZERO physical-camera vocabulary. The clause describes frame
+    GEOMETRY only (lens, elevation, pitch, subject placement, distance,
+    move) — the legacy 'camera height' / 'camera move' wording taught the
+    generative models to render a physical camera and crew INTO the keyframes
+    (adult_gon_vs_meruem). The yaw fragment only appears when the rig
+    actually turned (360° shots).
     """
     yaw_fragment = (
         f", yaw {directive.yaw_deg:+.1f}deg" if abs(directive.yaw_deg) > 1e-9 else ""
     )
     clause = (
-        f"{directive.lens_mm:.0f}mm full-frame lens at {directive.cam_height_m:.2f}m camera "
-        f"height, pitch {directive.pitch_deg:+.1f}deg{yaw_fragment}, subject at screen "
-        f"({directive.subject_screen_x:.2f}, {directive.subject_screen_y:.2f}), "
-        f"{directive.distance_m:.1f}m from the cast, {directive.camera_motion} camera move"
+        f"{directive.lens_mm:.0f}mm full-frame lens from "
+        f"{directive.cam_height_m:.2f}m elevation, "
+        f"pitch {directive.pitch_deg:+.1f}deg{yaw_fragment}, "
+        f"subject at screen ({directive.subject_screen_x:.2f}, "
+        f"{directive.subject_screen_y:.2f}), {directive.distance_m:.1f}m "
+        f"distance, {directive.camera_motion} movement"
     )
     if directive.camera_motion in ("push_in", "pull_out"):
         clause += f" ending at {directive.end_distance_m:.1f}m"
@@ -1045,15 +1079,17 @@ def _directive_clause(directive: CameraDirective) -> str:
 
 
 def _stamp_camera_rig(prompt: str, directive: CameraDirective, atmosphere: str) -> str:
-    """Idempotently inject the camera-rig clause; 'Color atmosphere:' stays last.
+    """Idempotently inject the framing clause; 'Color atmosphere:' stays last.
 
-    Any previous 'Camera rig:' block and 'Color atmosphere:' suffix are
-    stripped first, so repeated builds never duplicate them (the same
-    discipline as the supervisor's atmosphere re-stamp).
+    Any previous framing block (the Cinema v7 'Framing:' marker OR the legacy
+    'Camera rig:' marker, so previously-stamped projects re-stamp cleanly)
+    and 'Color atmosphere:' suffix are stripped first, so repeated builds
+    never duplicate them (the same discipline as the supervisor's atmosphere
+    re-stamp).
     """
     base = _COLOR_ATMOSPHERE_RE.sub("", prompt)
     base = _CAMERA_RIG_RE.sub("", base).rstrip()
-    out = f"{base} Camera rig: {_directive_clause(directive)}."
+    out = f"{base} Framing: {_directive_clause(directive)}."
     if atmosphere:
         out += f" Color atmosphere: {atmosphere}."
     return out
@@ -1072,7 +1108,7 @@ def build_previs(
     Generates (or repairs) the 3D plan, rasterizes depth + blocking PNGs into
     ``00_previs/`` (skipping existing assets unless ``force``), writes
     ``00_previs/viewer.html``, persists the asset paths on the manifest and —
-    when ``apply_prompts`` — injects the numeric ``Camera rig:`` clause into
+    when ``apply_prompts`` — injects the numeric ``Framing:`` clause into
     every scene's ``image_prompt``. The LLM plan is cached to
     ``00_previs/previs.json`` and reused on later runs; ``force`` regenerates
     it. An unrepairable LLM plan falls back to deterministic default shots:

@@ -105,6 +105,7 @@ def create_episode(
     subtitle_style: str = "karaoke",
     show_hook: bool = True,
     letterbox: bool = False,
+    tiktok_frame: bool = False,
     color_atmosphere: str = "",
     style_bible: str = "",
 ) -> dict:
@@ -121,7 +122,9 @@ def create_episode(
     Cinematic look: ``grade_preset`` ("none", "amber_epic" or "cold_noir"
     assembly color grade), ``subtitle_style`` ("karaoke", "cinema" or "none"),
     ``show_hook`` (burn the hook overlay into karaoke subtitles), ``letterbox``
-    (2.39:1/9:16 inner-frame bars), ``color_atmosphere`` (global lighting
+    (2.39:1/9:16 inner-frame bars), ``tiktok_frame`` (Cinema v7 widescreen-in-
+    vertical format: native 16:9 render padded into a 1080x1920 portrait
+    canvas), ``color_atmosphere`` (global lighting
     clause woven into every scene image_prompt at generation) and
     ``style_bible`` (numeric style bible: a bundled name like
     "dark_anime_35mm" or a markdown file path; its quantitative rules ride
@@ -139,6 +142,10 @@ def create_episode(
     if subtitle_style not in ("karaoke", "cinema", "none"):
         msg = "subtitle_style must be one of: karaoke, cinema, none"
         raise ValueError(msg)
+    if tiktok_frame:
+        # Cinema v7: the widescreen-in-vertical format is produced at native
+        # 16:9; assembly pads the content into the 1080x1920 portrait canvas.
+        aspect = "16:9"
     manifest = generate_manifest(
         idea,
         language=lang,
@@ -151,6 +158,7 @@ def create_episode(
         subtitle_style=subtitle_style,
         show_hook=show_hook,
         letterbox=letterbox,
+        tiktok_frame=tiktok_frame,
         color_atmosphere=color_atmosphere,
         style_bible=style_bible or None,
     )
@@ -184,6 +192,7 @@ def create_from_video(
     subtitle_style: str = "karaoke",
     show_hook: bool = True,
     letterbox: bool = False,
+    tiktok_frame: bool = False,
     color_atmosphere: str = "",
     style_bible: str = "",
 ) -> dict:
@@ -217,7 +226,9 @@ def create_from_video(
 
     Cinematic look: ``grade_preset`` ("none", "amber_epic" or "cold_noir"),
     ``subtitle_style`` ("karaoke", "cinema" or "none"), ``show_hook``,
-    ``letterbox``, ``color_atmosphere`` and ``style_bible`` (numeric style
+    ``letterbox``, ``tiktok_frame`` (Cinema v7 widescreen-in-vertical format:
+    native 16:9 render padded into a 1080x1920 portrait canvas),
+    ``color_atmosphere`` and ``style_bible`` (numeric style
     bible: bundled name or markdown path) are stamped onto the manifest on
     every route (Gemini plan, BYO plan and local Director).
 
@@ -248,6 +259,10 @@ def create_from_video(
     if subtitle_style not in ("karaoke", "cinema", "none"):
         msg = "subtitle_style must be one of: karaoke, cinema, none"
         raise ValueError(msg)
+    if tiktok_frame:
+        # Cinema v7: the widescreen-in-vertical format is produced at native
+        # 16:9; assembly pads the content into the 1080x1920 portrait canvas.
+        aspect = "16:9"
     settings = get_settings()
     plan = None
     if plan_json is not None:
@@ -370,6 +385,7 @@ def create_from_video(
             subtitle_style=subtitle_style,
             show_hook=show_hook,
             letterbox=letterbox,
+            tiktok_frame=tiktok_frame,
             color_atmosphere=color_atmosphere,
             style_bible=style_bible or None,
         )
@@ -396,6 +412,7 @@ def create_from_video(
             subtitle_style=subtitle_style,
             show_hook=show_hook,
             letterbox=letterbox,
+            tiktok_frame=tiktok_frame,
             color_atmosphere=color_atmosphere,
             style_bible=style_bible or None,
         )
@@ -816,7 +833,7 @@ def previs_episode(
     NumPy pinhole engine rasterizes a depth map and a blocking diagram per
     scene into ``00_previs/``; a self-contained Three.js viewer lands at
     ``00_previs/viewer.html``; the asset paths are persisted on the manifest
-    and — when ``apply_prompts`` — a numeric ``Camera rig:`` clause is stamped
+    and — when ``apply_prompts`` — a numeric ``Framing:`` clause is stamped
     into every scene image_prompt (idempotently; the ``Color atmosphere:``
     suffix always stays last). ``force`` re-renders existing assets. An
     unrepairable LLM plan falls back to deterministic default shots: the
@@ -1026,14 +1043,15 @@ def assemble_episode(
     music: str | None = None,
     grade_preset: str | None = None,
     letterbox: bool | None = None,
+    tiktok_frame: bool | None = None,
 ) -> dict:
     """Assemble the draft reel ``05_output/draft.mp4`` with FFmpeg.
 
     Uses the clips, narration audio and karaoke subtitles on disk; ``music``
     optionally overrides the deterministic ``assets/music/`` selection.
-    ``grade_preset`` ("none", "amber_epic" or "cold_noir") and ``letterbox``
-    override the manifest's cinematic-look choices for this assembly (None
-    keeps the manifest values).
+    ``grade_preset`` ("none", "amber_epic" or "cold_noir"), ``letterbox``
+    and ``tiktok_frame`` override the manifest's cinematic-look choices for
+    this assembly (None keeps the manifest values).
     """
     project_dir = _resolve_project_dir(project)
     music_path: Path | None = None
@@ -1048,6 +1066,7 @@ def assemble_episode(
         music=music_path,
         grade_preset=grade_preset,
         letterbox=letterbox,
+        tiktok_frame=tiktok_frame,
     )
     return {
         "project_id": manifest.project_id,

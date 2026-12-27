@@ -33,7 +33,8 @@ DEFAULT_NEGATIVE_PROMPT = (
     "anime, cartoon, 2d, 3d render, cgi, illustration, painting, drawing, watermark, "
     "signature, logo, text, letters, words, subtitles, black bars, letterbox, borders, "
     "blurry, low quality, low resolution, deformed, disfigured, bad anatomy, extra limbs, "
-    "extra fingers, mutated hands, plastic skin, oversaturated, doll-like face"
+    "extra fingers, mutated hands, plastic skin, oversaturated, doll-like face, "
+    "camera, cinema camera, tripod, film crew, production equipment"
 )
 
 _PROJECT_ID_PATTERN = re.compile(r"^[a-z0-9_]+$")
@@ -510,6 +511,17 @@ class ProjectManifest(BaseModel):
             "a 2.39:1 (landscape) or 9:16 (portrait) inner frame and padded "
             "with black bars to the output size. False fills the whole frame "
             "(historical behavior)."
+        ),
+    )
+    tiktok_frame: bool = Field(
+        default=False,
+        description=(
+            "True renders the widescreen-in-vertical TikTok format: the whole "
+            "reel is produced at native 16:9 (keyframes 1280x720, clips in "
+            "the 16:9 render paths) and assembly scales each scene to "
+            "1080x608 and pads it into a 1080x1920 portrait canvas with pure "
+            "black bars — zero crop, zero distortion. Implies aspect_ratio "
+            "'16:9'. False is the historical behavior."
         ),
     )
     color_atmosphere: str = Field(

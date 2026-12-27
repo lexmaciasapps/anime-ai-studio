@@ -244,7 +244,10 @@ def test_director_prompts_pin_colossal_scale_realism(
 def test_scene_is_colossal_detects_titan_markers() -> None:
     """A wide shot whose image_prompt OR any referenced character_profiles
     entry carries a colossal marker (titan/giant/colossal/kaiju/17-meter/
-    towering/monstrous giant) is a colossal-subject scene."""
+    monstrous giant) is a colossal-subject scene. Cinema v7: the bare
+    ``towering`` marker is gone (it described ENVIRONMENT scale on human
+    shots) and an EMPTY ``character_refs`` list (environment plate) is
+    never colossal — the signal is about the CAST, never the scenery."""
     # Marker in the image_prompt itself.
     assert vision.scene_is_colossal(_titan_scene()) is True
     # Marker ONLY in the referenced character_profiles entry.

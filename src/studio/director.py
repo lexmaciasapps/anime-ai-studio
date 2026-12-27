@@ -152,6 +152,7 @@ def _stamp_cinematic_look(
     subtitle_style: str = "karaoke",
     show_hook: bool = True,
     letterbox: bool = False,
+    tiktok_frame: bool = False,
     color_atmosphere: str = "",
 ) -> ProjectManifest:
     """Apply the user's cinematic-look choices onto a generated manifest.
@@ -161,11 +162,19 @@ def _stamp_cinematic_look(
     clause rides the keyframe prompts exactly like the rest of the director's
     creative text. Every default matches the schema default: old callers and
     old manifests are untouched.
+
+    Cinema v7: ``tiktok_frame=True`` forces the manifest to native 16:9 —
+    the widescreen-in-vertical format is produced through the 16:9 render
+    paths (keyframes 1280x720, clips in the 16:9 routes) and assembly scales
+    each scene to 1080x608 onto a 1080x1920 black portrait canvas.
     """
     manifest.grade_preset = grade_preset
     manifest.subtitle_style = subtitle_style
     manifest.show_hook = show_hook
     manifest.letterbox = letterbox
+    manifest.tiktok_frame = tiktok_frame
+    if tiktok_frame:
+        manifest.aspect_ratio = "16:9"
     atmosphere = color_atmosphere.strip()
     manifest.color_atmosphere = atmosphere
     if atmosphere:
@@ -193,6 +202,7 @@ def generate_manifest(
     subtitle_style: str = "karaoke",
     show_hook: bool = True,
     letterbox: bool = False,
+    tiktok_frame: bool = False,
     color_atmosphere: str = "",
     style_bible: str | None = None,
 ) -> ProjectManifest:
@@ -212,9 +222,9 @@ def generate_manifest(
     language while narration stays hiragana/katakana Japanese.
 
     The cinematic-look kwargs (``grade_preset``, ``subtitle_style``,
-    ``show_hook``, ``letterbox``, ``color_atmosphere``) are stamped onto the
-    validated manifest AFTER generation — the LLM never writes them — and a
-    non-empty ``color_atmosphere`` is appended to every scene's
+    ``show_hook``, ``letterbox``, ``tiktok_frame``, ``color_atmosphere``) are
+    stamped onto the validated manifest AFTER generation — the LLM never
+    writes them — and a non-empty ``color_atmosphere`` is appended to every scene's
     ``image_prompt`` here (see :func:`_stamp_cinematic_look`).
 
     ``style_bible`` (Cinema v5) is a bundled bible name (``dark_anime_35mm``)
@@ -285,6 +295,7 @@ def generate_manifest(
                 subtitle_style=subtitle_style,
                 show_hook=show_hook,
                 letterbox=letterbox,
+                tiktok_frame=tiktok_frame,
                 color_atmosphere=color_atmosphere,
             )
             manifest.style_bible = style_bible
@@ -516,6 +527,7 @@ def generate_v2v_manifest(
     subtitle_style: str = "karaoke",
     show_hook: bool = True,
     letterbox: bool = False,
+    tiktok_frame: bool = False,
     color_atmosphere: str = "",
     style_bible: str | None = None,
 ) -> ProjectManifest:
@@ -614,6 +626,7 @@ def generate_v2v_manifest(
                 subtitle_style=subtitle_style,
                 show_hook=show_hook,
                 letterbox=letterbox,
+                tiktok_frame=tiktok_frame,
                 color_atmosphere=color_atmosphere,
             )
             return manifest

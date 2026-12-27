@@ -1777,7 +1777,12 @@ def test_casting_prompt_is_fully_neutral() -> None:
     blocked the face; it constrains composition, never appearance. The
     levi_vs_beast_v3 audit also dropped the "pose," token: it contradicted
     that clean studio framing (a pose cannot be "kept" while the framing is
-    reset); expression/accessories/clothing fidelity stays."""
+    reset); expression/accessories/clothing fidelity stays. Cinema v7 added
+    the surface/headgear clause from adult_gon_vs_meruem, where Qwen Edit grew
+    human hair over Meruem's head carapace and dressed Pitou in fabric: it
+    names the creature/bald/helmeted SURFACES and forbids inventing hair or
+    clothing picture 1 does not draw — still constraining surfaces, never
+    appearance, so the trap-word neutrality is untouched."""
     assert comfy.CASTING_PROMPT == (
         "Convert the 2D anime illustration in picture 1 into an ultra-photorealistic "
         "live-action film photograph. Strictly preserve every exact visual detail "
@@ -1787,8 +1792,13 @@ def test_casting_prompt_is_fully_neutral() -> None:
         "facial marks exactly as drawn in picture 1. Only replace the 2D flat "
         "cel-shaded drawing style with realistic human skin pores, individual real "
         "hair strands, and natural fabric texture, shot on 85mm cinema lens with "
-        "crisp neutral lighting. Frame as a clean forward-facing head-and-shoulders "
-        "casting portrait with full hair clearly visible (no hood covering the hair), "
+        "crisp neutral lighting. Use realistic live-action skin, chitin, fur, "
+        "armor, hair, and fabric surface textures matching picture 1 exactly "
+        "(keep canonical helmets, head carapaces, crowns, horns, or bald heads "
+        "intact — never invent human hair or fabric clothing that is not drawn "
+        "in picture 1). Frame as a clean forward-facing head-and-shoulders "
+        "casting portrait with the full head and canonical headgear or hairstyle "
+        "clearly visible (no hood covering the hair), "
         "no hands blocking the face, and no weapons or blades held in front of the "
         "face or neck."
     )

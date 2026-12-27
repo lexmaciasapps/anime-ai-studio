@@ -190,6 +190,11 @@ def _letterbox_warning(width: int, height: int) -> str | None:
 
 def _video_size(manifest: ProjectManifest) -> tuple[int, int]:
     """Assembly resolution for the manifest's aspect ratio (Bloque 6)."""
+    if manifest.tiktok_frame:
+        # Cinema v7: the widescreen-in-vertical format ALWAYS outputs on the
+        # 1080x1920 portrait canvas — the native 16:9 content is scaled to
+        # the 1080x608 box and padded into it (zero crop, zero distortion).
+        return VIDEO_WIDTH, VIDEO_HEIGHT
     if manifest.aspect_ratio == "16:9":
         return VIDEO_WIDTH_LANDSCAPE, VIDEO_HEIGHT_LANDSCAPE
     return VIDEO_WIDTH, VIDEO_HEIGHT
@@ -204,6 +209,7 @@ def render_final(
     cinema_grade: bool = True,
     grade_preset: str | None = None,
     letterbox: bool | None = None,
+    tiktok_frame: bool | None = None,
     burn_subtitles: bool = True,
 ) -> ProjectManifest:
     """Assemble the draft reel and record ``final_video_path`` in the manifest.
@@ -238,10 +244,13 @@ def render_final(
         )
         raise ValueError(msg)
     bars = manifest.letterbox if letterbox is None else letterbox
+    tiktok = manifest.tiktok_frame if tiktok_frame is None else tiktok_frame
     plan = plan_scenes(manifest, project_dir)
     total = sum(item.eff_dur + item.black_lead_sec for item in plan)
     width, height = _video_size(manifest)
-    if bars:
+    if bars and not tiktok:
+        # Cinema v7: tiktok_frame owns the geometry — its black bars ARE the
+        # format, so the portrait letterbox warning must never fire on it.
         letterbox_warning = _letterbox_warning(width, height)
         if letterbox_warning:
             warnings.warn(letterbox_warning, UserWarning, stacklevel=2)
@@ -256,6 +265,7 @@ def render_final(
         cinema_grade=cinema_grade,
         grade_preset=preset,
         letterbox=bars,
+        tiktok_frame=tiktok,
         # subtitle_style "none" is a hard contract: a stale captions.ass on
         # disk is NEVER burned, whatever the caller's burn_subtitles flag.
         burn_subtitles=burn_subtitles and manifest.subtitle_style != "none",
@@ -423,6 +433,7 @@ def _build_graph(
     cinema_grade: bool = True,
     grade_preset: str = "none",
     letterbox: bool = False,
+    tiktok_frame: bool = False,
     burn_subtitles: bool = True,
 ) -> tuple[list[str], str, str]:
     """Build the ffmpeg input list, the filter_complex graph and the video output label (S7).
@@ -438,6 +449,12 @@ def _build_graph(
     ``tpad`` + audio ``adelay``/``apad``) and mutes the music bed during the
     cumulative black windows; ``fade_in_sec`` dips the video in from black
     (video-only); ``burn_subtitles=False`` skips the captions.ass overlay.
+
+    Cinema v7: ``tiktok_frame`` scales every scene EXACTLY to the
+    ``width``xround(width*9/16) content box (1080x608 at the portrait
+    canvas — zero crop, zero distortion) and pads it onto the full
+    ``width``x``height`` canvas AFTER the grade, so the bars stay pure
+    black; it takes precedence over ``letterbox``.
     """
     inputs: list[str] = []
     filters: list[str] = []
@@ -445,7 +462,7 @@ def _build_graph(
     video_labels: list[str] = []
     audio_labels: list[str] = []
     inner: tuple[int, int] | None = None
-    if letterbox:
+    if letterbox and not tiktok_frame:
         inner = _letterbox_inner_size(width, height)
     for index, item in enumerate(plan):
         inputs += ["-i", str(item.clip)]
@@ -456,7 +473,17 @@ def _build_graph(
             ratio = item.eff_dur / item.clip_dur
             if ratio > 1.0:
                 vchain.append(f"setpts={ratio:.4f}*PTS")
-        if inner is not None:
+        if tiktok_frame:
+            # Cinema v7: the native 16:9 content scales EXACTLY to the
+            # content box (zero crop, zero distortion — no aspect-ratio
+            # guessing); the portrait pad rides AFTER the grade below.
+            content_h = _letterbox_inner_size(width, height)[1]
+            vchain += [
+                f"scale={width}:{content_h}",
+                "setsar=1",
+                f"fps={VIDEO_FPS}",
+            ]
+        elif inner is not None:
             inner_w, inner_h = inner
             vchain += [
                 f"scale={inner_w}:{inner_h}:force_original_aspect_ratio=increase",
@@ -615,6 +642,13 @@ def _build_graph(
     if grade_filters:
         filters.append(f"[cv]{grade_filters}[cgrade]")
         video_out = "[cgrade]"
+    if tiktok_frame:
+        # Cinema v7: the portrait pad rides AFTER the grade so the bars stay
+        # pure black (the grade's grain and vignette never touch them).
+        filters.append(
+            f"{video_out}pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black[vtik]"
+        )
+        video_out = "[vtik]"
     captions = project_dir / CAPTIONS_SUBDIR / CAPTIONS_FILENAME
     if burn_subtitles and captions.is_file():
         filters.append(f"{video_out}ass={_escape_filter_path(captions)}[vout]")

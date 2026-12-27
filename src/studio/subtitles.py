@@ -96,6 +96,12 @@ _LANDSCAPE_LAYOUT = _AssLayout(
 
 
 def _ass_layout(manifest: ProjectManifest) -> _AssLayout:
+    if manifest.tiktok_frame:
+        # Cinema v7: the ASS canvas is ALWAYS the padded portrait output
+        # (1080x1920) — the 16:9 content box is centered inside it, so the
+        # subtitle geometry keys on the portrait layout regardless of the
+        # manifest's native aspect ratio.
+        return _PORTRAIT_LAYOUT
     return _LANDSCAPE_LAYOUT if manifest.aspect_ratio == "16:9" else _PORTRAIT_LAYOUT
 
 
@@ -395,15 +401,20 @@ def _render_ass(
     (``manifest.show_hook`` / cinema style). ``cinema_style=True`` swaps the
     karaoke Captions style for the elegant cinema look: static white text,
     smaller font, thin border and soft shadow; with the cinematic letterbox
-    the lines sit inside the lower black bar.
+    the lines sit inside the lower black bar, and on the Cinema v7
+    ``tiktok_frame`` canvas they sit inside the lower bar of the padded
+    1080x1920 portrait output.
     """
     layout = _ass_layout(manifest)
     if cinema_style:
         # Cinema: static white lower-thirds — no karaoke highlight, thin
         # border, soft shadow. On 9:16 the letterbox bars host the lines
         # (MarginV 480 sits inside the ~656 px lower black bar); without
-        # letterbox they stay low over the frame; 16:9 keeps them tight.
-        if manifest.aspect_ratio == "16:9":
+        # letterbox they stay low over the frame; 16:9 keeps them tight;
+        # tiktok_frame parks them in the lower bar of the padded canvas.
+        if manifest.tiktok_frame:
+            cap_size, cap_margin_v = 40, 520
+        elif manifest.aspect_ratio == "16:9":
             cap_size, cap_margin_v = 38, 60
         elif manifest.letterbox:
             cap_size, cap_margin_v = 44, 480

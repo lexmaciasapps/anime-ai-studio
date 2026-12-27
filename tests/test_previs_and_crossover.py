@@ -689,16 +689,16 @@ class TestBuildPrevis:
         viewer = project / "00_previs" / "viewer.html"
         assert viewer.is_file()
 
-    def test_camera_rig_injected_once(self, tmp_path: Path) -> None:
+    def test_framing_injected_once(self, tmp_path: Path) -> None:
         project, _manifest = self._project(tmp_path)
         client = _FakeOpenAIClient([json.dumps(_plan_payload([1]))])
         build_previs(project, client=client, settings=make_settings())
         first = load_manifest(project).scenes[0].image_prompt
-        assert "Camera rig:" in first
+        assert "Framing:" in first
         # Idempotent: a second run must not duplicate the block
         build_previs(project, client=client, settings=make_settings())
         second = load_manifest(project).scenes[0].image_prompt
-        assert second.count("Camera rig:") == 1
+        assert second.count("Framing:") == 1
         assert second == first
 
     def test_color_atmosphere_preserved_last(self, tmp_path: Path) -> None:
@@ -707,14 +707,14 @@ class TestBuildPrevis:
         build_previs(project, client=client, settings=make_settings())
         prompt = load_manifest(project).scenes[0].image_prompt
         assert prompt.rstrip().endswith("Color atmosphere: teal and orange dusk.")
-        assert prompt.index("Camera rig:") < prompt.index("Color atmosphere:")
+        assert prompt.index("Framing:") < prompt.index("Color atmosphere:")
 
     def test_no_apply_prompts_skips_stamp(self, tmp_path: Path) -> None:
         project, _manifest = self._project(tmp_path)
         client = _FakeOpenAIClient([json.dumps(_plan_payload([1]))])
         build_previs(project, apply_prompts=False, client=client, settings=make_settings())
         prompt = load_manifest(project).scenes[0].image_prompt
-        assert "Camera rig:" not in prompt
+        assert "Framing:" not in prompt
 
     def test_force_reruns_existing(self, tmp_path: Path) -> None:
         project, _manifest = self._project(tmp_path)
