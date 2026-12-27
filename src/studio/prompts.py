@@ -131,8 +131,8 @@ image_prompt instead asks for "widescreen 16:9 anamorphic cinema" framing.
   "European Caucasian man with sharp chiseled facial structure, high straight
   nose bridge, pale porcelain skin"; phrase any other requested ethnicity with
   the same specificity and respect. Use the SAME ethnicity wording in
-  character_profiles and in every scene image_prompt where the character
-  appears.
+  character_profiles, the initial reference sheet — the identity photos carry
+  it to every scene.
 - NEVER DEFAULT TO "JAPANESE" JUST BECAUSE THE SOURCE IS ANIME: an anime
   design's ethnicity is whatever its visual appearance shows — skin tone, eye
   color and shape, facial structure. Respect that drawn appearance faithfully
@@ -151,9 +151,17 @@ image_prompt instead asks for "widescreen 16:9 anamorphic cinema" framing.
   forehead, nose bridge, cheeks and chin, white kimono with black collar and dark
   scarf. NEVER give him white hair or invented black robes unless the user
   explicitly asks for a different form.
-- In EVERY scene where a character appears, image_prompt must repeat the exact
-  traits from character_profiles and never contradict or change hair color, eye
-  color, tattoos or clothing between scenes.
+- REFERENCE PHOTOS ARE THE ONLY IDENTITY TRUTH: for scenes with
+  character_refs, the reference photos (picture 1/2/3 uploaded from 00_refs/)
+  are the ONLY source of physical identity and wardrobe — image_prompt must
+  NEVER repeat or invent traits, species, manes/fur, hair or eye colors, or
+  wardrobe from memory or from character_profiles (that is how a lion mane
+  and invented jackets override the cast photos). image_prompt describes
+  ONLY pose, action, expression, framing, lens, lighting, energy effects and
+  environment. Cumulative wounds travel in "damage_state", never inside the
+  image_prompt. character_profiles is ONLY the initial reference sheet: it is
+  reconciled against the official references in 00_refs/ before casting and
+  is used only when no reference photo exists.
 - Inside character_profiles NEVER offer accessory or wardrobe alternatives with
   "or" (never "blindfold or sunglasses": the model draws both at the same time).
   Describe only the single fixed main appearance of the character.
@@ -394,7 +402,9 @@ DIRECTOR_SYSTEM_PROMPT = DIRECTOR_SYSTEM_PROMPT + CINEMATIC_CONTINUITY_RULES + "
   wardrobe or environment (those stay pinned from the keyframe). A scene whose action
   resolves in a single held pose keeps it empty.
 - character_profiles is written BEFORE the scenes, one entry per character, and must
-  stay consistent across the whole reel; every scene image_prompt repeats those traits.
+  stay consistent across the whole reel; it is ONLY the initial reference sheet —
+  the reference photos carry identity and wardrobe into the scenes, so
+  image_prompts never repeat those traits.
 - CROSS-ANIME SUPPORT (character_series): "character_series" is MANDATORY for
   EVERY character slug of the episode — snake_case slug -> canonical series
   title. Single-anime reels repeat the SAME series for every character; for

@@ -511,6 +511,7 @@ def test_reconcile_keeps_profile_when_references_match(
     assert manifest.character_profiles["levi_ackerman"] == "pale slim man, black undercut"
     assert persisted == []  # nothing changed -> no persist
     assert report["levi_ackerman"]["discrepancy"] == "false"
+    assert report["levi_ackerman"]["parse_error"] == "false"
 
 
 def test_reconcile_fails_open_on_unparseable_vlm_output(
@@ -544,6 +545,10 @@ def test_reconcile_fails_open_on_unparseable_vlm_output(
     assert manifest.character_profiles["levi_ackerman"] == "pale slim man"
     assert persisted == []
     assert report["levi_ackerman"]["discrepancy"] == "false"
+    # adult_gon_vs_meruem v2 fix 4a: the parse failure is now VISIBLE —
+    # fail-open still holds (nothing rewritten), but the report flags it so
+    # the CLI can surface it instead of passing silently as OK.
+    assert report["levi_ackerman"]["parse_error"] == "true"
 
 
 def test_reconcile_loads_the_vlm_once_for_every_reference(
@@ -930,6 +935,70 @@ def test_cast_cli_reconciles_before_casting(
     result = CliRunner().invoke(cli.app, ["cast", str(project_dir), "--no-unload"])
     assert result.exit_code == 0, result.output
     assert calls == [("reconcile",), ("cast",)]
+
+
+def test_cast_cli_prints_per_character_reconcile_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """adult_gon_vs_meruem v2 fix 4b: reconcile failures were invisible — an
+    unparseable VLM answer passed as OK and the wrong sheet reached the
+    portrait prompt. `studio cast` now prints ONE line per reconciled
+    character (OK / corrected / parse_error + observed traits)."""
+    project_dir = _write_project(
+        tmp_path,
+        _manifest_dict(
+            characters=["Levi Ackerman", "Meruem", "Pitou"],
+        ),
+        name="cli_reconcile_summary",
+    )
+    report = {
+        "levi_ackerman": {
+            "original_profile": "pale slim man",
+            "corrected_profile": "pale slim man",
+            "discrepancy": "false",
+            "observed_traits": "pale slim man, black undercut",
+            "rejected_wrong_ref": "false",
+            "parse_error": "false",
+        },
+        "meruem": {
+            "original_profile": "ant-like humanoid",
+            "corrected_profile": "golden-skinned chimera ant king",
+            "discrepancy": "true",
+            "observed_traits": "golden skin, black carapace crown",
+            "rejected_wrong_ref": "false",
+            "parse_error": "false",
+        },
+        "pitou": {
+            "original_profile": "petit cougar ant",
+            "corrected_profile": "petit cougar ant",
+            "discrepancy": "false",
+            "observed_traits": "",
+            "rejected_wrong_ref": "false",
+            "parse_error": "true",
+        },
+    }
+    calls: list[tuple] = []
+    monkeypatch.setattr(cli, "get_settings", lambda: make_settings())
+    monkeypatch.setattr(cli, "_comfy_preflight", lambda settings: None)
+    monkeypatch.setattr(cli.vram, "unload_strata", lambda **kw: None)
+    monkeypatch.setattr(cli.vram, "free_comfyui", lambda **kw: None)
+    monkeypatch.setattr(
+        comfy, "default_client", lambda: SimpleNamespace(close=lambda: None)
+    )
+    monkeypatch.setattr(
+        vision,
+        "reconcile_character_profiles",
+        lambda project, manifest, **kw: calls.append(("reconcile",)) or report,
+    )
+    monkeypatch.setattr(
+        comfy, "cast_characters", lambda *a, **kw: calls.append(("cast",)) or []
+    )
+    result = CliRunner().invoke(cli.app, ["cast", str(project_dir), "--no-unload"])
+    assert result.exit_code == 0, result.output
+    assert "Reconcile levi_ackerman: OK" in result.output
+    assert "traits: pale slim man, black undercut" in result.output
+    assert "Reconcile meruem: corrected" in result.output
+    assert "Reconcile pitou: parse_error" in result.output
 
 
 def test_mcp_render_episode_defaults_to_fetch_reconcile_cast(

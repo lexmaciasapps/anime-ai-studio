@@ -164,18 +164,66 @@ _RENDER_ERRORS = (httpx.HTTPError, OSError, RuntimeError, ValueError, KeyError)
 # texture" — the old wording told the model to GROW human surfaces over
 # creature ones, contradicting the canonical-headgear clause — and the
 # "(no hood covering the hair)" parenthetical is gone with it.
+# --- Character-fidelity anchor (adult_gon_vs_meruem v2 fix 2) ---
+# The Director's image_prompt may still guess traits (a mane, invented
+# wardrobe). Before the scene prompt, the character keyframe route LEADS with
+# this anchor so the uploaded cast pictures are named as the only identity
+# truth, with the explicit never-hallucinate guards.
+_FIDELITY_ANCHOR_TAIL = (
+    "never alter species, invent manes/fur/hair, or replace clothing. "
+)
+
+
+def _cast_fidelity_anchor(n_refs: int) -> str:
+    """Build the character-fidelity anchor for ``n_refs`` cast pictures.
+
+    1 ref -> "picture 1's exact face ..."; 2-3 refs -> the plural wording.
+    Hairstyles stay plural for multi-reference prompts.
+    """
+    if n_refs <= 1:
+        faces = "picture 1's exact face"
+        hairstyle = "hairstyle/headgear"
+    elif n_refs == 2:
+        faces = "picture 1 and picture 2's exact faces"
+        hairstyle = "hairstyles/headgear"
+    else:
+        faces = "picture 1, picture 2 and picture 3's exact faces"
+        hairstyle = "hairstyles/headgear"
+    return (
+        f"Use {faces}, apparent age, skin color, head structure, "
+        f"{hairstyle}, and canonical wardrobe verbatim; "
+        f"{_FIDELITY_ANCHOR_TAIL}"
+    )
+
+
+def _cast_wardrobe_anchor(scene_image_prompt: str, n_refs: int) -> str:
+    """Full prompt reinforcement: the fidelity anchor, skipped when the scene
+    prompt already contains it (a ``--scene N`` re-render of an already
+    reinforced prompt must not duplicate it)."""
+    if (
+        "exact face, apparent age, skin color" in scene_image_prompt
+        or "exact faces, apparent age, skin color" in scene_image_prompt
+    ):
+        return ""
+    return _cast_fidelity_anchor(n_refs)
+
+
 CASTING_PROMPT = (
     "Convert the 2D anime illustration in picture 1 into an ultra-photorealistic "
     "live-action film photograph. Strictly preserve every exact visual detail "
     "shown in picture 1 without adding, altering, or erasing anything: keep the "
     "exact hairstyle and hair color, exact eye color, exact skin tone, "
-    "exact facial expression, accessories, clothing, and any original "
-    "facial marks exactly as drawn in picture 1. Only replace the 2D flat "
+    "exact facial expression, accessories, clothing, any original facial marks, "
+    "exact apparent age (keep youthful faces young without adding wrinkles or "
+    "aging), and exact non-human or human skin color uniformly across face, "
+    "neck, and body (never shift colored skin to peach human skin) exactly as "
+    "drawn in picture 1. Only replace the 2D flat "
     "cel-shaded drawing style with realistic live-action skin, chitin, fur, "
     "armor, hair, and fabric surface textures matching picture 1 exactly "
     "(keep canonical helmets, head carapaces, crowns, horns, or bald heads "
     "intact — never invent human hair or fabric clothing that is not drawn "
-    "in picture 1), shot on 85mm cinema lens with crisp neutral lighting. "
+    "in picture 1; never add background hair behind helmets, carapaces, or "
+    "bald heads), shot on 85mm cinema lens with crisp neutral lighting. "
     "Frame as a clean forward-facing head-and-shoulders casting portrait "
     "with the full head and canonical headgear or hairstyle clearly visible, "
     "no hands blocking the face, and no weapons or blades held in front of "
@@ -482,6 +530,8 @@ def patch_qwen_edit_workflow(
     prompt: str,
     negative_prompt: str = "",
     seed: int | None = None,
+    width: int | None = None,
+    height: int | None = None,
 ) -> dict[str, Any]:
     """Patch the Qwen Edit workflow for 1-3 uploaded reference images.
 
@@ -489,6 +539,14 @@ def patch_qwen_edit_workflow(
     ``FluxKontextImageScale``); each additional image clones a ``LoadImage`` node
     with a fresh id and wires ``[clone_id, 0]`` into ``image2``/``image3`` of ALL
     ``TextEncodeQwenImageEditPlus`` nodes (positive AND negative).
+
+    When BOTH ``width`` and ``height`` are given (the keyframe routes pin the
+    output latent to the reel geometry — adult_gon_vs_meruem v2: vertical
+    reference frames leaked their aspect into 16:9 reels), an
+    ``EmptySD3LatentImage`` node with a fresh id is injected and EVERY
+    ``KSampler`` is rewired to ``[latent_id, 0]``. With either size ``None``
+    the workflow's historical VAEEncode latent path stays untouched (100%
+    backward compatible — the v2v and end-frame callers keep the defaults).
     """
     count = len(uploaded_images)
     if not 1 <= count <= _MAX_REF_IMAGES:
@@ -513,6 +571,15 @@ def patch_qwen_edit_workflow(
         key = f"image{slot}"
         patched[positive]["inputs"][key] = [clone_id, 0]
         patched[negative]["inputs"][key] = [clone_id, 0]
+
+    if width is not None and height is not None:
+        latent_id = _next_clone_id(patched)
+        patched[latent_id] = {
+            "class_type": "EmptySD3LatentImage",
+            "inputs": {"width": width, "height": height, "batch_size": 1},
+        }
+        for ksampler_id in find_nodes_by_class(patched, "KSampler"):
+            patched[ksampler_id]["inputs"]["latent_image"] = [latent_id, 0]
 
     if seed is not None:
         patched[_require_single(patched, "KSampler")]["inputs"]["seed"] = seed
@@ -2698,7 +2765,13 @@ def _render_one_image(
         # and the defect came back (levi_vs_beast_v4 broken_scale). The
         # reinforcement now rides on top of the scene prompt; image_prompt
         # itself is never mutated.
-        prompt = scene.image_prompt
+        # adult_gon_vs_meruem v2 fix 2: the fidelity anchor LEADS the prompt —
+        # the uploaded cast pictures are named as the only identity truth and
+        # the species/mane/wardrobe hallucinations are explicitly forbidden.
+        # The anchor counts ONLY the cast references (picture 1..N), never the
+        # continuity/env plate that may join as a later slot.
+        anchor = _cast_wardrobe_anchor(scene.image_prompt, len(scene.character_refs))
+        prompt = f"{anchor}{scene.image_prompt}" if anchor else scene.image_prompt
         if qa_note.strip():
             prompt = f"{prompt}{qa_note}"
         # FASE A Continuity Engine: the previous shot's final frame (visual
@@ -2739,6 +2812,11 @@ def _render_one_image(
             load_workflow(QWEN_WORKFLOW),
             uploaded_images=uploaded_images,
             prompt=prompt,
+            # adult_gon_vs_meruem v2 fix 1: pin the output latent to the reel
+            # geometry — a vertical reference frame must never leak its aspect
+            # into a 16:9 (or 9:16) keyframe through the VAEEncode path.
+            width=Z_IMAGE_LANDSCAPE_WIDTH if landscape else Z_IMAGE_WIDTH,
+            height=Z_IMAGE_LANDSCAPE_HEIGHT if landscape else Z_IMAGE_HEIGHT,
             # Live-Action Actor-First default: the classic character route
             # shares the v2v safe negative — keyframes must come out
             # photorealistic 35mm, never 2D/anime/lineart (the old empty
@@ -2810,6 +2888,11 @@ def _render_one_image(
                 load_workflow(QWEN_WORKFLOW),
                 uploaded_images=[upload_image(client, base_url, env_plate)],
                 prompt=prompt,
+                # adult_gon_vs_meruem v2 fix 1: same latent pinning as the
+                # character route — the plate's aspect must not dictate the
+                # output latent's aspect.
+                width=Z_IMAGE_LANDSCAPE_WIDTH if landscape else Z_IMAGE_WIDTH,
+                height=Z_IMAGE_LANDSCAPE_HEIGHT if landscape else Z_IMAGE_HEIGHT,
                 negative_prompt=V2V_SAFE_NEGATIVE,
                 seed=seed,
             )

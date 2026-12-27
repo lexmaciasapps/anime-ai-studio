@@ -1071,6 +1071,7 @@ def reconcile_character_profiles(
             discrepancy = False
             corrected = ""
             rejected = False
+            parse_failed = False
             prompt = RECONCILE_PROMPT.format(
                 name=name,
                 series=series,
@@ -1081,6 +1082,10 @@ def reconcile_character_profiles(
                     _generate_for_image(model, processor, ref, prompt)
                 )
                 if verdict is None:
+                    # adult_gon_vs_meruem v2 fix 4a: fail-open still holds,
+                    # but the failure is now VISIBLE — parse_error is stamped
+                    # so the CLI can surface it instead of passing as OK.
+                    parse_failed = True
                     continue  # fail-open: an unparseable answer never rewrites
                 if verdict.get("same_character", True) is False:
                     rejected = True
@@ -1100,6 +1105,7 @@ def reconcile_character_profiles(
                                 _generate_for_image(model, processor, cand, prompt)
                             )
                             if cand_verdict is None:
+                                parse_failed = True  # fix 4a: visible failure
                                 continue
                             if cand_verdict.get("same_character", True) is False:
                                 continue  # another wrong face: never a candidate
@@ -1131,6 +1137,9 @@ def reconcile_character_profiles(
                 "discrepancy": "true" if discrepancy else "false",
                 "observed_traits": "; ".join(observed),
                 "rejected_wrong_ref": "true" if rejected else "false",
+                # adult_gon_vs_meruem v2 fix 4a: an unparseable VLM answer is
+                # no longer silent — the CLI prints parse_error per character.
+                "parse_error": "true" if parse_failed else "false",
             }
             if discrepancy:
                 manifest.character_profiles[slug] = corrected

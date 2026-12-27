@@ -108,7 +108,8 @@ _V7_TEXTURE_CLAUSE = (
     "realistic live-action skin, chitin, fur, armor, hair, and fabric "
     "surface textures matching picture 1 exactly (keep canonical helmets, "
     "head carapaces, crowns, horns, or bald heads intact — never invent "
-    "human hair or fabric clothing that is not drawn in picture 1)"
+    "human hair or fabric clothing that is not drawn in picture 1; never "
+    "add background hair behind helmets, carapaces, or bald heads)"
 )
 
 
@@ -445,9 +446,11 @@ def _fake_plan(project: Path) -> list[assemble._ScenePlan]:
 def test_tiktok_frame_graph_scales_content_then_pads_without_crop(
     tmp_path: Path,
 ) -> None:
-    """Exact format contract: content scales to 1080x608 (no crop, no
-    aspect-ratio guessing) and lands centered on a 1080x1920 black canvas
-    AFTER the grade, so the bars stay pure black."""
+    """Exact format contract: content fits the 1080x608 box WITHOUT crop and
+    WITHOUT distortion (force_original_aspect_ratio=decrease + inner pad —
+    adult_gon_vs_meruem v2 fix 5: a non-16:9 clip used to be STRETCHED to
+    fill the box) and lands centered on a 1080x1920 black canvas AFTER the
+    grade, so the bars stay pure black."""
     plan = _fake_plan(tmp_path)
     settings = make_settings()
     # Without a grade: scale -> pad straight onto the concat output.
@@ -464,6 +467,10 @@ def test_tiktok_frame_graph_scales_content_then_pads_without_crop(
         burn_subtitles=False,
     )
     assert "scale=1080:608" in graph
+    assert (
+        "scale=1080:608:force_original_aspect_ratio=decrease,"
+        "pad=1080:608:(ow-iw)/2:(oh-ih)/2:black" in graph
+    )
     assert "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black" in graph
     assert "crop=" not in graph
     assert graph.index("scale=1080:608") < graph.index("pad=1080:1920")

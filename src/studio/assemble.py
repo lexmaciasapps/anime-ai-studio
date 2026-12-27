@@ -486,9 +486,16 @@ def _build_graph(
             # Cinema v7: the native 16:9 content scales EXACTLY to the
             # content box (zero crop, zero distortion — no aspect-ratio
             # guessing); the portrait pad rides AFTER the grade below.
+            # adult_gon_vs_meruem v2 fix 5: a NON-16:9 clip used to be
+            # STRETCHED to fill the box — fit-within + inner pad keeps the
+            # source aspect ratio, letterboxing inside the content box
+            # (black bars blend into the portrait canvas bars).
             content_h = _letterbox_inner_size(width, height)[1]
             vchain += [
-                f"scale={width}:{content_h}",
+                (
+                    f"scale={width}:{content_h}:force_original_aspect_ratio=decrease,"
+                    f"pad={width}:{content_h}:(ow-iw)/2:(oh-ih)/2:black"
+                ),
                 "setsar=1",
                 f"fps={VIDEO_FPS}",
             ]

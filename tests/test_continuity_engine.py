@@ -882,7 +882,13 @@ def test_render_images_no_char_with_plate_uses_qwen_edit(
     assert results[0].status == "rendered"
     assert state["uploads"] == 1  # the plate, as picture 1
     sent = state["workflows"][0]
-    assert comfy.find_nodes_by_class(sent, "EmptySD3LatentImage") == []
+    # adult_gon_vs_meruem v2 fix 1: BOTH Qwen Edit branches now pin the
+    # output latent to the reel geometry (this 9:16 manifest -> 720x1280),
+    # replacing the historical VAEEncode-follows-the-plate path.
+    latent_ids = comfy.find_nodes_by_class(sent, "EmptySD3LatentImage")
+    assert len(latent_ids) == 1
+    assert sent[latent_ids[0]]["inputs"]["width"] == 720
+    assert sent[latent_ids[0]]["inputs"]["height"] == 1280
     positive, _negative = comfy.qwen_text_encode_nodes(sent)
     assert positive  # Qwen Edit text encoder present
 

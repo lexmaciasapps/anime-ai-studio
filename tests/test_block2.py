@@ -146,8 +146,10 @@ def test_director_prompt_pins_character_profiles_and_anti_artifact_rules() -> No
     assert "character_profiles" in text
     # Canonical-fidelity example (Sukuna Shibuya form) is pinned in the rules
     assert "pink-salmon" in text
-    # Per-scene fidelity: image_prompt repeats character_profiles traits verbatim
-    assert "never contradict" in text.lower()
+    # Identity fidelity lives in the reference photos, NEVER in traits
+    # repeated per scene (adult_gon_vs_meruem v2 — pinned in the dedicated
+    # REFERENCE PHOTOS test below).
+    assert "REFERENCE PHOTOS ARE THE ONLY IDENTITY TRUTH" in text
     # Anti-mask rule: half-removed garments over the face are explicitly banned
     assert "blindfold halfway down the nose" in text
     assert "pulling blindfold across nose bridge" in text
@@ -157,6 +159,36 @@ def test_director_prompt_pins_character_profiles_and_anti_artifact_rules() -> No
     for banned in ("blindingly bright", "glowing eyes", "laser", "luminous"):
         assert banned in text, f"prompt must forbid {banned!r} for eyes"
     assert "natural vivid crystal sky-blue human eyes with subtle white eyelashes" in text
+
+
+def test_director_prompt_makes_reference_photos_the_only_identity_truth() -> None:
+    """adult_gon_vs_meruem v2: the Director repeated GUESSED traits (a lion
+    mane, invented wardrobe) in EVERY image_prompt and overrode the cast
+    photos with them. The repeat-traits rule is GONE: scenes with
+    character_refs describe ONLY pose/action/expression/framing/lens/lighting/
+    energy effects/environment; identity and wardrobe live in the reference
+    photos (picture 1/2/3); cumulative wounds ride damage_state.
+    character_profiles survives as the INITIAL reference sheet only — audited
+    and reconciled against 00_refs/ before casting, used only when no photo
+    exists."""
+    text = " ".join(prompts.DIRECTOR_SYSTEM_PROMPT.split())
+    # The old per-scene repetition requirement is gone (all three places).
+    assert (
+        "image_prompt must repeat the exact traits from character_profiles"
+        not in text
+    )
+    assert "every scene image_prompt repeats those traits" not in text
+    assert "in every scene image_prompt where the character appears" not in text
+    # The new rule: the photos are the ONLY identity truth ...
+    assert "REFERENCE PHOTOS ARE THE ONLY IDENTITY TRUTH" in text
+    assert (
+        "ONLY pose, action, expression, framing, lens, lighting, energy "
+        "effects and environment" in text
+    )
+    assert 'Cumulative wounds travel in "damage_state", never inside the image_prompt' in text
+    # ... and character_profiles is demoted to the initial sheet.
+    assert "character_profiles is ONLY the initial reference sheet" in text
+    assert "reconciled against the official references in 00_refs/ before casting" in text
 
 
 def test_character_refs_are_normalized_and_capped() -> None:
@@ -1404,6 +1436,57 @@ def test_qwen_patch_rejects_more_than_three_images() -> None:
         )
 
 
+def test_qwen_patch_width_height_injects_latent_and_rewires_ksampler() -> None:
+    """adult_gon_vs_meruem v2 fix 1: a 16:9 reel must NEVER leak vertical
+    geometry through the Qwen Edit route — with BOTH width and height given,
+    an EmptySD3LatentImage node with a fresh id is injected and EVERY
+    KSampler is rewired to it, so the output latent takes the reel geometry
+    instead of following the reference frame's dimensions."""
+    patched = comfy.patch_qwen_edit_workflow(
+        comfy.load_workflow("qwen_edit_api.json"),
+        uploaded_images=["meruem_real.png"],
+        prompt="P",
+        width=1280,
+        height=720,
+    )
+    latent_ids = comfy.find_nodes_by_class(patched, "EmptySD3LatentImage")
+    assert len(latent_ids) == 1
+    assert patched[latent_ids[0]]["inputs"] == {
+        "width": 1280,
+        "height": 720,
+        "batch_size": 1,
+    }
+    ksamplers = comfy.find_nodes_by_class(patched, "KSampler")
+    assert ksamplers
+    for ks in ksamplers:
+        assert patched[ks]["inputs"]["latent_image"] == [latent_ids[0], 0]
+    # The on-disk dict is never mutated.
+    assert comfy.find_nodes_by_class(
+        comfy.load_workflow("qwen_edit_api.json"), "EmptySD3LatentImage"
+    ) == []
+
+
+def test_qwen_patch_without_size_keeps_vaencode_latent() -> None:
+    """100% backward compatibility: width/height default to None and the
+    workflow's VAEEncode latent path stays untouched — a one-sided size also
+    keeps the historical path (the v2v/end-frame callers never pass sizes)."""
+    patched = comfy.patch_qwen_edit_workflow(
+        comfy.load_workflow("qwen_edit_api.json"),
+        uploaded_images=["meruem_real.png"],
+        prompt="P",
+    )
+    assert comfy.find_nodes_by_class(patched, "EmptySD3LatentImage") == []
+    assert patched["170:169"]["inputs"]["latent_image"] == ["170:156", 0]
+    half = comfy.patch_qwen_edit_workflow(
+        comfy.load_workflow("qwen_edit_api.json"),
+        uploaded_images=["meruem_real.png"],
+        prompt="P",
+        width=1280,
+    )
+    assert comfy.find_nodes_by_class(half, "EmptySD3LatentImage") == []
+    assert half["170:169"]["inputs"]["latent_image"] == ["170:156", 0]
+
+
 def test_z_image_patch_sets_prompts_size_and_seed() -> None:
     workflow = comfy.load_workflow("z_image_turbo_api.json")
     patched = comfy.patch_z_image_workflow(
@@ -1785,19 +1868,26 @@ def test_casting_prompt_is_fully_neutral() -> None:
     pores / hair strands / fabric texture" sentence (it told the model to
     GROW human surfaces over creature ones) and the "(no hood covering the
     hair)" parenthetical (it contradicted the canonical-headgear clause) —
-    one clean non-destructive wording remains."""
+    one clean non-destructive wording remains. Cinema v7.1 (adult_gon_vs_meruem
+    v2) added the age/skin-color preservation clauses (a youthful cast aged
+    into wrinkles; green alien skin shifted to peach human skin) and the
+    background-hair ban inside the canonical-headgear parenthetical."""
     assert comfy.CASTING_PROMPT == (
         "Convert the 2D anime illustration in picture 1 into an ultra-photorealistic "
         "live-action film photograph. Strictly preserve every exact visual detail "
         "shown in picture 1 without adding, altering, or erasing anything: keep the "
         "exact hairstyle and hair color, exact eye color, exact skin tone, "
-        "exact facial expression, accessories, clothing, and any original "
-        "facial marks exactly as drawn in picture 1. Only replace the 2D flat "
+        "exact facial expression, accessories, clothing, any original facial marks, "
+        "exact apparent age (keep youthful faces young without adding wrinkles or "
+        "aging), and exact non-human or human skin color uniformly across face, "
+        "neck, and body (never shift colored skin to peach human skin) exactly as "
+        "drawn in picture 1. Only replace the 2D flat "
         "cel-shaded drawing style with realistic live-action skin, chitin, fur, "
         "armor, hair, and fabric surface textures matching picture 1 exactly "
         "(keep canonical helmets, head carapaces, crowns, horns, or bald heads "
         "intact — never invent human hair or fabric clothing that is not drawn "
-        "in picture 1), shot on 85mm cinema lens with crisp neutral lighting. "
+        "in picture 1; never add background hair behind helmets, carapaces, or "
+        "bald heads), shot on 85mm cinema lens with crisp neutral lighting. "
         "Frame as a clean forward-facing head-and-shoulders casting portrait "
         "with the full head and canonical headgear or hairstyle clearly visible, "
         "no hands blocking the face, and no weapons or blades held in front of "
@@ -1843,6 +1933,35 @@ def test_casting_prompt_erase_overlays_appends_clause_after_base() -> None:
         " Remove and cleanly erase any burned-in subtitle text, captions, "
         "or watermarks at the bottom."
     )
+
+
+def test_cast_fidelity_anchor_wording() -> None:
+    """adult_gon_vs_meruem v2 fix 2: the keyframe character route LEADS with
+    a fidelity anchor naming the uploaded cast pictures as the only identity
+    truth (the Director's image_prompt may still guess traits). One ref ->
+    "picture 1's exact face"; 2-3 refs -> the generalized plural wording."""
+    one = comfy._cast_fidelity_anchor(1)
+    assert one.startswith(
+        "Use picture 1's exact face, apparent age, skin color, head structure, "
+        "hairstyle/headgear, and canonical wardrobe verbatim"
+    )
+    assert (
+        "never alter species, invent manes/fur/hair, or replace clothing." in one
+    )
+    two = comfy._cast_fidelity_anchor(2)
+    assert two.startswith("Use picture 1 and picture 2's exact faces, ")
+    three = comfy._cast_fidelity_anchor(3)
+    assert three.startswith(
+        "Use picture 1, picture 2 and picture 3's exact faces, apparent age, "
+        "skin color, head structure, hairstyles/headgear, and canonical "
+        "wardrobe verbatim"
+    )
+    # Every variant ends with the same species/manes/clothing guard.
+    for anchor in (one, two, three):
+        assert (
+            "never alter species, invent manes/fur/hair, or replace clothing."
+            in anchor
+        )
 
 
 def test_cast_never_anchors_profile_over_ref_and_preserves_25_steps(tmp_path) -> None:
@@ -1929,7 +2048,12 @@ def test_render_images_with_character_refs_end_to_end(tmp_path) -> None:
     sent = state["workflows"][0]
     positive, negative = comfy.qwen_text_encode_nodes(sent)
     assert sent[negative]["inputs"]["prompt"] == comfy.V2V_SAFE_NEGATIVE
-    assert sent[positive]["inputs"]["prompt"] == manifest.scenes[0].image_prompt
+    # adult_gon_vs_meruem v2 fix 2: the fidelity anchor LEADS the scene
+    # prompt (the cast photos are the only identity truth); the scene prompt
+    # itself is never mutated and still rides at the end.
+    sent_prompt = sent[positive]["inputs"]["prompt"]
+    assert sent_prompt.startswith("Use picture 1's exact face, apparent age")
+    assert sent_prompt.endswith(manifest.scenes[0].image_prompt)
     assert manifest.scenes[0].image_path == "01_images/scene_01.png"
     assert isinstance(manifest.scenes[0].seed, int)
     # manifest.json persisted immediately after the scene

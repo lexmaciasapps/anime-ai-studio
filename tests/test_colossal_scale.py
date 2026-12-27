@@ -448,3 +448,65 @@ def test_qa_retry_actor_first_injects_broken_scale_reinforcement(
     assert "proportionally tiny head on colossal shoulders" in text
     # image_prompt is NEVER mutated (the reinforcement is prompt-local).
     assert manifest.scenes[0].image_prompt == original_prompt
+
+
+def test_render_images_landscape_injects_reel_latent_and_fidelity_anchor(
+    tmp_path: Path,
+) -> None:
+    """adult_gon_vs_meruem v2 fixes 1+2: a 16:9 reel must NEVER leak vertical
+    geometry through the Qwen Edit character route — the workflow gets an
+    EmptySD3LatentImage at the landscape reel size (1280x720) wired into the
+    KSampler, and the sent prompt LEADS with the cast-fidelity anchor (the
+    reference photos are the only identity truth) without mutating
+    scene.image_prompt."""
+    project = tmp_path / "proj"
+    (project / "00_refs").mkdir(parents=True)
+    (project / "01_images").mkdir(parents=True)
+    (project / "00_refs" / "meruem_real.png").write_bytes(_png_bytes())
+    manifest = _manifest(
+        [
+            {
+                "scene_id": 1,
+                "duration_sec": 4.0,
+                "narration_text": "",
+                "image_prompt": (
+                    "Photorealistic 35mm medium shot of the ant king throne "
+                    "room, rain falling through the broken ceiling"
+                ),
+                "motion_prompt": "slow push-in",
+                "camera_movement": "push_in",
+                "sfx_cue": "low drone",
+                "character_refs": ["meruem"],
+                "image_status": "pending",
+                "seed": 4242,
+            }
+        ],
+        aspect_ratio="16:9",
+    )
+    original_prompt = manifest.scenes[0].image_prompt
+    client, state = _comfy_mock(view_content=_png_bytes())
+    results = comfy.render_images(
+        project, manifest, settings=_settings(), client=client, scene=1
+    )
+    by_id = {result.scene_id: result.status for result in results}
+    assert by_id[1] == "rendered"
+    workflow = state["workflows"][0]
+    # Fix 1: the latent is pinned to the landscape reel geometry.
+    latent_ids = comfy.find_nodes_by_class(workflow, "EmptySD3LatentImage")
+    assert len(latent_ids) == 1
+    assert workflow[latent_ids[0]]["inputs"] == {
+        "width": 1280,
+        "height": 720,
+        "batch_size": 1,
+    }
+    ksamplers = comfy.find_nodes_by_class(workflow, "KSampler")
+    assert ksamplers
+    for ks in ksamplers:
+        assert workflow[ks]["inputs"]["latent_image"] == [latent_ids[0], 0]
+    # Fix 2: the prompt leads with the fidelity anchor ...
+    positive, _negative = comfy.qwen_text_encode_nodes(workflow)
+    text = workflow[positive]["inputs"]["prompt"]
+    assert text.startswith("Use picture 1's exact face, apparent age, skin color")
+    # ... and the scene prompt is never mutated.
+    assert manifest.scenes[0].image_prompt == original_prompt
+    assert original_prompt in text

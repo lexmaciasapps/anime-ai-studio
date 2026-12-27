@@ -59,6 +59,30 @@ def make_settings(**overrides: Any) -> Settings:
     return Settings(**values)
 
 
+#: The verbatim PRIORITY RULE (adult_gon_vs_meruem v2 fix 4c): the REF:
+#: <slug> cast portrait is the ABSOLUTE ground truth over the Intended
+#: prompt — the v2 run passed keyframes whose lion mane / wrong skin color /
+#: different outfit contradicted the cast portraits because the Intended
+#: prompt mentioned them.
+REF_PRIORITY_RULE = (
+    "PRIORITY RULE: The REF: <slug> cast identity portrait is the ABSOLUTE "
+    "visual ground truth over Intended prompt whenever they contradict on "
+    "face, age, skin color, species, headgear, or wardrobe. A keyframe "
+    "showing a lion mane, different species, wrong skin color, or completely "
+    "different jacket/outfit than its REF portrait MUST fail with "
+    "identity_mismatch, even if Intended prompt mentions it."
+)
+
+
+def test_supervisor_prompts_pin_ref_portrait_priority_rule() -> None:
+    """The PRIORITY RULE rides VERBATIM in BOTH the Gemini system prompt and
+    the local per-scene instructions — whichever route judges the frame, the
+    REF portrait outranks the Intended prompt on identity."""
+    normalized_rule = " ".join(REF_PRIORITY_RULE.split())
+    assert normalized_rule in " ".join(supervisor.SUPERVISOR_SYSTEM_PROMPT.split())
+    assert normalized_rule in " ".join(supervisor.SUPERVISOR_LOCAL_INSTRUCTIONS.split())
+
+
 def _png_bytes(color: tuple[int, int, int] = (140, 20, 20)) -> bytes:
     buffer = io.BytesIO()
     PILImage.new("RGB", (8, 8), color).save(buffer, format="PNG")

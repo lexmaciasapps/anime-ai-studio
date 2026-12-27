@@ -901,6 +901,26 @@ def _result_rows(results, label_of) -> list[tuple[str, str, str]]:
     return rows
 
 
+def _print_reconcile_summary(report: dict) -> None:
+    """adult_gon_vs_meruem v2 fix 4b: reconcile failures were invisible — an
+    unparseable VLM answer passed silently as OK and the wrong sheet reached
+    the portrait prompt. Print ONE line per reconciled character:
+    OK / corrected / parse_error (precedence) + observed traits when present.
+    """
+    for slug, row in report.items():
+        if row.get("parse_error") == "true":
+            status = "[red]parse_error[/red]"
+        elif row.get("discrepancy") == "true":
+            status = "[yellow]corrected[/yellow]"
+        else:
+            status = "[green]OK[/green]"
+        line = f"Reconcile {slug}: {status}"
+        traits = str(row.get("observed_traits", "")).strip()
+        if traits:
+            line += f" — traits: {escape(traits)}"
+        console.print(line)
+
+
 @app.command()
 def refs(
     project_dir: Annotated[
@@ -1009,13 +1029,9 @@ def cast(
     reconcile_report = reconcile_character_profiles(
         project_dir, manifest, settings=settings
     )
-    corrected = [
-        slug for slug, row in reconcile_report.items() if row["discrepancy"] == "true"
-    ]
-    if corrected:
-        console.print(
-            f"Reconciled casting sheets vs official references: {', '.join(corrected)}"
-        )
+    # adult_gon_vs_meruem v2 fix 4b: one visible line per character — an
+    # unparseable reconcile verdict must never pass silently as OK.
+    _print_reconcile_summary(reconcile_report)
     client = comfy.default_client()
     try:
         results = comfy.cast_characters(
@@ -1265,16 +1281,9 @@ def render(
                 reconcile_report = reconcile_character_profiles(
                     project_dir, manifest, settings=settings
                 )
-                corrected = [
-                    slug
-                    for slug, row in reconcile_report.items()
-                    if row["discrepancy"] == "true"
-                ]
-                if corrected:
-                    console.print(
-                        "Reconciled casting sheets vs official references: "
-                        f"{', '.join(corrected)}"
-                    )
+                # adult_gon_vs_meruem v2 fix 4b: one visible line per
+                # character (OK / corrected / parse_error + observed traits).
+                _print_reconcile_summary(reconcile_report)
                 console.print("Casting characters missing a live-action portrait ...")
                 cast_results = comfy.cast_characters(
                     project_dir,

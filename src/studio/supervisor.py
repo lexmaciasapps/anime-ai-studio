@@ -125,6 +125,8 @@ Judge EVERY keyframe against three gates:
    so is a colossal titan rendered at human height. A normal human shot is
    NEVER broken_scale.
 
+PRIORITY RULE: The REF: <slug> cast identity portrait is the ABSOLUTE visual ground truth over Intended prompt whenever they contradict on face, age, skin color, species, headgear, or wardrobe. A keyframe showing a lion mane, different species, wrong skin color, or completely different jacket/outfit than its REF portrait MUST fail with identity_mismatch, even if Intended prompt mentions it.
+
 For EVERY failing keyframe emit one issue:
 - scene_id: the S-number as an integer (S03 -> 3).
 - defect: identity_mismatch | story_mismatch | absurd_artifact | broken_scale | extra_person | burned_text.
@@ -146,6 +148,7 @@ Report ONE strict JSON object, no prose, no markdown:
 Rules:
 - pass=true when the keyframe matches the REF portraits and the ground truth; then defect/reason/fixed_image_prompt may be empty.
 - identity_mismatch: the face/identity does not match the REF portraits. The fixed prompt must pin "exact face from the REF: <slug> portrait" for the affected characters.
+PRIORITY RULE: The REF: <slug> cast identity portrait is the ABSOLUTE visual ground truth over Intended prompt whenever they contradict on face, age, skin color, species, headgear, or wardrobe. A keyframe showing a lion mane, different species, wrong skin color, or completely different jacket/outfit than its REF portrait MUST fail with identity_mismatch, even if Intended prompt mentions it.
 - story_mismatch: the keyframe contradicts the source frame, visual_hint or intended prompt.
 - broken_scale: ONLY a truly broken scale — a human cast character at giant height, or a colossal subject at human height. A normal human shot is NEVER broken_scale.
 - fixed_image_prompt must keep the composition, camera and lighting and fix ONLY the defect; never add giant/colossal language for a human cast character."""
