@@ -1964,6 +1964,84 @@ def test_cast_fidelity_anchor_wording() -> None:
         )
 
 
+def test_casting_prompt_note_appends_last() -> None:
+    """adult_gon_vs_meruem v2 bonus (--note): a puntual casting note
+    ('youthful 19yo face, zero wrinkles', 'completely bald, uniform
+    sage-green alien skin, zero hair') rides LAST in the casting prompt —
+    after the fidelity anchor (strongest recency) — and empty or
+    whitespace-only notes leave the prompt untouched."""
+    ref = Path("gon_real.png")
+    plain = comfy._casting_prompt(
+        [ref], note="youthful 19yo face, zero wrinkles"
+    )
+    assert plain == (
+        f"{comfy.CASTING_PROMPT} "
+        "Operator casting note: youthful 19yo face, zero wrinkles."
+    )
+    # After the fidelity anchor when one exists (strongest recency).
+    anchored = comfy._casting_prompt(
+        [ref], "Spiky black hair", note="completely bald, zero hair"
+    )
+    assert anchored.endswith(
+        "Character fidelity anchor: Spiky black hair. "
+        "Operator casting note: completely bald, zero hair."
+    )
+    # None / empty / whitespace notes never touch the prompt.
+    assert comfy._casting_prompt([ref]) == comfy.CASTING_PROMPT
+    assert comfy._casting_prompt([ref], note=None) == comfy.CASTING_PROMPT
+    assert comfy._casting_prompt([ref], note="") == comfy.CASTING_PROMPT
+    assert comfy._casting_prompt([ref], note="   ") == comfy.CASTING_PROMPT
+
+
+def test_cast_characters_note_rides_the_qwen_edit_prompt(tmp_path) -> None:
+    """Bonus --note end-to-end: cast_characters(note=...) appends the
+    operator note to the Qwen Edit casting prompt (the CLI narrows the call
+    to one character with --character)."""
+    project = tmp_path / "proj"
+    refs.ensure_refs_dir(project)
+    (project / "00_refs" / "meruem.jpg").write_bytes(jpg_bytes())
+    settings = make_settings(comfyui_url=DEAD_COMFYUI_URL)
+    client, state = make_comfy_mock(view_content=png_bytes())
+    results = comfy.cast_characters(
+        project,
+        ["Meruem"],
+        settings=settings,
+        client=client,
+        note="golden skin, black carapace crown, zero human hair",
+    )
+    assert [r.status for r in results] == ["cast"]
+    sent = state["workflows"][0]
+    positive, _negative = comfy.qwen_text_encode_nodes(sent)
+    assert sent[positive]["inputs"]["prompt"].endswith(
+        " Operator casting note: golden skin, black carapace crown, "
+        "zero human hair."
+    )
+
+
+def test_cast_characters_note_rides_the_z_image_profile_fallback(tmp_path) -> None:
+    """Bonus --note on the text-only fallback: with no photo on disk the
+    profile sheet casts through Z-Image-Turbo — the note still rides there
+    (last, after the profile)."""
+    project = tmp_path / "proj"
+    refs.ensure_refs_dir(project)  # NO reference on disk -> profile fallback
+    settings = make_settings(comfyui_url=DEAD_COMFYUI_URL)
+    client, state = make_comfy_mock(view_content=png_bytes(), save_node="9")
+    results = comfy.cast_characters(
+        project,
+        ["Meruem"],
+        settings=settings,
+        client=client,
+        character_profiles={"meruem": "golden-skinned chimera ant king"},
+        note="zero wrinkles, youthful",
+    )
+    assert [r.status for r in results] == ["cast"]
+    sent = state["workflows"][0]
+    positive, _negative = comfy.z_image_text_encode_nodes(sent)
+    assert sent[positive]["inputs"]["text"].endswith(
+        " Operator casting note: zero wrinkles, youthful."
+    )
+
+
 def test_cast_never_anchors_profile_over_ref_and_preserves_25_steps(tmp_path) -> None:
     project = tmp_path / "proj"
     refs.ensure_refs_dir(project)

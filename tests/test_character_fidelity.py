@@ -1001,6 +1001,66 @@ def test_cast_cli_prints_per_character_reconcile_summary(
     assert "Reconcile pitou: parse_error" in result.output
 
 
+def test_cast_cli_note_without_character_exits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """adult_gon_vs_meruem v2 bonus: --note is a PUNTUAL casting note — it
+    only makes sense narrowed to one character, so --note without
+    --character is a red error and exit 1. The check runs BEFORE the
+    manifest loads (a bad invocation never touches the project)."""
+    result = CliRunner().invoke(
+        cli.app,
+        ["cast", str(tmp_path), "--note", "youthful 19yo face, zero wrinkles"],
+    )
+    assert result.exit_code == 1
+    assert "--character" in result.output
+
+
+def test_cast_cli_passes_note_to_cast_characters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bonus --note end-to-end at the CLI: --character + --note narrows the
+    cast to that character and the note reaches cast_characters verbatim
+    (it rides last in the casting prompt — pinned in test_block2)."""
+    project_dir = _write_project(
+        tmp_path,
+        _manifest_dict(characters=["Meruem", "Pitou"]),
+        name="cli_note_pass",
+    )
+    captured: dict[str, Any] = {}
+
+    def fake_cast(*args: Any, **kwargs: Any) -> list:
+        captured["characters"] = args[1]
+        captured["note"] = kwargs.get("note")
+        return []
+
+    monkeypatch.setattr(cli, "get_settings", lambda: make_settings())
+    monkeypatch.setattr(cli, "_comfy_preflight", lambda settings: None)
+    monkeypatch.setattr(cli.vram, "free_comfyui", lambda **kw: None)
+    monkeypatch.setattr(
+        comfy, "default_client", lambda: SimpleNamespace(close=lambda: None)
+    )
+    monkeypatch.setattr(
+        vision, "reconcile_character_profiles", lambda project, manifest, **kw: {}
+    )
+    monkeypatch.setattr(comfy, "cast_characters", fake_cast)
+    result = CliRunner().invoke(
+        cli.app,
+        [
+            "cast",
+            str(project_dir),
+            "--no-unload",
+            "--character",
+            "Meruem",
+            "--note",
+            "golden skin, black carapace crown, zero human hair",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert captured["characters"] == ["Meruem"]
+    assert captured["note"] == "golden skin, black carapace crown, zero human hair"
+
+
 def test_mcp_render_episode_defaults_to_fetch_reconcile_cast(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

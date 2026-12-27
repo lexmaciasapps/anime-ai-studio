@@ -1681,8 +1681,24 @@ def _normalize_ref_aspect(image_path: Path, *, landscape: bool, dest_dir: Path) 
         return image_path
 
 
+def _casting_note_clause(note: str | None) -> str:
+    """Operator casting note clause (bonus --note): a PUNTUAL note given on
+    the command line ('youthful 19yo face, zero wrinkles', 'completely bald,
+    uniform sage-green alien skin, zero hair') rides LAST in every casting
+    prompt — strongest recency against the fidelity anchors. Empty or
+    whitespace-only notes produce no clause."""
+    note = (note or "").strip()
+    if not note:
+        return ""
+    return f" Operator casting note: {note}."
+
+
 def _casting_prompt(
-    refs: list[Path], profile: str = "", *, erase_overlays: bool = False
+    refs: list[Path],
+    profile: str = "",
+    *,
+    erase_overlays: bool = False,
+    note: str | None = None,
 ) -> str:
     """Compose the casting prompt for the discovered references.
 
@@ -1692,7 +1708,9 @@ def _casting_prompt(
     fidelity anchor`` in every case. ``erase_overlays`` (v2v projects, where
     the reference is a source-video frame carrying burned-in subtitles)
     appends :data:`_OVERLAY_ERASE_CLAUSE` right after the base prompt, before
-    any prefix or fidelity anchor.
+    any prefix or fidelity anchor. ``note`` (bonus --note) appends the
+    operator casting note LAST — after the fidelity anchor (strongest
+    recency).
     """
     prompt = CASTING_PROMPT
     if erase_overlays:
@@ -1704,6 +1722,7 @@ def _casting_prompt(
     profile = (profile or "").strip()
     if profile:
         prompt = f"{prompt} Character fidelity anchor: {profile}."
+    prompt = f"{prompt}{_casting_note_clause(note)}"
     return prompt
 
 
@@ -1969,6 +1988,7 @@ def cast_characters(
     client: httpx.Client | None = None,
     force: bool = False,
     character_profiles: dict[str, str] | None = None,
+    note: str | None = None,
 ) -> list[CastResult]:
     """Turn each character's references into a live-action portrait.
 
@@ -2009,6 +2029,10 @@ def cast_characters(
     search gets a chance, and when no candidate survives the gate the
     character is SKIPPED with the no-clear-face detail.
     """
+    # Bonus --note: a puntual operator casting note ('youthful 19yo face,
+    # zero wrinkles') applies to every character of the call (the CLI
+    # narrows the call to one character with --character) and rides LAST in
+    # every casting prompt — strongest recency against the fidelity anchors.
     settings = settings or get_settings()
     base_url = settings.comfyui_url
     owns_client = client is None
@@ -2056,7 +2080,10 @@ def cast_characters(
                 try:
                     workflow = patch_z_image_workflow(
                         load_workflow(Z_IMAGE_WORKFLOW),
-                        prompt=PROFILE_CASTING_PROMPT.format(profile=profile),
+                        # Bonus --note: the operator note rides LAST here
+                        # too (strongest recency, same as the Qwen path).
+                        prompt=f"{PROFILE_CASTING_PROMPT.format(profile=profile)}"
+                        f"{_casting_note_clause(note)}",
                         # Identity reference only: the safe negative guards
                         # the photorealistic 35mm sheet (never 2D/anime).
                         negative_prompt=V2V_SAFE_NEGATIVE,
@@ -2185,7 +2212,9 @@ def cast_characters(
             # steered Qwen Edit toward an INVENTED identity, Pitou cast as a
             # man in shorts). Profiles survive only for the Z-Image no-photo
             # fallback and the VLM reconciliation gate.
-            prompt = _casting_prompt(refs, "", erase_overlays=erase_overlays)
+            prompt = _casting_prompt(
+                refs, "", erase_overlays=erase_overlays, note=note
+            )
             # Settei case: the sheet is picture 1 and at most one extra face
             # close-up joins as picture 2. Multi-angle case: every numbered
             # photo (2-3) is uploaded; patch_qwen_edit_workflow clones the

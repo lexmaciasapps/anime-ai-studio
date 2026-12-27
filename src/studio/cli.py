@@ -994,12 +994,30 @@ def cast(
             help="Cast only this character (display name or slug); default: all.",
         ),
     ] = None,
+    note: Annotated[
+        str | None,
+        typer.Option(
+            "--note",
+            help=(
+                "Puntual casting note for --character (e.g. 'youthful 19yo "
+                "face, zero wrinkles'); appended last to the casting prompt."
+            ),
+        ),
+    ] = None,
     no_unload: Annotated[
         bool,
         typer.Option("--no-unload", help="Skip the Strata VRAM unload handshake."),
     ] = False,
 ) -> None:
     """Stage A: turn anime references into live-action portraits (00_refs/<slug>_real.png)."""
+    # Bonus --note validation runs BEFORE the manifest loads: a puntual
+    # casting note only makes sense narrowed to one character.
+    if note is not None and not character:
+        console.print(
+            "[red]--note requires --character: a puntual casting note only "
+            "makes sense for a single character.[/red]"
+        )
+        raise typer.Exit(code=1)
     manifest = _load_manifest(project_dir)
     if not manifest.characters:
         console.print("[red]manifest.characters is empty - nothing to cast.[/red]")
@@ -1041,6 +1059,7 @@ def cast(
             client=client,
             force=force,
             character_profiles=manifest.character_profiles,
+            note=note,
         )
     finally:
         client.close()

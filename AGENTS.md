@@ -87,6 +87,10 @@ The render pipeline runs fully local through ComfyUI and manages VRAM for you:
    `image2`/`image3`) with the multi-angle triangulation prompt; a single photo uses the
    universal casting prompt. Handshake order: ComfyUI health check → unload Strata from
    VRAM → cast → free ComfyUI memory (`--no-unload` skips the Strata step).
+   `--character <name>` narrows the cast to a single character; combined with
+   `--note "..."` it passes a puntual casting note (e.g.
+   `--note "youthful 19yo face, zero wrinkles"`) that is appended LAST to that
+   character's casting prompt (strongest recency over the fidelity anchors).
 3. **Keyframes** (`studio render --stage images`): scenes with `character_refs` go through
    Qwen Edit (1–3 characters wired as `picture 1/2/3`); scenes with empty `character_refs`
    are pure environment shots rendered by Z-Image-Turbo at 720×1280. Output:
@@ -383,7 +387,8 @@ uv run studio from-video <source> --idea "..." [--slug ...] [--start ...] [--end
 uv run studio validate projects/<slug>
 uv run studio inspect projects/<slug>
 uv run studio refs projects/<slug>             # Download anime refs into 00_refs/
-uv run studio cast projects/<slug> [--force] [--no-unload]   # Live-action portraits
+uv run studio cast projects/<slug> [--force] [--no-unload] \
+    [--character NAME [--note "..."]]                  # Live-action portraits
 uv run studio render projects/<slug> [--stage all|images|clips] [--scene N] \
     [--force] [--no-unload] [--hq] [--width 576] [--height 1024]  # Full local pipeline
 uv run studio revise projects/<slug> --feedback "..." [--scene N]  # Director feedback loop
