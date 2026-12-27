@@ -395,12 +395,13 @@ DIRECTOR_SYSTEM_PROMPT = DIRECTOR_SYSTEM_PROMPT + CINEMATIC_CONTINUITY_RULES + "
   resolves in a single held pose keeps it empty.
 - character_profiles is written BEFORE the scenes, one entry per character, and must
   stay consistent across the whole reel; every scene image_prompt repeats those traits.
-- CROSS-ANIME SUPPORT (character_series): for crossover episodes whose characters
-  come from DIFFERENT anime (e.g. "Gojo vs Saitama"), declare "character_series":
-  snake_case slug -> canonical series title for every character whose canon is NOT
-  the episode-global anime_series. Reference fetching and casting-sheet
-  reconciliation then judge each character against ITS OWN canon instead of one
-  global series. Optional: omit the field entirely for single-series reels.
+- CROSS-ANIME SUPPORT (character_series): "character_series" is MANDATORY for
+  EVERY character slug of the episode — snake_case slug -> canonical series
+  title. Single-anime reels repeat the SAME series for every character; for
+  crossover episodes whose characters come from DIFFERENT anime (e.g. "Gojo
+  vs Saitama"), each character carries ITS OWN canon. Reference fetching and
+  casting-sheet reconciliation then judge every character against the series
+  declared for it — never omit a character from the field.
 - character_refs slugs must come from "characters" (snake_case of the display name);
   when present, image_prompt refers to them as picture 1/picture 2/picture 3 in order.
 - narration_text is written in the requested reel language; for "ja" reels it is

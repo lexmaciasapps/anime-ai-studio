@@ -188,9 +188,16 @@ def _letterbox_warning(width: int, height: int) -> str | None:
     )
 
 
-def _video_size(manifest: ProjectManifest) -> tuple[int, int]:
-    """Assembly resolution for the manifest's aspect ratio (Bloque 6)."""
-    if manifest.tiktok_frame:
+def _video_size(
+    manifest: ProjectManifest, *, tiktok_frame: bool | None = None
+) -> tuple[int, int]:
+    """Assembly resolution for the manifest's aspect ratio (Bloque 6).
+
+    ``tiktok_frame`` overrides the manifest flag for THIS assembly (the CLI
+    ``--tiktok-frame`` route); ``None`` keeps ``manifest.tiktok_frame``.
+    """
+    tiktok = manifest.tiktok_frame if tiktok_frame is None else tiktok_frame
+    if tiktok:
         # Cinema v7: the widescreen-in-vertical format ALWAYS outputs on the
         # 1080x1920 portrait canvas — the native 16:9 content is scaled to
         # the 1080x608 box and padded into it (zero crop, zero distortion).
@@ -225,9 +232,11 @@ def render_final(
     ``cinema_grade=False`` skips the 35mm grade; scenes with a foley track on
     disk add the MMAudio foley layer and replace the synthetic cut SFX.
 
-    Cinematic look: ``grade_preset``/``letterbox`` default to the manifest
-    values (``manifest.grade_preset`` / ``manifest.letterbox``); an unknown
-    preset raises ``ValueError`` listing the available keys. Per-scene
+    Cinematic look: ``grade_preset``/``letterbox``/``tiktok_frame`` default to
+    the manifest values (``manifest.grade_preset`` / ``manifest.letterbox`` /
+    ``manifest.tiktok_frame``) and override them for this assembly when given;
+    an unknown preset raises ``ValueError`` listing the available keys.
+    Per-scene
     ``black_lead_sec`` extends the total duration (black screen + delayed
     audio) and ``fade_in_sec`` dips the video in from black; ``burn_subtitles``
     False skips the captions.ass overlay entirely — and a manifest declaring
@@ -247,7 +256,7 @@ def render_final(
     tiktok = manifest.tiktok_frame if tiktok_frame is None else tiktok_frame
     plan = plan_scenes(manifest, project_dir)
     total = sum(item.eff_dur + item.black_lead_sec for item in plan)
-    width, height = _video_size(manifest)
+    width, height = _video_size(manifest, tiktok_frame=tiktok)
     if bars and not tiktok:
         # Cinema v7: tiktok_frame owns the geometry — its black bars ARE the
         # format, so the portrait letterbox warning must never fire on it.

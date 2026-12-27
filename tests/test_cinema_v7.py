@@ -155,26 +155,31 @@ def test_normalize_ref_aspect_flattens_rgba_onto_dark_background(
 def test_normalize_ref_aspect_flattens_landscape_and_partial_alpha(
     tmp_path: Path,
 ) -> None:
-    """Landscape RGBA references flatten too (the early returns must not skip
-    the flatten), semi-transparent pixels blend over the background instead
-    of punching holes, and LA mode flattens as well."""
+    """Landscape RGBA references flatten AND crop (Cinema v7 fix: the early
+    ``_flat.png`` return used to skip the 3:4 crop in 9:16 projects),
+    semi-transparent pixels blend over the background instead of punching
+    holes, and LA mode (square, nothing to crop) flattens as well."""
     src = tmp_path / "wide.png"
     img = Image.new("RGBA", (128, 96), (255, 0, 0, 0))
-    img.putpixel((5, 5), (0, 255, 0, 128))  # semi-transparent green
+    # Semi-transparent pixel INSIDE the center-crop window (left = 28,
+    # columns 28..99) so the blend survives the crop.
+    img.putpixel((60, 30), (0, 255, 0, 128))
     img.save(src)
     dest = tmp_path / "dest"
     out = comfy._normalize_ref_aspect(src, landscape=False, dest_dir=dest)
-    with Image.open(out) as flat:
-        assert flat.mode == "RGB"
-        assert flat.size == (128, 96)
-        assert flat.getpixel((60, 60)) == (28, 28, 32)  # transparent -> bg
-        blended = flat.getpixel((5, 5))
+    assert out.name == "wide_vertical.png"
+    with Image.open(out) as cropped:
+        assert cropped.mode == "RGB"
+        assert cropped.size == (72, 96)  # max(64, round(96 * 0.75)) = 72
+        assert cropped.getpixel((60 - 28, 60)) == (28, 28, 32)  # -> bg
+        blended = cropped.getpixel((60 - 28, 30))
         # ~50% green over (28,28,32): the green channel must lift clearly.
         assert blended[1] - blended[0] > 20
 
     la = tmp_path / "gray.png"
     Image.new("LA", (64, 64), (128, 0)).save(la)
     out_la = comfy._normalize_ref_aspect(la, landscape=False, dest_dir=dest)
+    assert out_la.name == "gray_flat.png"
     with Image.open(out_la) as flat_la:
         assert flat_la.mode == "RGB"
         assert flat_la.getpixel((32, 32)) == (28, 28, 32)
@@ -502,6 +507,40 @@ def test_tiktok_frame_suppresses_letterbox_warning(
         w for w in caught if "letterbox" in str(w.message).lower()
     ]
     assert letterbox_warnings == []
+
+
+def test_tiktok_frame_render_final_override_beats_manifest_false(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``studio assemble --tiktok-frame`` over a 16:9 manifest whose stored
+    ``tiktok_frame`` is False: the CLI/MCP override must win — the canvas is
+    the padded 1080x1920 portrait, not the historical 1920x1080 landscape."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    manifest = ProjectManifest.model_validate(make_manifest(aspect_ratio="16:9"))
+    assert manifest.tiktok_frame is False
+    monkeypatch.setattr(assemble, "load_manifest", lambda _p: manifest)
+    monkeypatch.setattr(
+        assemble, "plan_scenes", lambda _m, _p: _fake_plan(project)
+    )
+    monkeypatch.setattr(assemble, "_resolve_music", lambda *a, **k: None)
+    monkeypatch.setattr(assemble, "_encode", lambda *a, **k: None)
+    monkeypatch.setattr(assemble, "persist_manifest", lambda _p, _m: None)
+    seen: dict[str, Any] = {}
+
+    def spy_build_graph(_plan, _total, _project, _music, _settings, **kwargs):
+        seen.update(kwargs)
+        return [], "", "[vtik]"
+
+    monkeypatch.setattr(assemble, "_build_graph", spy_build_graph)
+    assemble.render_final(project, settings=make_settings(), tiktok_frame=True)
+    assert (seen["width"], seen["height"]) == (1080, 1920)
+    assert seen["tiktok_frame"] is True
+    # Mirror case: no override keeps the manifest's landscape canvas.
+    seen.clear()
+    assemble.render_final(project, settings=make_settings())
+    assert (seen["width"], seen["height"]) == (1920, 1080)
+    assert seen["tiktok_frame"] is False
 
 
 def test_tiktok_frame_ass_layout_is_portrait_and_cinema_caption_in_lower_bar() -> (

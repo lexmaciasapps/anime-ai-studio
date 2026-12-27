@@ -1772,17 +1772,20 @@ def test_casting_prompt_is_fully_neutral() -> None:
     words the model could paint onto characters that lack them (hair colors,
     skin tones, tattoos, glasses) — flexible ethnicity means the portrait's own
     skin tone is preserved 'exactly as drawn', never forced pale/fair. The
-    framing clause (head-and-shoulders, no hood/hands/weapons over the face)
-    came from the levi_vs_beast run where hoods hid the hairstyle and blades
-    blocked the face; it constrains composition, never appearance. The
-    levi_vs_beast_v3 audit also dropped the "pose," token: it contradicted
-    that clean studio framing (a pose cannot be "kept" while the framing is
-    reset); expression/accessories/clothing fidelity stays. Cinema v7 added
-    the surface/headgear clause from adult_gon_vs_meruem, where Qwen Edit grew
-    human hair over Meruem's head carapace and dressed Pitou in fabric: it
-    names the creature/bald/helmeted SURFACES and forbids inventing hair or
-    clothing picture 1 does not draw — still constraining surfaces, never
-    appearance, so the trap-word neutrality is untouched."""
+    framing clause (head-and-shoulders, no hands/weapons over the face) came
+    from the levi_vs_beast run where blades blocked the face; it constrains
+    composition, never appearance. The levi_vs_beast_v3 audit also dropped the
+    "pose," token: it contradicted that clean studio framing (a pose cannot be
+    "kept" while the framing is reset); expression/accessories/clothing
+    fidelity stays. Cinema v7 added the surface/headgear clause from
+    adult_gon_vs_meruem, where Qwen Edit grew human hair over Meruem's head
+    carapace and dressed Pitou in fabric: it names the creature/bald/helmeted
+    SURFACES and forbids inventing hair or clothing picture 1 does not draw.
+    The v7 cleanup removed the two self-contradictions: the generic "skin
+    pores / hair strands / fabric texture" sentence (it told the model to
+    GROW human surfaces over creature ones) and the "(no hood covering the
+    hair)" parenthetical (it contradicted the canonical-headgear clause) —
+    one clean non-destructive wording remains."""
     assert comfy.CASTING_PROMPT == (
         "Convert the 2D anime illustration in picture 1 into an ultra-photorealistic "
         "live-action film photograph. Strictly preserve every exact visual detail "
@@ -1790,17 +1793,15 @@ def test_casting_prompt_is_fully_neutral() -> None:
         "exact hairstyle and hair color, exact eye color, exact skin tone, "
         "exact facial expression, accessories, clothing, and any original "
         "facial marks exactly as drawn in picture 1. Only replace the 2D flat "
-        "cel-shaded drawing style with realistic human skin pores, individual real "
-        "hair strands, and natural fabric texture, shot on 85mm cinema lens with "
-        "crisp neutral lighting. Use realistic live-action skin, chitin, fur, "
+        "cel-shaded drawing style with realistic live-action skin, chitin, fur, "
         "armor, hair, and fabric surface textures matching picture 1 exactly "
         "(keep canonical helmets, head carapaces, crowns, horns, or bald heads "
         "intact — never invent human hair or fabric clothing that is not drawn "
-        "in picture 1). Frame as a clean forward-facing head-and-shoulders "
-        "casting portrait with the full head and canonical headgear or hairstyle "
-        "clearly visible (no hood covering the hair), "
-        "no hands blocking the face, and no weapons or blades held in front of the "
-        "face or neck."
+        "in picture 1), shot on 85mm cinema lens with crisp neutral lighting. "
+        "Frame as a clean forward-facing head-and-shoulders casting portrait "
+        "with the full head and canonical headgear or hairstyle clearly visible, "
+        "no hands blocking the face, and no weapons or blades held in front of "
+        "the face or neck."
     )
     lowered = comfy.CASTING_PROMPT.lower()
     for trap in ("pink", "white", "pale", "tattoo", "ink marking", "glasses"):

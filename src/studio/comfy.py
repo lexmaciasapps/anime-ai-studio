@@ -155,12 +155,15 @@ _RENDER_ERRORS = (httpx.HTTPError, OSError, RuntimeError, ValueError, KeyError)
 # tattoos, glasses) the model could paint onto characters that lack them;
 # original marks and skin tone are preserved "exactly as drawn in picture 1",
 # whatever the character's ethnicity. The framing clause (head-and-shoulders,
-# no hood/hands/weapons over the face) constrains composition, never
-# appearance — it came from the levi_vs_beast run where hoods hid the
-# hairstyle and blades blocked the face. The "pose," fidelity token was
-# dropped in the levi_vs_beast_v3 audit: it contradicted that clean studio
-# framing (a pose cannot be "kept" while hands, weapons and hoods are
-# stripped from the face).
+# no hands/weapons over the face) constrains composition, never appearance —
+# it came from the levi_vs_beast run where blades blocked the face. The
+# "pose," fidelity token was dropped in the levi_vs_beast_v3 audit: it
+# contradicted that clean studio framing. Cinema v7 (adult_gon_vs_meruem):
+# the texture sentence names the SURFACES of picture 1 (skin, chitin, fur,
+# armor, hair, fabric) instead of generic "skin pores / hair strands / fabric
+# texture" — the old wording told the model to GROW human surfaces over
+# creature ones, contradicting the canonical-headgear clause — and the
+# "(no hood covering the hair)" parenthetical is gone with it.
 CASTING_PROMPT = (
     "Convert the 2D anime illustration in picture 1 into an ultra-photorealistic "
     "live-action film photograph. Strictly preserve every exact visual detail "
@@ -168,17 +171,15 @@ CASTING_PROMPT = (
     "exact hairstyle and hair color, exact eye color, exact skin tone, "
     "exact facial expression, accessories, clothing, and any original "
     "facial marks exactly as drawn in picture 1. Only replace the 2D flat "
-    "cel-shaded drawing style with realistic human skin pores, individual real "
-    "hair strands, and natural fabric texture, shot on 85mm cinema lens with "
-    "crisp neutral lighting. Use realistic live-action skin, chitin, fur, "
+    "cel-shaded drawing style with realistic live-action skin, chitin, fur, "
     "armor, hair, and fabric surface textures matching picture 1 exactly "
     "(keep canonical helmets, head carapaces, crowns, horns, or bald heads "
     "intact — never invent human hair or fabric clothing that is not drawn "
-    "in picture 1). Frame as a clean forward-facing head-and-shoulders "
-    "casting portrait with the full head and canonical headgear or hairstyle "
-    "clearly visible (no hood covering the hair), "
-    "no hands blocking the face, and no weapons or blades held in front of the "
-    "face or neck."
+    "in picture 1), shot on 85mm cinema lens with crisp neutral lighting. "
+    "Frame as a clean forward-facing head-and-shoulders casting portrait "
+    "with the full head and canonical headgear or hairstyle clearly visible, "
+    "no hands blocking the face, and no weapons or blades held in front of "
+    "the face or neck."
 )
 
 # Settei casting prefix: when the first reference is an official studio
@@ -1577,36 +1578,38 @@ def _normalize_ref_aspect(image_path: Path, *, landscape: bool, dest_dir: Path) 
     their original names).
 
     Cinema v7: references WITH an alpha channel (RGBA/LA mode or a ``transparency``
-    info chunk — settei sheets exported as transparent PNGs) are FIRST
-    composited onto the opaque studio background ``(28, 28, 32)`` and saved as
-    a temp PNG: Qwen Edit reads transparent pixels as unpredictable noise
-    (adult_gon_vs_meruem: white bleed around the casting portrait). The
-    flattened reference then flows through the aspect logic above.
+    info chunk — settei sheets exported as transparent PNGs) are FIRST composited
+    onto the opaque studio background ``(28, 28, 32)`` IN MEMORY: Qwen Edit reads
+    transparent pixels as unpredictable noise (adult_gon_vs_meruem: white bleed
+    around the casting portrait). The flattened image then flows through the
+    aspect logic above, so a horizontal transparent reference in a 9:16 project
+    is cropped to the 3:4 window exactly like an opaque one (``_vertical.png``);
+    only references that skip the crop are saved as ``_flat.png``.
     """
     try:
         with Image.open(image_path) as img:
-            flat_path: Path | None = None
+            work_img = img
+            flattened = False
             if img.mode in ("RGBA", "LA") or "transparency" in img.info:
                 rgba = img.convert("RGBA")
                 background = Image.new("RGBA", rgba.size, (28, 28, 32, 255))
-                flat = Image.alpha_composite(background, rgba).convert("RGB")
+                work_img = Image.alpha_composite(background, rgba).convert("RGB")
+                flattened = True
+            width, height = work_img.size
+            if not landscape and width > height:
+                new_w = max(64, round(height * 0.75))
+                left = (width - new_w) // 2
+                cropped = work_img.crop((left, 0, left + new_w, height))
                 dest_dir.mkdir(parents=True, exist_ok=True)
-                flat_path = dest_dir / f"{image_path.stem}_flat.png"
-                flat.save(flat_path, format="PNG")
-            width, height = img.size
-            if landscape:
-                return flat_path if flat_path is not None else image_path
-            if flat_path is not None:
-                return flat_path
-            if width <= height:
+                dest = dest_dir / f"{image_path.stem}_vertical.png"
+                cropped.save(dest, format="PNG")
+                return dest
+            if not flattened:
                 return image_path
-            new_w = max(64, round(height * 0.75))
-            left = (width - new_w) // 2
-            cropped = img.crop((left, 0, left + new_w, height))
             dest_dir.mkdir(parents=True, exist_ok=True)
-            dest = dest_dir / f"{image_path.stem}_vertical.png"
-            cropped.save(dest, format="PNG")
-            return dest
+            flat_path = dest_dir / f"{image_path.stem}_flat.png"
+            work_img.save(flat_path, format="PNG")
+            return flat_path
     except (OSError, ValueError):  # corrupt/non-image reference: keep original
         return image_path
 
