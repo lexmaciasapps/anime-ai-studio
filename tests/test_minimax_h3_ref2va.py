@@ -534,8 +534,8 @@ def test_ref2va_prompt_never_duplicates_the_audio_clause() -> None:
 
 
 def test_ref2va_prompt_h3_native_uses_the_official_script_format() -> None:
-    """h3_native Ref2VA emits the validated SIX-section script (the RTX-5090
-    ``test_gon_meruem_ref2va.txt`` shape): subject_definitions / summary /
+    """h3_native Ref2VA emits the validated SIX-section script (the
+    RTX-5090-validated shape): subject_definitions / summary /
     retention_analysis / detailed_description / overall_soundscape /
     non_diegetic_music, blank-line separated. The narration rides inside
     detailed_description with the validated vocal syntax and the
@@ -787,6 +787,160 @@ def test_ref2va_body_sheet_discovery(tmp_path: Path) -> None:
     (weird / "00_refs").mkdir(parents=True)
     (weird / "00_refs" / "levi_body.gif").write_bytes(b"GIF89a")
     assert comfy._ref2va_body_sheet(weird, ["levi"]) is None
+
+
+def test_ref2va_body_sheets_finds_every_sheet_in_slug_order(tmp_path: Path) -> None:
+    """``_ref2va_body_sheets`` returns EVERY ``00_refs/<slug>_body.*`` sheet
+    as ``(slug, path)`` pairs in slug order (the multi-sheet evolution of
+    ``_ref2va_body_sheet``): ``*_real`` stems and non-allow-list suffixes are
+    never sheets, and a missing refs directory is an empty list."""
+    project = tmp_path / "proj"
+    (project / "00_refs").mkdir(parents=True)
+    assert comfy._ref2va_body_sheets(project, ["levi", "beast"]) == []
+    (project / "00_refs" / "levi_body.png").write_bytes(png_bytes())
+    (project / "00_refs" / "beast_body.webp").write_bytes(png_bytes())
+    # Casting safety guards carry over from the single-sheet finder.
+    (project / "00_refs" / "levi_body_real.png").write_bytes(png_bytes())
+    (project / "00_refs" / "beast_body.gif").write_bytes(b"GIF89a")
+    assert comfy._ref2va_body_sheets(project, ["levi", "beast"]) == [
+        ("levi", project / "00_refs" / "levi_body.png"),
+        ("beast", project / "00_refs" / "beast_body.webp"),
+    ]
+    # Slug order wins over filename order: beast first when listed first.
+    assert [slug for slug, _ in comfy._ref2va_body_sheets(project, ["beast", "levi"])] == [
+        "beast",
+        "levi",
+    ]
+
+
+def test_ref2va_scene_refs_h3_native_auto_needs_only_one_portrait(
+    tmp_path: Path,
+) -> None:
+    """h3_native auto-routing drops the body-sheet gate and the >=2 cast bar:
+    a SINGLE-cast scene with its portrait on disk earns the Ref2VA route
+    (the keyframe path would just re-fuse the face), while the tts auto
+    route keeps the >=2 refs + body-sheet gate untouched."""
+    project, manifest = _cast_project(
+        tmp_path, "native1", refs=("levi",), character_refs=["levi"]
+    )
+    scene = manifest.scenes[0]
+    # h3_native auto: 1 portrait, NO body sheet -> eligible.
+    assert comfy._ref2va_scene_refs(
+        project, scene, video_backend="auto", dialogue_engine="h3_native"
+    ) == [project / "00_refs" / "levi_real.png"]
+    # tts auto: same project -> NOT eligible (body-sheet gate).
+    assert comfy._ref2va_scene_refs(
+        project, scene, video_backend="auto", dialogue_engine="tts"
+    ) is None
+    # A missing portrait still disqualifies h3_native auto (no half-casting).
+    (project / "00_refs" / "levi_real.png").unlink()
+    assert comfy._ref2va_scene_refs(
+        project, scene, video_backend="auto", dialogue_engine="h3_native"
+    ) is None
+
+
+def test_ref2va_scene_refs_h3_native_auto_two_refs_without_body_sheet(
+    tmp_path: Path,
+) -> None:
+    """h3_native auto with a TWO-cast scene and no body sheet routes Ref2VA
+    (the tts gate would return None); explicit ``minimax_h3_ref2va`` is
+    unaffected by the dialogue engine."""
+    project, manifest = _cast_project(tmp_path, "native2")
+    scene = manifest.scenes[0]
+    portraits = [
+        project / "00_refs" / "levi_real.png",
+        project / "00_refs" / "beast_real.png",
+    ]
+    assert comfy._ref2va_scene_refs(
+        project, scene, video_backend="auto", dialogue_engine="h3_native"
+    ) == portraits
+    assert comfy._ref2va_scene_refs(
+        project, scene, video_backend="auto", dialogue_engine="tts"
+    ) is None  # tts auto still demands the body sheet
+    assert comfy._ref2va_scene_refs(
+        project, scene, video_backend="minimax_h3_ref2va", dialogue_engine="tts"
+    ) == portraits  # explicit backend: engine irrelevant
+
+
+def test_ref2va_h3_native_script_lists_every_shot_in_retention() -> None:
+    """Multi-shot retention: the mechanical script lists EVERY ``[Shot N]``
+    marker the detailed description actually carries (deduped, in order) in
+    each subject's retention line — not a hardcoded ``[Shot 1]``. A
+    single-shot block still reads 'appears in [Shot 1]'."""
+    scene = _scene(
+        image_prompt=(
+            "[Shot 1] At 00:00.000, Picture 1 charges. "
+            "[Shot 2] At 00:03.500, Picture 1 slashes. "
+            "[Shot 3] At 00:07.000, Picture 1 lands the hit."
+        ),
+        motion_prompt="",
+        narration_text="",
+        sfx_cue="blade slashes",
+    )
+    prompt = comfy._ref2va_clip_prompt(
+        scene, ["levi"], dialogue_engine="h3_native", language="en"
+    )
+    retention = prompt.split("\n\n")[2]
+    assert retention.startswith("retention_analysis: ")
+    assert "appears in [Shot 1], [Shot 2], [Shot 3]" in retention
+    # A marker-free visual keeps the mechanical single-shot default.
+    single = _scene(
+        image_prompt="Picture 1 stands in the rain.",
+        motion_prompt="",
+        narration_text="",
+    )
+    single_prompt = comfy._ref2va_clip_prompt(
+        single, ["levi"], dialogue_engine="h3_native", language="en"
+    )
+    assert "appears in [Shot 1]" in single_prompt.split("\n\n")[2]
+
+
+def test_ref2va_clip_prompt_multi_body_sheet_phrasing() -> None:
+    """Two or more body sheets take the PLURAL phrasing (every sheet's
+    wardrobe is copied, no sheet's head is used); one sheet keeps the exact
+    historical singular clause."""
+    scene = _scene(
+        image_prompt="Picture 1 duels Picture 2 in the rain.",
+        motion_prompt="",
+        narration_text="",
+    )
+    multi = comfy._ref2va_clip_prompt(
+        scene, ["levi", "beast"], {}, body_sheet_pictures=(3, 4)
+    )
+    assert "<Picture 3> and <Picture 4>" in multi
+    assert "HEADLESS full-body costume sheets" in multi
+    assert "never use the sheets' heads or faces" in multi
+    single = comfy._ref2va_clip_prompt(
+        scene, ["levi", "beast"], {}, body_sheet_pictures=(3,)
+    )
+    assert "HEADLESS full-body costume sheet:" in single
+    assert "never use the sheet's head or face" in single
+
+
+def test_render_clips_auto_h3_native_one_ref_no_body_sheet_routes_ref2va(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End-to-end auto routing with ``dialogue_engine="h3_native"``: a
+    single-cast scene with its portrait on disk and NO body sheet animates
+    through Ref2VA (no keyframe) — the tts route would skip it."""
+    project, manifest = _cast_project(
+        tmp_path, "native_e2e", refs=("levi",), character_refs=["levi"]
+    )
+    manifest.dialogue_engine = "h3_native"
+    monkeypatch.setattr(comfy.subprocess, "run", fake_ffmpeg_success)
+    client, state = make_comfy_mock(view_content=b"mp4-bytes")
+    results = comfy.render_clips(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+    )
+    assert results[0].status == "rendered"
+    assert "(minimax h3 ref2va)" in results[0].detail
+    assert state["uploads"] == 1  # the portrait alone: no body sheet on disk
+    workflow = state["workflows"][0]
+    assert len(comfy.find_nodes_by_class(workflow, "MiniMaxH3ReferenceToVideo")) == 1
 
 
 def test_find_character_image_never_picks_body_sheets(tmp_path: Path) -> None:

@@ -1044,7 +1044,7 @@ def _clip_cast_portraits(project_dir: Path, scene: Scene) -> list[Path]:
     return portraits
 
 
-def _clip_audit_context(scene: Scene, n_portraits: int) -> str:
+def _clip_audit_context(scene: Scene, n_portraits: int, dialogue_engine: str = "tts") -> str:
     """Mechanical image-order map so the inspector never guesses roles."""
     lines = [
         "Clip audit (ground truth from the manifest):",
@@ -1053,6 +1053,18 @@ def _clip_audit_context(scene: Scene, n_portraits: int) -> str:
             f"{', '.join(scene.character_refs) if scene.character_refs else '(none)'}."
         ),
     ]
+    if dialogue_engine == "h3_native":
+        # MiniMax H3 native-audio clips are MULTI-SHOT blocks: the model
+        # authors the internal [Shot N] cuts itself, so a hard cut between
+        # two of the three audit frames is the INTENDED edit, never a
+        # defect. The context tells the inspector up front; any surviving
+        # ghost_cut verdict is suppressed mechanically in _audit_one_clip.
+        lines.append(
+            "- This clip is a MULTI-SHOT BLOCK: its internal cuts between "
+            "shots are INTENTIONAL edits authored by the generation model. "
+            "A hard cut between frames is NOT a ghost_cut defect — never "
+            "report ghost_cut for this clip."
+        )
     if n_portraits:
         lines.append(
             f"- The first {n_portraits} image(s) are the cast reference "
@@ -1074,20 +1086,42 @@ def _audit_one_clip(
     project_dir: Path,
     scene: Scene,
     frames: list[Path],
+    *,
+    dialogue_engine: str = "tts",
 ) -> dict[str, Any]:
     """One clip's three frames -> one QC verdict dict.
 
     ONE inference per clip through :func:`_generate_for_images`: the cast
     portraits (when on disk) ride first, then the three frames, with the
     strict :data:`CLIP_AUDIT_PROMPT` verdict contract.
+
+    ``dialogue_engine="h3_native"`` suppresses ``ghost_cut`` verdicts:
+    h3_native clips are multi-shot blocks whose internal cuts are intended
+    edits (the context brief says so; a surviving verdict is flipped to a
+    pass with the suppression noted, same shape as the keyframe
+    exemptions). ``tts`` clips keep the full defect vocabulary.
     """
     portraits = _clip_cast_portraits(project_dir, scene)
     images = [*portraits, *frames]
-    context = _clip_audit_context(scene, len(portraits))
+    context = _clip_audit_context(scene, len(portraits), dialogue_engine=dialogue_engine)
     text = _generate_for_images(
         model, processor, images, f"{context}\n\n{CLIP_AUDIT_PROMPT}"
     )
     parsed = _parse_audit_response(text, CLIP_AUDIT_DEFECTS)
+    if (
+        not parsed["pass"]
+        and parsed["defect"] == "ghost_cut"
+        and dialogue_engine == "h3_native"
+    ):
+        parsed = {
+            **parsed,
+            "pass": True,
+            "defect": "none",
+            "reason": (
+                f"{parsed['reason']} (suppressed: h3_native clips are "
+                "multi-shot blocks whose internal cuts are intentional)"
+            ),
+        }
     return {"scene_id": scene.scene_id, **parsed}
 
 
@@ -1171,7 +1205,14 @@ def audit_clips(
                         }
                     )
                     continue
-                verdict = _audit_one_clip(model, processor, project_dir, scene, frames)
+                verdict = _audit_one_clip(
+                    model,
+                    processor,
+                    project_dir,
+                    scene,
+                    frames,
+                    dialogue_engine=manifest.dialogue_engine,
+                )
                 results.append(verdict)
                 if not verdict["pass"]:
                     scene.clip_status = "needs_redo"

@@ -81,6 +81,7 @@ _THINK_BLOCK_RE = re.compile(r"<think(?:ing)?\s*>.*?</think(?:ing)?>", re.DOTALL
 _FENCED_BLOCK_RE = re.compile(r"```(?:json)?\s*\n?(.*?)```", re.DOTALL | re.IGNORECASE)
 
 PROJECT_SUBDIRECTORIES = (
+    "00_music",
     "01_images",
     "02_clips",
     "03_audio",

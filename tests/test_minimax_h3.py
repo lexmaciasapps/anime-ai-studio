@@ -1287,6 +1287,125 @@ def test_build_h3_native_never_runs_mmaudio_even_when_forced(
     assert "tts" not in calls
 
 
+def test_build_inherits_dialogue_engine_from_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``build`` WITHOUT --dialogue-engine inherits the engine persisted in
+    the manifest: an h3_native reel stays native across rebuilds (no TTS, no
+    MMAudio foley) without repeating the flag."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "manifest.json").write_text(
+        json.dumps(make_manifest(dialogue_engine="h3_native")), encoding="utf-8"
+    )
+    calls: list[str] = []
+    _patch_build_steps(monkeypatch, calls)
+    monkeypatch.setattr(
+        comfy, "minimax_h3_workflow_path", lambda: Path("workflows/minimax_h3_fl2va_api.json")
+    )
+    monkeypatch.setattr(
+        comfy, "mmaudio_workflow_path", lambda: Path("workflows/mmaudio_api.json")
+    )
+    cli.build(project, stage_all=False, no_unload=False)
+    assert calls == ["render", "render", "subtitles", "assemble"]
+    persisted = json.loads((project / "manifest.json").read_text(encoding="utf-8"))
+    assert persisted["dialogue_engine"] == "h3_native"
+
+
+def test_build_help_advertises_music_and_upscale_options() -> None:
+    from typer.testing import CliRunner
+
+    result = CliRunner().invoke(cli.app, ["build", "--help"])
+    assert result.exit_code == 0
+    for option in ("--music", "--no-music", "--upscale", "--no-upscale"):
+        assert option in result.output
+
+
+def test_build_music_flag_skips_ace_step_and_reaches_assemble(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``build --music <track>`` owns the soundtrack: the ACE-Step render
+    stage never runs (even when a bed would be pending) and the explicit
+    track reaches the assembly."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "manifest.json").write_text(
+        json.dumps(make_manifest()), encoding="utf-8"
+    )
+    calls: list[str] = []
+    assemble_kwargs: dict[str, Any] = {}
+    _patch_build_steps(monkeypatch, calls)
+
+    def fake_assemble(project_dir: Path, **kwargs: Any) -> None:
+        calls.append("assemble")
+        assemble_kwargs.update(kwargs)
+
+    monkeypatch.setattr(cli, "assemble", fake_assemble)
+    # The bed would otherwise be pending: --music must still skip ACE-Step.
+    monkeypatch.setattr(cli, "_music_pending", lambda project_dir, *, stage_all: True)
+    explicit = tmp_path / "custom.mp3"
+    explicit.write_bytes(b"custom")
+    cli.build(project, stage_all=False, no_unload=False, music_track=explicit)
+    assert "music" not in calls
+    assert assemble_kwargs["music"] == explicit
+    assert assemble_kwargs["no_music"] is False
+
+
+def test_build_no_music_flag_is_a_clean_audio_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``build --no-music`` skips the ACE-Step render AND passes the
+    clean-audio flag to the assembly (no real bed, no drone/rain fallback)."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "manifest.json").write_text(
+        json.dumps(make_manifest()), encoding="utf-8"
+    )
+    calls: list[str] = []
+    assemble_kwargs: dict[str, Any] = {}
+    _patch_build_steps(monkeypatch, calls)
+
+    def fake_assemble(project_dir: Path, **kwargs: Any) -> None:
+        calls.append("assemble")
+        assemble_kwargs.update(kwargs)
+
+    monkeypatch.setattr(cli, "assemble", fake_assemble)
+    monkeypatch.setattr(cli, "_music_pending", lambda project_dir, *, stage_all: True)
+    cli.build(project, stage_all=False, no_unload=False, no_music=True)
+    assert "music" not in calls
+    assert assemble_kwargs["no_music"] is True
+    assert assemble_kwargs["music"] is None
+
+
+def test_build_upscale_flag_reaches_the_clips_render(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``build --upscale/--no-upscale`` decouples the native latent upscale
+    from --hq and forwards it to the clips render stage (the images stage
+    never receives it)."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "manifest.json").write_text(
+        json.dumps(make_manifest()), encoding="utf-8"
+    )
+    render_calls: list[dict[str, Any]] = []
+
+    def fake_render(project_dir: Path, **kwargs: Any) -> None:
+        render_calls.append(kwargs)
+
+    _patch_build_steps(monkeypatch, [])
+    monkeypatch.setattr(cli, "render", fake_render)
+    monkeypatch.setattr(
+        comfy, "mmaudio_workflow_path", lambda: Path("workflows/mmaudio_api.json")
+    )
+    cli.build(project, stage_all=False, no_unload=False, upscale=False)
+    images = [c for c in render_calls if c.get("stage") == "images"]
+    clips = [c for c in render_calls if c.get("stage") == "clips"]
+    assert images and clips
+    assert clips[0]["upscale"] is False
+    assert "upscale" not in images[0]
+
+
 def _h3_script_file(tmp_path: Path) -> Path:
     script = tmp_path / "script.txt"
     script.write_text(

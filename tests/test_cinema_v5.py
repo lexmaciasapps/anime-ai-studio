@@ -600,7 +600,7 @@ def test_ref2va_prompt_adds_the_headless_costume_clause() -> None:
     manifest = ProjectManifest.model_validate(_manifest_dict())
     scene = manifest.scenes[0]
     prompt = comfy._ref2va_clip_prompt(
-        scene, ["test_character"], {}, body_sheet_picture=2
+        scene, ["test_character"], {}, body_sheet_pictures=(2,)
     )
     assert "<Picture 2>" in prompt
     assert "HEADLESS" in prompt

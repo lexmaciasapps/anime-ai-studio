@@ -267,6 +267,90 @@ def test_audit_clips_pass_fail_and_persistence(
     assert "FRAME 85%" in processor.prompts[0]
 
 
+_GHOST_CUT_VERDICT = (
+    '{"pass": false, "defect": "ghost_cut", '
+    '"reason": "an unrequested hard cut inserts another shot mid-clip"}'
+)
+
+
+def test_audit_clips_h3_native_suppresses_ghost_cut(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """h3_native clips are MULTI-SHOT blocks: a ``ghost_cut`` verdict is an
+    intended internal edit, so it is suppressed mechanically (pass, defect
+    'none', the suppression noted in the reason) and the clip keeps its
+    ``rendered`` status instead of flipping to ``needs_redo``."""
+    manifest = _manifest(
+        [_scene_dict(scene_id=1, character_refs=["levi"])],
+        dialogue_engine="h3_native",
+    )
+    project = _project(tmp_path, manifest, clips={1: b"clip"}, portraits=["levi"])
+    frames = _real_frames(tmp_path)
+    monkeypatch.setattr(
+        vision, "_extract_clip_frames", lambda clip, temp: list(frames)
+    )
+    processor = _VerdictProcessor([_GHOST_CUT_VERDICT])
+    results = vision.audit_clips(
+        project,
+        manifest,
+        settings=make_settings(vision_device="cpu"),
+        model=_FakeModel(),
+        processor=processor,
+        no_unload=True,
+    )
+    assert results[0]["pass"] is True
+    assert results[0]["defect"] == "none"
+    assert "suppressed" in results[0]["reason"]
+    assert "multi-shot" in results[0]["reason"]
+    # The suppressed verdict never re-renders the clip.
+    assert manifest.scenes[0].clip_status == "rendered"
+    # The context brief tells the inspector up front that the internal cuts
+    # are intentional and ghost_cut must never be reported.
+    assert "MULTI-SHOT BLOCK" in processor.prompts[0]
+    assert "never" in processor.prompts[0]
+
+
+def test_audit_clips_tts_keeps_the_ghost_cut_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """tts clips are single-shot: the full defect vocabulary stays active —
+    a ``ghost_cut`` verdict fails the clip and flips it to ``needs_redo``
+    (and the context carries NO multi-shot note)."""
+    manifest = _manifest([_scene_dict(scene_id=1, character_refs=["levi"])])
+    project = _project(tmp_path, manifest, clips={1: b"clip"}, portraits=["levi"])
+    frames = _real_frames(tmp_path)
+    monkeypatch.setattr(
+        vision, "_extract_clip_frames", lambda clip, temp: list(frames)
+    )
+    processor = _VerdictProcessor([_GHOST_CUT_VERDICT])
+    results = vision.audit_clips(
+        project,
+        manifest,
+        settings=make_settings(vision_device="cpu"),
+        model=_FakeModel(),
+        processor=processor,
+        no_unload=True,
+    )
+    assert results[0]["pass"] is False
+    assert results[0]["defect"] == "ghost_cut"
+    assert manifest.scenes[0].clip_status == "needs_redo"
+    assert "MULTI-SHOT BLOCK" not in processor.prompts[0]
+
+
+def test_clip_audit_context_multishot_note_only_for_h3_native() -> None:
+    """``_clip_audit_context`` appends the multi-shot brief for h3_native
+    clips only: tts context stays the plain image-order map."""
+    scene_dict = _scene_dict(scene_id=1, character_refs=["levi"])
+    from studio.schemas import Scene
+
+    scene = Scene.model_validate(scene_dict)
+    tts_context = vision._clip_audit_context(scene, 1, dialogue_engine="tts")
+    native_context = vision._clip_audit_context(scene, 1, dialogue_engine="h3_native")
+    assert "MULTI-SHOT BLOCK" not in tts_context
+    assert "INTENTIONAL" in native_context
+    assert "ghost_cut" in native_context
+
+
 def test_audit_clips_no_clip_on_disk_is_noop(tmp_path: Path) -> None:
     """No clip on disk -> no targets, no VLM inference, empty verdicts."""
     manifest = _manifest([_scene_dict(clip_path=None, clip_status="pending")])

@@ -14,7 +14,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from studio import comfy, supervisor, tiktok, vram
-from studio.assemble import render_final
+from studio.assemble import find_project_music, render_final
 from studio.config import get_settings
 from studio.director import (
     DirectorError,
@@ -2240,8 +2240,15 @@ def assemble(
 
 
 def _music_pending(project_dir: Path, *, stage_all: bool) -> bool:
-    """True when the ACE-Step workflow exists and the bed is missing (or --stage-all)."""
+    """True when the ACE-Step workflow exists and the bed is missing (or --stage-all).
+
+    An operator-provided ``00_music/`` bed wins over everything: when one
+    exists ACE-Step never runs — not even with ``--stage-all`` (the drop-in
+    track IS the soundtrack the operator chose).
+    """
     if comfy.music_workflow_path() is None:
+        return False
+    if find_project_music(project_dir) is not None:
         return False
     if stage_all:
         return True
@@ -2285,6 +2292,18 @@ def build(
             ),
         ),
     ] = False,
+    upscale: Annotated[
+        bool | None,
+        typer.Option(
+            "--upscale/--no-upscale",
+            help=(
+                "MiniMax H3 native latent upscale, DECOUPLED from --hq: "
+                "--upscale forces the 1.5x refine pass ON, --no-upscale "
+                "forces it OFF (refine at base size). Default (neither "
+                "flag) follows --hq: ON with --hq, OFF without."
+            ),
+        ),
+    ] = None,
     vace: Annotated[
         bool,
         typer.Option(
@@ -2299,6 +2318,7 @@ def build(
         Literal["auto", "wan", "minimax_h3", "minimax_h3_ref2va"],
         typer.Option(
             "--backend",
+            metavar="BACKEND",
             help=(
                 "Clip video backend: 'auto' (default) uses MiniMax H3 when its "
                 "workflows are installed — hybrid per-scene Ref2VA/FL2VA "
@@ -2312,20 +2332,21 @@ def build(
         ),
     ] = "auto",
     dialogue_engine: Annotated[
-        Literal["tts", "h3_native"],
+        Literal["tts", "h3_native"] | None,
         typer.Option(
             "--dialogue-engine",
             help=(
-                "Voice engine for the episode: 'tts' (default) renders the "
+                "Voice engine for the episode (default: inherit the manifest's "
+                "dialogue_engine). 'tts' renders the "
                 "Qwen3-TTS narration before the clips; 'h3_native' lets "
                 "MiniMax H3 synthesize dialogue + foley + ambience in one "
                 "native audio track (official H3-Context-IR prompts with "
                 "<d>[...]</d> tags) — the TTS and MMAudio foley stages are "
-                "skipped and the assembly rides the clips' own audio. The "
-                "choice is persisted in the manifest."
+                "skipped and the assembly rides the clips' own audio. An "
+                "explicit choice is persisted in the manifest."
             ),
         ),
-    ] = "tts",
+    ] = None,
     foley_source: Annotated[
         Literal["auto", "mmaudio", "h3"],
         typer.Option(
@@ -2340,6 +2361,31 @@ def build(
             ),
         ),
     ] = "auto",
+    music_track: Annotated[
+        Path | None,
+        typer.Option(
+            "--music",
+            exists=True,
+            dir_okay=False,
+            help=(
+                "Explicit music track for the final assembly (overrides the "
+                "00_music/ bed, the ACE-Step bed and the assets/music pick). "
+                "Given this option the ACE-Step render stage is skipped."
+            ),
+        ),
+    ] = None,
+    no_music: Annotated[
+        bool,
+        typer.Option(
+            "--no-music",
+            help=(
+                "Clean-audio build: skip the ACE-Step render AND the music "
+                "bed entirely (no real bed, no synthesized drone/rain "
+                "fallback). The reel keeps its audio tracks only — h3_native "
+                "reels assemble with their native H3 audio."
+            ),
+        ),
+    ] = False,
     stop_after_images: Annotated[
         bool,
         typer.Option(
@@ -2410,6 +2456,10 @@ def build(
     ] = "lite",
 ) -> None:
     """Run everything pending: images -> tts -> clips -> foley -> music -> subtitles -> assemble."""
+    if dialogue_engine is None:
+        # No explicit choice: inherit the engine persisted in the manifest
+        # (h3_native reels stay native across rebuilds; tts is the default).
+        dialogue_engine = _load_manifest(project_dir).dialogue_engine
     if dialogue_engine == "h3_native":
         # Persist the engine choice FIRST: every downstream stage (clip render,
         # foley gate, assembly plan) reads manifest.dialogue_engine.
@@ -2495,6 +2545,7 @@ def build(
         vace=vace,
         backend=backend,
         no_clip_qa=no_clip_qa,
+        upscale=upscale,
     )
     # Foley source selection (--foley-source). 'auto' keeps the historical
     # behaviour: the MMAudio foley pass runs when its workflow is installed
@@ -2539,14 +2590,25 @@ def build(
             force=stage_all or (foley_source == "mmaudio" and h3_active),
             no_unload=no_unload,
         )
-    if _music_pending(project_dir, stage_all=stage_all):
+    if music_track is not None or no_music:
+        # An explicit --music track or a clean-audio --no-music build owns the
+        # soundtrack: the ACE-Step render stage never runs (a 00_music/ bed
+        # takes the same exit via _music_pending).
+        console.print(
+            "[dim]build: skipping the ACE-Step music render "
+            "("
+            + ("explicit --music track" if music_track is not None else "--no-music")
+            + ").[/dim]"
+        )
+    elif _music_pending(project_dir, stage_all=stage_all):
         music(project_dir, tags=None, lyrics=None, force=stage_all, no_unload=no_unload)
     subtitles(project_dir)
     assemble(
         project_dir,
-        music=None,
+        music=music_track,
         fast_nvenc=fast_nvenc,
         no_cinema_grade=no_cinema_grade,
+        no_music=no_music,
     )
     console.print("[green]Build complete.[/green]")
 

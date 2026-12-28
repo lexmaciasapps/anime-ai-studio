@@ -651,6 +651,114 @@ def test_resolve_music_priority_explicit_over_project_bed_over_assets(
         assemble._resolve_music(settings, tmp_path / "missing.mp3", project_dir, manifest)
 
 
+def test_find_project_music_picks_the_first_sorted_track(tmp_path: Path) -> None:
+    """``find_project_music`` returns the FIRST (sorted) audio file inside
+    ``00_music/`` (the operator's drop-in override); non-audio files, a
+    missing directory and an empty one all return None."""
+    project_dir = tmp_path / "proj"
+    (project_dir / "00_music").mkdir(parents=True)
+    # No tracks yet -> None.
+    assert assemble.find_project_music(project_dir) is None
+    # Non-audio files never count as a bed.
+    (project_dir / "00_music" / "notes.txt").write_text("not audio", encoding="utf-8")
+    assert assemble.find_project_music(project_dir) is None
+    # First sorted audio file wins (alpha.wav < zebra.mp3).
+    (project_dir / "00_music" / "zebra.mp3").write_bytes(b"z")
+    (project_dir / "00_music" / "alpha.wav").write_bytes(b"a")
+    assert (
+        assemble.find_project_music(project_dir)
+        == project_dir / "00_music" / "alpha.wav"
+    )
+    # A missing 00_music/ directory is None, never an error.
+    other = tmp_path / "other"
+    other.mkdir()
+    assert assemble.find_project_music(other) is None
+
+
+def test_resolve_music_priority_00_music_over_project_bed_over_assets(
+    tmp_path: Path,
+) -> None:
+    """Full priority: explicit --music > 00_music/ drop-in > the project's
+    ACE-Step bed (manifest.music_path) > assets/music > None."""
+    settings = make_settings(assets_dir=tmp_path / "assets")
+    project_dir = tmp_path / "proj"
+    (project_dir / "00_music").mkdir(parents=True)
+    project_bed = project_dir / "03_audio" / "bgm.mp3"
+    project_bed.parent.mkdir(parents=True)
+    project_bed.write_bytes(b"bed")
+    assets = settings.assets_dir / "music"
+    assets.mkdir(parents=True)
+    (assets / "track.wav").write_bytes(b"assets-track")
+    manifest = ProjectManifest.model_validate(manifest_dict())
+    manifest.music_path = "03_audio/bgm.mp3"
+
+    # 1. The explicit --music track still wins over everything.
+    explicit = tmp_path / "custom.mp3"
+    explicit.write_bytes(b"custom")
+    assert assemble._resolve_music(settings, explicit, project_dir, manifest) == explicit
+
+    # 2. The 00_music/ drop-in beats BOTH the ACE-Step bed and assets/music.
+    drop_in = project_dir / "00_music" / "score.wav"
+    drop_in.write_bytes(b"drop-in")
+    assert assemble._resolve_music(settings, None, project_dir, manifest) == drop_in
+
+    # 3. Without a 00_music/ bed the project's own ACE-Step bed wins.
+    drop_in.unlink()
+    assert assemble._resolve_music(settings, None, project_dir, manifest) == project_bed
+
+    # 4. With neither, assets/music is the deterministic fallback.
+    manifest.music_path = "03_audio/gone.mp3"
+    assert assemble._resolve_music(settings, None, project_dir, manifest) == assets / "track.wav"
+
+
+def test_music_pending_false_when_00_music_bed_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A drop-in ``00_music/`` bed IS the soundtrack the operator chose: the
+    ACE-Step gate flips OFF even under ``--stage-all`` (without a bed the
+    gate is pending in both modes)."""
+    monkeypatch.setattr(
+        comfy, "music_workflow_path", lambda: Path("workflows/ace_step_music_api.json")
+    )
+    project_dir = write_project(tmp_path, manifest_dict())
+    # No 00_music/ and no bed on disk: ACE-Step is pending (both modes).
+    assert cli._music_pending(project_dir, stage_all=False) is True
+    assert cli._music_pending(project_dir, stage_all=True) is True
+    # The drop-in bed flips the gate OFF, even with --stage-all.
+    music_dir = project_dir / "00_music"
+    music_dir.mkdir()
+    (music_dir / "score.wav").write_bytes(b"drop-in")
+    assert cli._music_pending(project_dir, stage_all=False) is False
+    assert cli._music_pending(project_dir, stage_all=True) is False
+
+
+def test_build_skips_ace_step_when_00_music_bed_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``studio build --stage-all`` with a ``00_music/`` bed never re-renders
+    the ACE-Step soundtrack: the drop-in track IS the chosen score, so the
+    music stage is skipped while every other stage still runs."""
+    project_dir = write_project(tmp_path, manifest_dict())
+    (project_dir / "00_music").mkdir()
+    (project_dir / "00_music" / "score.wav").write_bytes(b"drop-in")
+    calls: list[str] = []
+    monkeypatch.setattr(cli, "render", lambda *a, **kw: calls.append("render"))
+    monkeypatch.setattr(
+        comfy, "music_workflow_path", lambda: Path("workflows/ace_step_music_api.json")
+    )
+    monkeypatch.setattr(
+        comfy, "mmaudio_workflow_path", lambda: Path("workflows/mmaudio_api.json")
+    )
+    monkeypatch.setattr(cli, "foley", lambda *a, **kw: calls.append("foley"))
+    monkeypatch.setattr(cli, "music", lambda *a, **kw: calls.append("music"))
+    monkeypatch.setattr(cli, "tts", lambda *a, **kw: calls.append("tts"))
+    monkeypatch.setattr(cli, "subtitles", lambda *a, **kw: calls.append("subtitles"))
+    monkeypatch.setattr(cli, "assemble", lambda *a, **kw: calls.append("assemble"))
+    cli.build(project_dir, stage_all=True, no_unload=False, backend="wan")
+    assert "music" not in calls
+    assert calls == ["render", "tts", "render", "foley", "subtitles", "assemble"]
+
+
 # ---------------------------------------------------------------------------
 # S6 — cli + mcp
 # ---------------------------------------------------------------------------

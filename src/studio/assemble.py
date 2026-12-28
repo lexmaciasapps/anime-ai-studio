@@ -55,6 +55,9 @@ DRAFT_FILENAME = "draft.mp4"
 CAPTIONS_SUBDIR = "04_subtitles"
 CAPTIONS_FILENAME = "captions.ass"
 MUSIC_SUBDIR = "music"
+#: Operator-provided music bed inside the project (``00_music/``): dropped-in
+#: tracks win over the ACE-Step bed and the shared ``assets/music/`` pick.
+PROJECT_MUSIC_SUBDIR = "00_music"
 MUSIC_EXTENSIONS = {".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac"}
 SFX_SUBDIR = "sfx"
 SFX_EXTENSIONS = {".wav", ".mp3"}
@@ -240,8 +243,9 @@ def render_final(
 ) -> ProjectManifest:
     """Assemble the draft reel and record ``final_video_path`` in the manifest.
 
-    Music priority: ``music`` overrides everything; without it the project's own
-    ACE-Step bed (``manifest.music_path``, when on disk) is used, then the first
+    Music priority: ``music`` overrides everything; without it the operator's
+    ``00_music/`` bed wins (``find_project_music``), then the project's own
+    ACE-Step bed (``manifest.music_path``, when on disk), then the first
     track (sorted) in ``assets/music/``. When no music is available, an
     FFmpeg-synthesized bed (55 Hz sub-bass drone + filtered rain) is generated
     instead so the reel is never silent. ``fast_nvenc`` trades the default
@@ -507,24 +511,49 @@ def _audio_duration(path: Path) -> float:
     return float(sf.info(str(path)).duration)
 
 
+def find_project_music(project_dir: Path) -> Path | None:
+    """The operator-provided bed in ``00_music/``, or None.
+
+    Returns the FIRST (sorted) audio file with a music extension inside
+    ``<project_dir>/00_music/``; a missing directory or one without tracks
+    returns None. The folder is the operator's override for the ACE-Step
+    bed: assembly prefers it (:func:`_resolve_music`) and ``studio build``
+    never re-renders a soundtrack while one exists.
+    """
+    music_dir = project_dir / PROJECT_MUSIC_SUBDIR
+    if not music_dir.is_dir():
+        return None
+    tracks = sorted(
+        path
+        for path in music_dir.iterdir()
+        if path.is_file() and path.suffix.lower() in MUSIC_EXTENSIONS
+    )
+    return tracks[0] if tracks else None
+
+
 def _resolve_music(
     settings: Settings,
     explicit: Path | None,
     project_dir: Path | None = None,
     manifest: ProjectManifest | None = None,
 ) -> Path | None:
-    """Pick the music bed with the priority: explicit > project bed > assets > None.
+    """Pick the music bed with the priority: explicit > 00_music > project bed > assets > None.
 
     1. ``explicit`` (``--music``): must exist on disk.
-    2. The project's own ACE-Step bed (``manifest.music_path``) when on disk.
-    3. The first sorted track in ``assets/music/`` (deterministic pick).
-    4. ``None``: assembly synthesizes the FFmpeg drone/rain fallback bed.
+    2. The operator-provided bed in ``00_music/`` (:func:`find_project_music`).
+    3. The project's own ACE-Step bed (``manifest.music_path``) when on disk.
+    4. The first sorted track in ``assets/music/`` (deterministic pick).
+    5. ``None``: assembly synthesizes the FFmpeg drone/rain fallback bed.
     """
     if explicit is not None:
         if not explicit.is_file():
             msg = f"music file not found: {explicit}"
             raise RuntimeError(msg)
         return explicit
+    if project_dir is not None:
+        project_music = find_project_music(project_dir)
+        if project_music is not None:
+            return project_music
     if manifest is not None and manifest.music_path and project_dir is not None:
         project_bed = project_dir / manifest.music_path
         if project_bed.is_file():

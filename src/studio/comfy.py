@@ -3651,7 +3651,12 @@ def render_images(
             if (
                 not manifest.v2v_mode
                 and minimax_h3_ref2va_workflow_path() is not None
-                and _ref2va_scene_refs(project_dir, target, video_backend=video_backend)
+                and _ref2va_scene_refs(
+                    project_dir,
+                    target,
+                    video_backend=video_backend,
+                    dialogue_engine=manifest.dialogue_engine,
+                )
                 is not None
             ):
                 # Ref2VA animates the cast portraits directly: this scene
@@ -4598,25 +4603,35 @@ def _ref2va_h3_native_script(
     ref_slugs: list[str],
     character_profiles: dict[str, str] | None,
     *,
-    body_sheet_picture: int | None,
+    body_sheet_pictures: tuple[int, ...] = (),
     env_picture: int | None,
     language: str,
 ) -> str:
     """The validated 6-section H3 Ref2VA script for h3_native mode.
 
     Built MECHANICALLY from the resolved reference slots (the RTX-5090-
-    validated ``test_gon_meruem_ref2va.txt`` shape, via
-    :func:`format_h3_ref2va_prompt`): one ``<Subject N>`` definition and one
-    ``fully_preserved`` retention line per ``<Picture N>`` — cast portraits
-    first (identity text from ``character_profiles``), then the optional
-    headless body sheet and environment anchor plate. The
-    ``detailed_description`` reuses the shot-structured visual direction
-    (:func:`_h3_native_description` adds the ``[Shot 1]`` prefix and the
-    validated vocal syntax), ``overall_soundscape`` carries the scene's
+    validated Ref2VA script shape, via :func:`format_h3_ref2va_prompt`):
+    one ``<Subject N>`` definition and one ``fully_preserved`` retention
+    line per ``<Picture N>`` — cast portraits first (identity text from
+    ``character_profiles``), then EVERY headless body sheet that fit the
+    reference budget (``body_sheet_pictures``) and the optional environment
+    anchor plate. The ``detailed_description`` reuses the shot-structured
+    visual direction (:func:`_h3_native_description` prepends the ``[Shot 1]``
+    marker when the visual carries none and adds the validated vocal syntax);
+    the retention lines list EVERY ``[Shot N]`` marker actually present in
+    that description (``appears in [Shot 1], [Shot 2], ...``) instead of
+    hardcoding ``[Shot 1]``. ``overall_soundscape`` carries the scene's
     ``sfx_cue`` and ``non_diegetic_music`` stays ``N/A`` (never ghost
     music).
     """
     profiles = character_profiles or {}
+    description = _h3_native_description(scene, visual, language=language)
+    # Multi-shot retention: every [Shot N] marker the detailed description
+    # actually carries (dict.fromkeys dedupes, order preserved). The renderer
+    # prepends [Shot 1] when the visual has no markers, so a single-shot
+    # block still reads "appears in [Shot 1]".
+    shots = list(dict.fromkeys(re.findall(r"\[Shot \d+\]", description)))
+    appears_in = ", ".join(shots) if shots else "[Shot 1]"
     subject_lines: list[str] = []
     retention_lines: list[str] = []
     for index, slug in enumerate(ref_slugs, start=1):
@@ -4631,18 +4646,18 @@ def _ref2va_h3_native_script(
                 f"<Subject {index}> is the character from <Picture {index}>."
             )
         retention_lines.append(
-            f"<Subject {index}> (appears in [Shot 1]): fully_preserved - "
+            f"<Subject {index}> (appears in {appears_in}): fully_preserved - "
             f"exact face, hair, wardrobe and proportions from "
             f"<Picture {index}>."
         )
-    if body_sheet_picture is not None:
+    for picture in body_sheet_pictures:
         subject_lines.append(
-            f"<Subject {body_sheet_picture}> is a headless full-body costume "
-            f"sheet from <Picture {body_sheet_picture}>: copy its wardrobe, "
+            f"<Subject {picture}> is a headless full-body costume "
+            f"sheet from <Picture {picture}>: copy its wardrobe, "
             "materials and silhouette exactly; never use its head or face."
         )
         retention_lines.append(
-            f"<Subject {body_sheet_picture}>: fully_preserved - wardrobe, "
+            f"<Subject {picture}>: fully_preserved - wardrobe, "
             "materials and silhouette only; its head and face are never used."
         )
     if env_picture is not None:
@@ -4665,7 +4680,7 @@ def _ref2va_h3_native_script(
         subject_definitions=" ".join(subject_lines),
         summary=summary,
         retention_analysis=" ".join(retention_lines),
-        detailed_description=_h3_native_description(scene, visual, language=language),
+        detailed_description=description,
         soundscape=_h3_native_soundscape(scene),
         music="N/A",
     )
@@ -4676,7 +4691,7 @@ def _ref2va_clip_prompt(
     ref_slugs: list[str],
     character_profiles: dict[str, str] | None = None,
     *,
-    body_sheet_picture: int | None = None,
+    body_sheet_pictures: tuple[int, ...] = (),
     env_picture: int | None = None,
     dialogue_engine: str = "tts",
     language: str = "ja",
@@ -4696,6 +4711,11 @@ def _ref2va_clip_prompt(
     through untouched (a second ``Audio:`` would double the guard). A scene
     with neither prompt fails loudly — the ValueError is caught per-scene by
     ``_RENDER_ERRORS`` as "failed".
+
+    ``body_sheet_pictures`` are the ``<Picture N>`` slots of the headless
+    body sheets that fit the reference budget (one or many): wardrobe/
+    materials/silhouette are copied from them and their heads/faces are
+    NEVER used (the cast portraits own the faces).
 
     ``dialogue_engine="h3_native"`` switches to the validated 6-section
     Ref2VA shape (:func:`format_h3_ref2va_prompt` via
@@ -4726,16 +4746,25 @@ def _ref2va_clip_prompt(
         # The visual direction already states the human scale: appending the
         # note a second time would duplicate it in the prompt.
         visual = f"{visual} {scale_note}"
-    if body_sheet_picture is not None:
-        # Cinema v5 headless body sheet: the extra <Picture N> slot carries a
-        # full-body costume sheet — wardrobe/materials/silhouette are copied
-        # from it, its head and face are NEVER used (the cast portraits own
-        # the faces).
-        visual = (
-            f"{visual} The last reference <Picture {body_sheet_picture}> is a "
-            "HEADLESS full-body costume sheet: copy its wardrobe, materials "
-            "and silhouette exactly; never use the sheet's head or face."
-        )
+    if body_sheet_pictures:
+        # Cinema v5 headless body sheet(s): the extra <Picture N> slot(s)
+        # carry full-body costume sheet(s) — wardrobe/materials/silhouette
+        # are copied from them, their heads and faces are NEVER used (the
+        # cast portraits own the faces).
+        if len(body_sheet_pictures) == 1:
+            visual = (
+                f"{visual} The last reference <Picture {body_sheet_pictures[0]}> "
+                "is a HEADLESS full-body costume sheet: copy its wardrobe, "
+                "materials and silhouette exactly; never use the sheet's head "
+                "or face."
+            )
+        else:
+            slots = " and ".join(f"<Picture {p}>" for p in body_sheet_pictures)
+            visual = (
+                f"{visual} The references {slots} are HEADLESS full-body "
+                "costume sheets: copy their wardrobe, materials and "
+                "silhouettes exactly; never use the sheets' heads or faces."
+            )
     # FASE A Continuity Engine: cumulative damage/wardrobe state and the
     # 180-degree screen-direction axis pin the scene's continuity contract
     # into the prompt itself (no reference picture required). Ghost-cut fix:
@@ -4766,7 +4795,7 @@ def _ref2va_clip_prompt(
             visual,
             ref_slugs,
             character_profiles,
-            body_sheet_picture=body_sheet_picture,
+            body_sheet_pictures=body_sheet_pictures,
             env_picture=env_picture,
             language=language,
         )
@@ -4813,38 +4842,80 @@ def _ref2va_body_sheet(project_dir: Path, ref_slugs: list[str]) -> Path | None:
     return None
 
 
+def _ref2va_body_sheets(project_dir: Path, ref_slugs: list[str]) -> list[tuple[str, Path]]:
+    """EVERY ``00_refs/<slug>_body.*`` headless costume sheet, in slug order.
+
+    The multi-sheet evolution of :func:`_ref2va_body_sheet` (kept for
+    back-compat): instead of the first sheet only, this returns every
+    ``(slug, path)`` pair found, so the renderer can attach as many sheets
+    as the :data:`REF2VA_MAX_REFS` budget allows AFTER the cast portraits
+    (and before the environment plate). Same casting safety: ``*_real``
+    stems and suffixes outside :data:`_REF2VA_BODY_SUFFIXES` are never
+    treated as sheets, so body sheets never contaminate the cast portraits.
+    """
+    refs_dir = project_dir / "00_refs"
+    if not refs_dir.is_dir():
+        return []
+    sheets: list[tuple[str, Path]] = []
+    for slug in ref_slugs:
+        for path in sorted(refs_dir.glob(f"{slug}_body.*")):
+            if path.stem.endswith("_real"):
+                continue
+            if path.suffix.lower() in _REF2VA_BODY_SUFFIXES:
+                sheets.append((slug, path))
+    return sheets
+
+
 def _ref2va_scene_refs(
-    project_dir: Path, scene: Scene, *, video_backend: str
+    project_dir: Path,
+    scene: Scene,
+    *,
+    video_backend: str,
+    dialogue_engine: str = "tts",
 ) -> list[Path] | None:
     """Resolve a scene's Ref2VA reference portraits, or None when ineligible.
 
-    ``auto`` routing: scenes carrying >= 2 ``character_refs`` earn the
-    Ref2VA route (the multi-character combat case the Qwen Edit keyframe
-    path fuses faces on) ONLY when a headless full-body costume sheet
-    (``00_refs/<slug>_body.*``) is on disk — without it, auto falls through
-    to the keyframe route (Three.js Depth Stage -> Qwen Edit keyframe ->
-    Auto-QA -> Supervisor -> H3 FL2VA). The explicit
-    ``minimax_h3_ref2va`` backend lowers the bar to >= 1 reference and
-    bypasses keyframes on portraits alone; any other backend never routes
-    here. The cast is capped at :data:`REF2VA_MAX_REFS` references (the
-    workflow's ``ref_image_0..8`` slots): a bigger cast is INELIGIBLE for
-    Ref2VA and keeps the keyframe routes. Every referenced portrait must be
-    on disk (cast ``*_real.png`` first, anime reference as fallback via
-    :func:`_find_character_image`): a single missing one returns None and
-    the scene falls back to the keyframe routes instead of half-casting.
+    ``auto`` routing, ``tts`` dialogue: scenes carrying >= 2
+    ``character_refs`` earn the Ref2VA route (the multi-character combat
+    case the Qwen Edit keyframe path fuses faces on) ONLY when a headless
+    full-body costume sheet (``00_refs/<slug>_body.*``) is on disk —
+    without it, auto falls through to the keyframe route (Three.js Depth
+    Stage -> Qwen Edit keyframe -> Auto-QA -> Supervisor -> H3 FL2VA).
+
+    ``auto`` routing, ``h3_native`` dialogue: the bar drops to >= 1
+    ``character_refs`` whose portraits exist on disk — h3_native rides the
+    clip's NATIVE audio, so a single-cast scene casts DIRECTLY from the
+    portrait without needing a body sheet (Ref2VA is the whole point of
+    h3_native; the keyframe path would just re-fuse the face).
+
+    The explicit ``minimax_h3_ref2va`` backend lowers the bar to >= 1
+    reference and bypasses keyframes on portraits alone; any other backend
+    never routes here. The cast is capped at :data:`REF2VA_MAX_REFS`
+    references (the workflow's ``ref_image_0..8`` slots): a bigger cast is
+    INELIGIBLE for Ref2VA and keeps the keyframe routes. Every referenced
+    portrait must be on disk (cast ``*_real.png`` first, anime reference as
+    fallback via :func:`_find_character_image`): a single missing one
+    returns None and the scene falls back to the keyframe routes instead of
+    half-casting.
     """
     if video_backend not in ("auto", "minimax_h3_ref2va"):
         return None
     refs = list(scene.character_refs)
-    minimum = 1 if video_backend == "minimax_h3_ref2va" else 2
+    h3_native_auto = video_backend == "auto" and dialogue_engine == "h3_native"
+    minimum = 1 if (video_backend == "minimax_h3_ref2va" or h3_native_auto) else 2
     if len(refs) < minimum:
         return None
     if len(refs) > REF2VA_MAX_REFS:
         return None
-    # Auto routing gate: Ref2VA copies wardrobe/materials/silhouette from
-    # the headless body sheet; without one, auto must NOT bypass the
-    # keyframe route (only the explicit backend casts portraits alone).
-    if video_backend == "auto" and _ref2va_body_sheet(project_dir, refs) is None:
+    # Auto routing gate (tts): Ref2VA copies wardrobe/materials/silhouette
+    # from the headless body sheet; without one, tts auto must NOT bypass
+    # the keyframe route. h3_native auto already lowered the bar to
+    # portraits alone above, so it skips this gate.
+    if (
+        video_backend == "auto"
+        and not h3_native_auto
+        and _ref2va_body_sheet(project_dir, refs) is None
+    ):
         return None
     paths: list[Path] = []
     for slug in refs:
@@ -4886,14 +4957,14 @@ def _render_one_clip_h3_ref2va(
     mp4 carries the NATIVE stereo audio track H3 generates with the video
     (extracted as foley by :func:`_extract_clip_foley`).
 
-    An optional headless body sheet (``00_refs/<slug>_body.*``) rides along
-    as the LAST reference slot when it fits the 9-reference budget: the
-    prompt copies its wardrobe/materials/silhouette and forbids its head
-    (see :func:`_ref2va_body_sheet`). ``duration_sec`` overrides the
-    narration-exact length from :func:`_effective_clip_duration`.
-    ``upscale`` decouples the workflow's native latent upscale from ``hq``
-    (``None`` follows ``hq``; ``True``/``False`` force the 1.5x/1.0x refine
-    factor).
+    An optional set of headless body sheets (``00_refs/<slug>_body.*``)
+    rides along AFTER the cast portraits while the 9-reference budget
+    allows: the prompt copies their wardrobe/materials/silhouette and
+    forbids their heads (see :func:`_ref2va_body_sheets`). ``duration_sec``
+    overrides the narration-exact length from
+    :func:`_effective_clip_duration`. ``upscale`` decouples the workflow's
+    native latent upscale from ``hq`` (``None`` follows ``hq``;
+    ``True``/``False`` force the 1.5x/1.0x refine factor).
     """
     base_url = settings.comfyui_url
     client_id = uuid.uuid4().hex
@@ -4906,21 +4977,23 @@ def _render_one_clip_h3_ref2va(
         if duration_sec is not None
         else _effective_clip_duration(project_dir, scene, max_duration=H3_MAX_CLIP_SEC)
     )
-    body_sheet = _ref2va_body_sheet(project_dir, ref_slugs)
-    body_sheet_picture = (
-        len(ref_paths) + 1
-        if body_sheet is not None and len(ref_paths) < REF2VA_MAX_REFS
-        else None
+    body_sheets = _ref2va_body_sheets(project_dir, ref_slugs)
+    # Budget: portraits first, then as many body sheets as the 9-slot
+    # workflow allows (the environment plate may still claim the last one).
+    body_budget = max(0, REF2VA_MAX_REFS - len(ref_paths))
+    body_sheets = body_sheets[:body_budget]
+    body_sheet_pictures = tuple(
+        len(ref_paths) + index + 1 for index in range(len(body_sheets))
     )
     with TemporaryDirectory(prefix="studio_ref2va_") as tmp_dir:
         upload_paths = [
             _normalize_ref_aspect(path, landscape=landscape, dest_dir=Path(tmp_dir))
             for path in ref_paths
         ]
-        if body_sheet_picture is not None and body_sheet is not None:
+        for _, sheet_path in body_sheets:
             upload_paths.append(
                 _normalize_ref_aspect(
-                    body_sheet, landscape=landscape, dest_dir=Path(tmp_dir)
+                    sheet_path, landscape=landscape, dest_dir=Path(tmp_dir)
                 )
             )
         # Ghost-cut fix: the previous shot's final frame used to ride as an
@@ -4945,7 +5018,7 @@ def _render_one_clip_h3_ref2va(
             scene,
             ref_slugs,
             character_profiles,
-            body_sheet_picture=body_sheet_picture,
+            body_sheet_pictures=body_sheet_pictures,
             env_picture=env_picture,
             dialogue_engine=dialogue_engine,
             language=language,
@@ -5288,7 +5361,10 @@ def render_clips(
                 # multi-character combat. Scenes without complete portraits
                 # fall through to the keyframe routes below.
                 ref_paths = _ref2va_scene_refs(
-                    project_dir, target, video_backend=video_backend
+                    project_dir,
+                    target,
+                    video_backend=video_backend,
+                    dialogue_engine=manifest.dialogue_engine,
                 )
                 if ref_paths is not None:
                     try:

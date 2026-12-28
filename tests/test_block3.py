@@ -1471,6 +1471,11 @@ def test_build_stage_all_forces_full_reprocess(
     monkeypatch.setattr(cli, "tts", lambda *args, **kwargs: forces.append(kwargs.get("force", False)))
     monkeypatch.setattr(cli, "subtitles", lambda *args, **kwargs: None)
     monkeypatch.setattr(cli, "assemble", lambda *args, **kwargs: None)
+    # build() now fail-fasts on a missing manifest (it reads it to inherit
+    # dialogue_engine), so give it a valid one. stage_all still forces the
+    # music step via _music_pending(stage_all=True) even with no bed on disk.
+    data = _manifest_dict()
+    (tmp_path / "manifest.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
     cli.build(tmp_path, stage_all=True, no_unload=False, backend="wan")
     # Cinema v5 order: render(images), tts, render(clips), foley and music all
     # receive force=True from --stage-all (tts moved before the clips stage).

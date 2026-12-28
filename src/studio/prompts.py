@@ -353,37 +353,61 @@ H3_MULTISHOT_RULES = """\
 - Each scene is ONE native multi-shot block: MiniMax H3 Ref2VA renders the
   scene's video AND its audio (dialogue, foley, ambience) in a single native
   A/V pass. There is no separate TTS, foley or keyframe stage for these
-  scenes — write every scene as a self-contained cinematic beat whose
-  image_prompt, motion_prompt and sfx_cue all describe the SAME moment.
+  scenes — write every scene as a self-contained cinematic beat.
 - A native reel is SHORT and DENSE: 2-3 multi-shot scenes (never fewer
   than 2), each ONE continuous beat of 5-15 seconds, summing to 15-95
   seconds total. Never write tts-style 1.5-2.8 s cut scenes here.
-- MULTI-SHOT STRUCTURE: when a scene contains several shots, describe them
-  inside motion_prompt as consecutive shots in H3's native multi-shot
-  grammar — each shot opens with its timing marker `[Shot N] At MM:SS.mmm,`
-  (e.g. "[Shot 1] At 00:00.000, ... [Shot 2] At 00:04.500, ..."). The
-  renderer stamps the first marker for you; keep the shots of one scene in
-  strict time order and never let two shots overlap.
-- <Subject N> / <Picture N> DISCIPLINE: every character of the scene is
-  introduced ONCE as <Subject 1>, <Subject 2>, ... in character_refs order,
-  and every later mention of that character uses the SAME tag. Never invent
-  a subject without a reference picture, never renumber subjects mid-scene,
-  and never write "picture N" in the scene text — the renderer maps
-  subjects to uploaded pictures mechanically.
-- VOICES: dialogue lives in narration_text as plain speech — the renderer
-  stamps H3's native vocal syntax (`speaking in a ... voice (S1), says:
-  <d>[Language] line</d>`) around it mechanically. NEVER write <d> tags,
-  speaker labels or timing markers inside narration_text yourself. Use
-  voice_instruct for a scene's voice design (timbre/pitch/cadence) when it
-  needs a distinct voice; omit it to reuse the reel narrator voice.
-- 6-SECTION SCRIPT SHAPE: the renderer builds each scene's prompt
-  mechanically as six blank-line-separated sections — subject_definitions:,
-  summary:, retention_analysis:, detailed_description:, overall_soundscape:,
-  non_diegetic_music:. Feed them well: image_prompt + motion_prompt become
-  detailed_description, sfx_cue (concrete, boom-mic-recordable sound) feeds
-  overall_soundscape, and music_mood/music_lyrics drive non_diegetic_music
-  (keep music_lyrics "[Instrumental]" whenever the reel carries spoken
-  dialogue).
+- WRITE h3_script DIRECTLY: for EVERY scene, fill the `h3_script` field
+  yourself with the official 6-section H3-Context-IR script — six
+  blank-line-separated sections, each opening with its exact label:
+  1. `subject_definitions: ` — one sentence per reference picture:
+     "<Subject N> is ... from <Picture N>." The subjects are the cast in
+     `character_refs` order: <Subject 1>/<Picture 1> is the first character,
+     <Subject 2>/<Picture 2> the second, and so on. Reference ONLY your own
+     cast's pictures — the renderer appends headless body sheets and the
+     environment plate mechanically after them, and never mention those.
+  2. `summary: ` — one sentence starting with "[reference generation]":
+     "A <N>-second gritty 35mm live-action anime sequence ... where
+     <Subject X> ... and <Subject Y> ...".
+  3. `retention_analysis: ` — one fully_preserved line per subject:
+     "<Subject N> (appears in [Shot 1], [Shot 3]): fully_preserved - exact
+     face, hair, wardrobe and proportions from <Picture N>." List EVERY
+     shot the subject actually appears in (all of them for a persistent
+     character).
+  4. `detailed_description: ` — the shot-by-shot direction. Open with a
+     one-line style anchor (e.g. "Live-action, gritty 35mm anamorphic
+     cinema photography, late golden hour rim light, natural film grain."),
+     then 3-4 shots in STRICT TIME ORDER, each opening with its timing
+     marker `[Shot N] At MM:SS.mmm,` (e.g. "[Shot 1] At 00:00.000, ...
+     [Shot 2] At 00:04.500, ..."). The shots must fit inside the scene's
+     duration_sec and never overlap; the last shot's marker must leave
+     enough time for its action.
+  5. `overall_soundscape: ` — the scene's concrete, boom-mic-recordable
+     diegetic sound (the same content as sfx_cue: footsteps, impacts, wind,
+     debris — never music).
+  6. `non_diegetic_music: N/A` — ALWAYS N/A on a dialogue reel (never
+     ghost music); the reel's score is a separate assembly-stage bed.
+- DIALOGUE lives INSIDE detailed_description, in the EXACT shot where it is
+  spoken, with the validated vocal syntax: "<Subject N>, speaking in a
+  <timbre, pitch, cadence> adult male Japanese baritone voice (S1), looks
+  off screen left and says: <d>[Japanese] the line</d>." Write the
+  `<d>[Language] ...</d>` tag YOURSELF inside h3_script — this is the only
+  place <d> tags are allowed, and the language tag matches the reel
+  language (Japanese/Spanish/English). A shot with no dialogue keeps the
+  speaker's lips sealed ("lips stay tightly closed").
+- SUBTITLES: keep `narration_text` filled with the SAME spoken line as
+  plain speech (no <d> tags, no timing markers) and `subtitle_text` with
+  the punchy on-screen translation — the subtitle stage reads those fields,
+  never h3_script. Scenes with no dialogue keep narration_text: "".
+- <Subject N> / <Picture N> DISCIPLINE: every character is introduced ONCE
+  as <Subject N> in character_refs order, and every later mention of that
+  character uses the SAME tag. Never invent a subject without a reference
+  picture, never renumber subjects mid-scene, and never write "picture N"
+  without angle brackets.
+- If you leave h3_script empty the renderer still builds the 6-section
+  script mechanically (single [Shot 1] block, narration stamped from
+  narration_text) — but a DIRECT 3-4-shot h3_script is the whole point of
+  native mode: write it.
 - The 80/20 single-character trailer pacing rule does NOT apply to native
   multi-shot reels: a confrontation can live inside ONE multi-shot block
   whose shots alternate between the two fighters.
