@@ -408,8 +408,14 @@ def test_render_foley_end_to_end_persists_manifest(
 ) -> None:
     project_dir = _foley_project(tmp_path)
     client, state = make_foley_mock()
+    # skip_voiced=False: the fixture scenes are voiced (narration_text set)
+    # and this test pins the MMAudio render path itself; the voiced-scene
+    # gate has its own test below.
     results = comfy.render_foley(
-        project_dir, settings=make_settings(comfyui_url=DEAD_COMFYUI_URL), client=client
+        project_dir,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        skip_voiced=False,
     )
     assert [result.status for result in results] == ["rendered"] * 4
     # The foley lands next to the narration with the server's real extension.
@@ -442,7 +448,10 @@ def test_render_foley_skips_rendered_and_clipless_scenes(
     (project_dir / "02_clips" / "scene_03.mp4").unlink()  # scene 3: no clip
     client, state = make_foley_mock()
     results = comfy.render_foley(
-        project_dir, settings=make_settings(comfyui_url=DEAD_COMFYUI_URL), client=client
+        project_dir,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        skip_voiced=False,  # selection logic only; the voiced gate is separate
     )
     by_id = {result.scene_id: result for result in results}
     assert by_id[1].status == "skipped"  # already rendered
@@ -467,6 +476,7 @@ def test_render_foley_scene_ids_override_status(
         scene_ids=[2, 3],
         settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
         client=client,
+        skip_voiced=False,  # scene_ids/clipless logic only; voiced gate separate
     )
     by_id = {result.scene_id: result for result in results}
     assert by_id[2].status == "rendered"  # forced despite "rendered"
@@ -486,6 +496,66 @@ def test_render_foley_rejects_unknown_scene_ids(
             scene_ids=[99],
             settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
         )
+
+
+def test_render_foley_skip_voiced_default_protects_narration_scenes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_ffprobe: None
+) -> None:
+    """skip_voiced=True (default) never runs MMAudio over voiced scenes:
+    Synchformer reads the narration's own speech as motion and hallucinates
+    phantom vocal foley over it ("I bet" / "like sugar" artifacts). Voiced
+    scenes report skipped; silent scenes still render."""
+    data = manifest_dict(
+        scenes=[
+            scene_dict(1),  # voiced
+            scene_dict(2, narration_text=""),  # silent
+            scene_dict(3, narration_text=""),  # silent
+            scene_dict(4),  # voiced
+        ]
+    )
+    project_dir = _foley_project(tmp_path, data=data)
+    client, state = make_foley_mock()
+    results = comfy.render_foley(
+        project_dir,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+    )
+    by_id = {result.scene_id: result for result in results}
+    assert by_id[1].status == "skipped"
+    assert "voiced scene" in by_id[1].detail
+    assert by_id[4].status == "skipped"
+    assert "voiced scene" in by_id[4].detail
+    assert by_id[2].status == "rendered"
+    assert by_id[3].status == "rendered"
+    # Only the two silent scenes reached the GPU.
+    assert state["prompts"] == 2
+
+
+def test_render_foley_skip_voiced_false_renders_voiced_scenes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_ffprobe: None
+) -> None:
+    """The explicit opt-out keeps the old render-everything behavior for
+    callers that want MMAudio over a voiced scene."""
+    data = manifest_dict(
+        scenes=[
+            scene_dict(1),
+            scene_dict(2, narration_text=""),
+            scene_dict(3),
+            scene_dict(4),
+        ]
+    )
+    project_dir = _foley_project(tmp_path, data=data)
+    client, state = make_foley_mock()
+    results = comfy.render_foley(
+        project_dir,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        skip_voiced=False,
+    )
+    by_id = {result.scene_id: result for result in results}
+    assert by_id[1].status == "rendered"
+    assert by_id[4].status == "rendered"
+    assert state["prompts"] == 4
 
 
 # ---------------------------------------------------------------------------

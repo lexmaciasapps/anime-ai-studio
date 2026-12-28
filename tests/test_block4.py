@@ -69,9 +69,13 @@ def test_duration_below_floor_rejected() -> None:
 
 
 def test_duration_ceiling_kept() -> None:
-    Scene(**_scene_kwargs(duration_sec=6.0))
+    # The ceiling rose 6.0 -> 15.0 s so the MiniMax H3 native multi-shot
+    # route can render one clip as a single block (Seedance 2.0 / Kling 3.0
+    # style). The Wan routes still clamp at 6.0 s at render time via
+    # _effective_clip_duration's default max_duration.
+    Scene(**_scene_kwargs(duration_sec=15.0))
     with pytest.raises(ValidationError):
-        Scene(**_scene_kwargs(duration_sec=6.1))
+        Scene(**_scene_kwargs(duration_sec=15.1))
 
 
 # ---------------------------------------------------------------------------

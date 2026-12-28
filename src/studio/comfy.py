@@ -102,6 +102,12 @@ WAN_HQ_HEIGHT = 1280
 H3_WIDTH = 480
 H3_HEIGHT = 864
 
+#: MiniMax H3 native multi-shot block ceiling (seconds): H3 renders ONE clip
+#: as a native multi-shot block of up to 15.0 s (Seedance 2.0 / Kling 3.0-
+#: style joint direction), so narration-derived clip lengths may run well
+#: past the Wan 2.2 single-pass cap. The Wan routes keep the 6.0 s default.
+H3_MAX_CLIP_SEC = 15.0
+
 #: Bloque 7: Wan VACE v2v clip sizes. 9:16 stays 544x960 (fast) / 720x1280
 #: (HQ); 16:9 transposes the pair (960x544 / 1280x720).
 VACE_WIDTH = 544
@@ -4079,17 +4085,21 @@ def _resolve_vace_clip_size(
 NARRATION_TAIL_SEC = 0.35
 
 
-def _effective_clip_duration(project_dir: Path, scene: Scene) -> float:
-    """Narration-derived clip length, clamped to the scene plan and 6.0 s.
+def _effective_clip_duration(
+    project_dir: Path, scene: Scene, *, max_duration: float = 6.0
+) -> float:
+    """Narration-derived clip length, clamped to the scene plan and ``max_duration``.
 
     Cinema v5 exact TTS->clip timing: when the scene's narration wav already
     exists on disk, clips render at ``max(scene, wav + NARRATION_TAIL_SEC)``
-    capped at 6.0 s. The floor keeps a short narration from truncating the
-    planned scene (and from forcing a setpts slow-motion stretch); the cap
-    keeps the length inside what the Wan 2.2 I2V workflow renders in one
-    pass — the assembly's setpts stretches a clamped clip to cover the
-    narration. Scenes without a wav on disk (``audio_path`` unset or the
-    file missing) keep their planned ``duration_sec``.
+    capped at ``max_duration``. The floor keeps a short narration from
+    truncating the planned scene (and from forcing a setpts slow-motion
+    stretch); the cap keeps the length inside what the render route produces
+    in one pass — the Wan 2.2 routes cap at 6.0 s (the default; the assembly's
+    setpts stretches a clamped clip to cover the narration) while the
+    MiniMax H3 routes pass ``H3_MAX_CLIP_SEC`` (15.0 s native multi-shot
+    block). Scenes without a wav on disk (``audio_path`` unset or the file
+    missing) keep their planned ``duration_sec``.
     """
     audio_rel = scene.audio_path
     if audio_rel:
@@ -4099,7 +4109,7 @@ def _effective_clip_duration(project_dir: Path, scene: Scene) -> float:
 
             info = sf.info(str(audio_path))
             narration = float(info.duration) + NARRATION_TAIL_SEC
-            return round(min(6.0, max(float(scene.duration_sec), narration)), 3)
+            return round(min(max_duration, max(float(scene.duration_sec), narration)), 3)
     return float(scene.duration_sec)
 
 
@@ -4251,7 +4261,80 @@ def _render_one_clip_flf2v(
     return download_view(client, base_url, items[0], dest), seed
 
 
-def _h3_clip_prompt(scene: Scene) -> str:
+#: Language label used inside the official H3-Context-IR ``<d>[...]</d>``
+#: dialogue tags (manifest language codes -> spoken-language names).
+_H3_DIALOGUE_LANGUAGES = {"ja": "Japanese", "en": "English", "es": "Spanish"}
+
+
+def format_h3_official_prompt(
+    description: str,
+    soundscape: str,
+    *,
+    music: str = "N/A",
+    alignment_line: str = "",
+) -> str:
+    """Compose the official MiniMax H3 H3-Context-IR prompt script.
+
+    H3-Context-IR is the official prompt contract for native multi-shot +
+    joint audio/lip-sync direction: an optional ``alignment_line`` (a
+    one-line style/consistency anchor), a blank line, then the three
+    official fields in order:
+
+    - ``integrated_multimodal_description:`` — the visual AND vocal
+      direction; spoken dialogue rides inside it as ``<d>[<language>]
+      <line></d>`` tags (the tag is what triggers H3's joint lip-sync
+      audio pass).
+    - ``overall_soundscape:`` — the diegetic foley/ambience of the shot.
+    - ``non_diegetic_music:`` — the score, or ``"N/A"`` (the default) when
+      the reel must carry NO ghost music.
+    """
+    lines: list[str] = []
+    alignment = alignment_line.strip()
+    if alignment:
+        lines.append(alignment)
+        lines.append("")
+    lines.append(f"integrated_multimodal_description: {description.strip()}")
+    lines.append(f"overall_soundscape: {soundscape.strip()}")
+    lines.append(f"non_diegetic_music: {music.strip()}")
+    return "\n".join(lines)
+
+
+def _h3_native_description(scene: Scene, visual: str, *, language: str) -> str:
+    """The official ``integrated_multimodal_description`` for h3_native mode.
+
+    Voiced scenes carry the narrator line as an ``(S1) <d>[<language>]
+    ...</d>`` tag with the vocal performance described from the scene's
+    ``voice_instruct`` (gender/timbre/cadence) — never a "no spoken
+    dialogue" guard, which would kill the lip-sync H3 just rendered.
+    Silent scenes state that no one speaks and every character keeps their
+    lips closed (H3 then animates breathing and eye movement only).
+    """
+    visual = visual.strip()
+    if not visual.endswith("."):
+        visual += "."
+    narration = (scene.narration_text or "").strip()
+    if not narration:
+        return f"{visual} no one speaks; all characters keep their lips closed."
+    lang_name = _H3_DIALOGUE_LANGUAGES.get(language, "Japanese")
+    vocal = (scene.voice_instruct or "").strip().rstrip(".")
+    performance = f"delivered with a {vocal} voice" if vocal else (
+        "delivered as the reel's narrator voice"
+    )
+    return f"{visual} (S1) <d>[{lang_name}] {narration}</d>, {performance}."
+
+
+def _h3_native_soundscape(scene: Scene) -> str:
+    """The official ``overall_soundscape`` field: the scene's ``sfx_cue``, or
+    generic realistic ambience when the cue is empty."""
+    sfx = (scene.sfx_cue or "").strip()
+    if sfx:
+        return sfx.rstrip(".")
+    return "subtle realistic ambient sound effects"
+
+
+def _h3_clip_prompt(
+    scene: Scene, *, dialogue_engine: str = "tts", language: str = "ja"
+) -> str:
     """The MiniMax H3 clip prompt: visual direction + native-audio clause.
 
     H3 renders the clip's stereo audio track in the SAME pass as the video,
@@ -4265,12 +4348,30 @@ def _h3_clip_prompt(scene: Scene) -> str:
     falls back to ``image_prompt`` when the motion field is empty/whitespace;
     a scene with NEITHER fails loudly — the ValueError is caught per-scene
     by ``_RENDER_ERRORS`` as "failed".
+
+    ``dialogue_engine="h3_native"`` switches to the official H3-Context-IR
+    format (:func:`format_h3_official_prompt`): the three official fields
+    with ``non_diegetic_music: N/A`` (never ghost music), the narration
+    inside ``integrated_multimodal_description`` as an ``(S1)
+    <d>[<language>] ...</d>`` tag (H3 lip-syncs it in the same pass) and
+    the hits/ambience in ``overall_soundscape``. A scene whose ``h3_script``
+    is filled in is sent to H3 VERBATIM in h3_native mode.
     """
+    if dialogue_engine == "h3_native":
+        script = (scene.h3_script or "").strip()
+        if script:
+            return script
     visual = (scene.motion_prompt or "").strip() or (scene.image_prompt or "").strip()
     if not visual:
         raise ValueError(
             f"scene {scene.scene_id} has neither motion_prompt nor image_prompt "
             "— MiniMax H3 needs a visual direction to animate"
+        )
+    if dialogue_engine == "h3_native":
+        return format_h3_official_prompt(
+            _h3_native_description(scene, visual, language=language),
+            _h3_native_soundscape(scene),
+            music="N/A",
         )
     if "audio:" in visual.lower():
         return visual
@@ -4300,6 +4401,9 @@ def _render_one_clip_h3(
     height: int,
     hq: bool = False,
     duration_sec: float | None = None,
+    *,
+    dialogue_engine: str = "tts",
+    language: str = "ja",
 ) -> tuple[Path, int]:
     """One MiniMax H3 FL2VA clip: keyframe (+ optional end frame) -> mp4.
 
@@ -4308,7 +4412,11 @@ def _render_one_clip_h3(
     clones it as ``last_frame`` on both i2v nodes — Auto-FLF2V) and the
     rendered mp4 carries the NATIVE stereo audio track H3 generates with the
     video (extracted as foley by :func:`_extract_clip_foley`). ``duration_sec``
-    overrides the narration-exact length from :func:`_effective_clip_duration`.
+    overrides the narration-exact length from :func:`_effective_clip_duration`
+    (capped at :data:`H3_MAX_CLIP_SEC`). ``dialogue_engine``/``language``
+    select the prompt format handed to :func:`_h3_clip_prompt` (``tts`` keeps
+    the audio-guard clause; ``h3_native`` emits the official H3-Context-IR
+    script with ``<d>[...]</d>``, lip-synced by H3 in the same pass).
     """
     base_url = settings.comfyui_url
     client_id = uuid.uuid4().hex
@@ -4319,7 +4427,7 @@ def _render_one_clip_h3(
     clip_duration = (
         duration_sec
         if duration_sec is not None
-        else _effective_clip_duration(project_dir, scene)
+        else _effective_clip_duration(project_dir, scene, max_duration=H3_MAX_CLIP_SEC)
     )
     uploaded = upload_image(client, base_url, keyframe)
     uploaded_end = (
@@ -4328,7 +4436,9 @@ def _render_one_clip_h3(
     workflow = patch_minimax_h3_workflow(
         load_workflow(MINIMAX_H3_WORKFLOW),
         image=uploaded,
-        motion_prompt=_h3_clip_prompt(scene),
+        motion_prompt=_h3_clip_prompt(
+            scene, dialogue_engine=dialogue_engine, language=language
+        ),
         width=width,
         height=height,
         duration_sec=clip_duration,
@@ -4395,6 +4505,8 @@ def _ref2va_clip_prompt(
     *,
     body_sheet_picture: int | None = None,
     env_picture: int | None = None,
+    dialogue_engine: str = "tts",
+    language: str = "ja",
 ) -> str:
     """The MiniMax H3 Ref2VA clip prompt: visual direction + native-audio clause.
 
@@ -4411,7 +4523,18 @@ def _ref2va_clip_prompt(
     through untouched (a second ``Audio:`` would double the guard). A scene
     with neither prompt fails loudly — the ValueError is caught per-scene by
     ``_RENDER_ERRORS`` as "failed".
+
+    ``dialogue_engine="h3_native"`` mirrors :func:`_h3_clip_prompt`: the
+    official H3-Context-IR format (:func:`format_h3_official_prompt`) with
+    the ``<Picture N>``/continuity clauses inside
+    ``integrated_multimodal_description``, the narration as an ``(S1)
+    <d>[<language>] ...</d>`` tag and ``non_diegetic_music: N/A``; a filled
+    ``scene.h3_script`` is sent to H3 VERBATIM.
     """
+    if dialogue_engine == "h3_native":
+        script = (scene.h3_script or "").strip()
+        if script:
+            return script
     image = (scene.image_prompt or "").strip()
     motion = (scene.motion_prompt or "").strip()
     if image and motion and image != motion:
@@ -4462,6 +4585,12 @@ def _ref2va_clip_prompt(
             f"{visual} Match the exact location, sky, lighting, ground and "
             f"color palette from <Picture {env_picture}> (empty environment "
             "anchor plate)."
+        )
+    if dialogue_engine == "h3_native":
+        return format_h3_official_prompt(
+            _h3_native_description(scene, visual, language=language),
+            _h3_native_soundscape(scene),
+            music="N/A",
         )
     if "audio:" in visual.lower():
         return visual
@@ -4559,6 +4688,8 @@ def _render_one_clip_h3_ref2va(
     hq: bool = False,
     duration_sec: float | None = None,
     manifest: ProjectManifest | None = None,
+    dialogue_engine: str = "tts",
+    language: str = "ja",
 ) -> tuple[Path, int]:
     """One MiniMax H3 Ref2VA clip: 00_refs portraits -> mp4 (no keyframe).
 
@@ -4587,7 +4718,7 @@ def _render_one_clip_h3_ref2va(
     clip_duration = (
         duration_sec
         if duration_sec is not None
-        else _effective_clip_duration(project_dir, scene)
+        else _effective_clip_duration(project_dir, scene, max_duration=H3_MAX_CLIP_SEC)
     )
     body_sheet = _ref2va_body_sheet(project_dir, ref_slugs)
     body_sheet_picture = (
@@ -4626,6 +4757,8 @@ def _render_one_clip_h3_ref2va(
             character_profiles,
             body_sheet_picture=body_sheet_picture,
             env_picture=env_picture,
+            dialogue_engine=dialogue_engine,
+            language=language,
         )
         uploaded_refs = [upload_image(client, base_url, path) for path in upload_paths]
         workflow = patch_minimax_h3_ref2va_workflow(
@@ -4871,6 +5004,8 @@ def render_clips(
                             landscape=manifest.aspect_ratio == "16:9",
                             hq=hq,
                             manifest=manifest,
+                            dialogue_engine=manifest.dialogue_engine,
+                            language=manifest.language,
                         )
                     except _RENDER_ERRORS as exc:
                         results.append(
@@ -4916,6 +5051,8 @@ def render_clips(
                         h3_width,
                         h3_height,
                         hq,
+                        dialogue_engine=manifest.dialogue_engine,
+                        language=manifest.language,
                     )
                 except _RENDER_ERRORS as exc:
                     results.append(
@@ -5371,6 +5508,7 @@ def render_foley(
     scene_ids: list[int] | None = None,
     settings: Settings | None = None,
     client: httpx.Client | None = None,
+    skip_voiced: bool = True,
 ) -> list[SceneRenderResult]:
     """Render per-clip MMAudio foley for scenes that already have a clip.
 
@@ -5382,6 +5520,13 @@ def render_foley(
     ``03_audio/scene_0X_foley.<ext>`` following the server's real output
     extension; ``foley_path``/``foley_status`` are updated and ``manifest.json``
     persisted after each scene.
+
+    ``skip_voiced`` (default True) never runs MMAudio over a scene whose
+    ``narration_text`` is non-empty: Synchformer reads the narration's own
+    speech as video motion and hallucinates phantom vocal foley over it
+    (the "I bet" / "like sugar" artifacts). Voiced scenes are reported as
+    ``skipped`` with a ``voiced scene`` detail instead; the narration (TTS)
+    or the H3 native track already owns the voice there.
     """
     if mmaudio_workflow_path() is None:
         return []
@@ -5414,6 +5559,19 @@ def render_foley(
                 results.append(
                     SceneRenderResult(
                         target.scene_id, "skipped", detail="foley already rendered"
+                    )
+                )
+                continue
+            if skip_voiced and (target.narration_text or "").strip():
+                results.append(
+                    SceneRenderResult(
+                        target.scene_id,
+                        "skipped",
+                        detail=(
+                            "voiced scene — MMAudio foley skipped (narration "
+                            "owns the voice; Synchformer would hallucinate "
+                            "phantom vocals)"
+                        ),
                     )
                 )
                 continue

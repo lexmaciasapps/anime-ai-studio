@@ -451,6 +451,34 @@ def test_effective_clip_duration_capped_at_six_seconds(tmp_path: Path) -> None:
     assert comfy._effective_clip_duration(tmp_path, scene) == pytest.approx(6.0)
 
 
+def test_effective_clip_duration_h3_cap_allows_long_narration(
+    tmp_path: Path,
+) -> None:
+    """The MiniMax H3 routes pass ``max_duration=H3_MAX_CLIP_SEC`` (15.0 s):
+    a native multi-shot block can carry narration well past the Wan 6.0 s
+    single-pass cap without a setpts stretch."""
+    manifest = ProjectManifest.model_validate(_manifest_dict())
+    scene = manifest.scenes[0]
+    scene.audio_path = "03_audio/scene_01.wav"
+    _write_wav(tmp_path / "03_audio" / "scene_01.wav", 12.0)
+    # audio 12.0 s + tail = 12.35 s: under the 15.0 s H3 block cap, so the
+    # narration drives the clip length untouched.
+    assert comfy._effective_clip_duration(
+        tmp_path, scene, max_duration=comfy.H3_MAX_CLIP_SEC
+    ) == pytest.approx(12.35)
+
+
+def test_effective_clip_duration_h3_cap_clamps_at_fifteen(tmp_path: Path) -> None:
+    manifest = ProjectManifest.model_validate(_manifest_dict())
+    scene = manifest.scenes[0]
+    scene.audio_path = "03_audio/scene_01.wav"
+    _write_wav(tmp_path / "03_audio" / "scene_01.wav", 20.0)
+    # audio 20.0 s + tail: past even the 15.0 s native block ceiling.
+    assert comfy._effective_clip_duration(
+        tmp_path, scene, max_duration=comfy.H3_MAX_CLIP_SEC
+    ) == pytest.approx(15.0)
+
+
 def test_effective_clip_duration_missing_wav_falls_back(tmp_path: Path) -> None:
     manifest = ProjectManifest.model_validate(_manifest_dict())
     scene = manifest.scenes[0]

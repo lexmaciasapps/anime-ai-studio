@@ -286,6 +286,123 @@ def test_h3_clip_prompt_never_duplicates_the_audio_clause() -> None:
 
 
 # ---------------------------------------------------------------------------
+# 2b. format_h3_official_prompt + h3_native dialogue_engine (H3-Context-IR)
+# ---------------------------------------------------------------------------
+
+
+def test_format_h3_official_prompt_emits_the_three_fields_in_order() -> None:
+    prompt = comfy.format_h3_official_prompt(
+        "A knight draws his blade.", "rain on steel, distant war horns"
+    )
+    assert prompt == (
+        "integrated_multimodal_description: A knight draws his blade.\n"
+        "overall_soundscape: rain on steel, distant war horns\n"
+        "non_diegetic_music: N/A"
+    )
+
+
+def test_format_h3_official_prompt_alignment_line_precedes_a_blank_line() -> None:
+    prompt = comfy.format_h3_official_prompt(
+        "A knight draws his blade.",
+        "rain on steel",
+        alignment_line="35mm live-action dark fantasy, consistent cast",
+    )
+    assert prompt == (
+        "35mm live-action dark fantasy, consistent cast\n"
+        "\n"
+        "integrated_multimodal_description: A knight draws his blade.\n"
+        "overall_soundscape: rain on steel\n"
+        "non_diegetic_music: N/A"
+    )
+
+
+def test_format_h3_official_prompt_passes_custom_music_through() -> None:
+    prompt = comfy.format_h3_official_prompt(
+        "desc", "ambience", music="slow dark cello, 60 BPM"
+    )
+    assert prompt.endswith("non_diegetic_music: slow dark cello, 60 BPM")
+
+
+def test_h3_clip_prompt_h3_native_voiced_scene_uses_the_d_tag() -> None:
+    """Voiced h3_native scenes carry the narration as an ``(S1)
+    <d>[<language>] ...</d>`` tag inside integrated_multimodal_description
+    with the vocal performance from voice_instruct — never the "no spoken
+    dialogue" guard, which would kill the lip-sync H3 just rendered."""
+    scene = _scene(
+        narration_text="I will not fall.",
+        voice_instruct="deep baritone narrator, slow cadence",
+    )
+    prompt = comfy._h3_clip_prompt(scene, dialogue_engine="h3_native", language="en")
+    assert prompt == (
+        "integrated_multimodal_description: Slow push-in on the face as rain "
+        "droplets fall. (S1) <d>[English] I will not fall.</d>, delivered "
+        "with a deep baritone narrator, slow cadence voice.\n"
+        "overall_soundscape: heavy rain, distant thunder\n"
+        "non_diegetic_music: N/A"
+    )
+    assert "no spoken dialogue" not in prompt
+
+
+def test_h3_clip_prompt_h3_native_maps_the_language_tag() -> None:
+    scene = _scene(narration_text="shiro to kuro no kagayaki")
+    ja = comfy._h3_clip_prompt(scene, dialogue_engine="h3_native", language="ja")
+    assert "<d>[Japanese] shiro to kuro no kagayaki</d>" in ja
+    es = comfy._h3_clip_prompt(
+        _scene(narration_text="no caigo"), dialogue_engine="h3_native", language="es"
+    )
+    assert "<d>[Spanish] no caigo</d>" in es
+
+
+def test_h3_clip_prompt_h3_native_silent_scene_keeps_lips_closed() -> None:
+    scene = _scene(narration_text="")
+    prompt = comfy._h3_clip_prompt(scene, dialogue_engine="h3_native", language="en")
+    assert prompt == (
+        "integrated_multimodal_description: Slow push-in on the face as rain "
+        "droplets fall. no one speaks; all characters keep their lips "
+        "closed.\n"
+        "overall_soundscape: heavy rain, distant thunder\n"
+        "non_diegetic_music: N/A"
+    )
+
+
+def test_h3_clip_prompt_h3_native_without_sfx_uses_generic_ambience() -> None:
+    scene = _raw_scene(narration_text="", sfx_cue="")
+    prompt = comfy._h3_clip_prompt(scene, dialogue_engine="h3_native", language="en")
+    assert "overall_soundscape: subtle realistic ambient sound effects" in prompt
+
+
+def test_h3_clip_prompt_h3_native_sends_h3_script_verbatim() -> None:
+    """A filled scene.h3_script is the Director's own official script: it
+    goes to H3 byte-for-byte (after strip), never re-formatted."""
+    script = (
+        "35mm dark fantasy, consistent cast\n"
+        "\n"
+        "integrated_multimodal_description: Wide shot of the burning gate. "
+        "(S1) <d>[Japanese] tokeni ochitekure!</d>\n"
+        "overall_soundscape: fire roar, collapsing timber\n"
+        "non_diegetic_music: N/A"
+    )
+    scene = _scene(h3_script=script, narration_text="ignored in verbatim mode")
+    assert comfy._h3_clip_prompt(scene, dialogue_engine="h3_native") == script
+
+
+def test_h3_clip_prompt_h3_native_verbatim_does_not_apply_to_tts() -> None:
+    """h3_script only overrides in h3_native mode; the tts engine keeps the
+    Audio: guard clause even when a script is present."""
+    scene = _scene(
+        h3_script="integrated_multimodal_description: anything",
+        sfx_cue="wind",
+    )
+    prompt = comfy._h3_clip_prompt(scene)
+    assert prompt.endswith(
+        "Audio: wind, diegetic foley and ambient sound effects only, "
+        "no spoken dialogue, no whispers, no voice, no vocalizations, "
+        "no background music."
+    )
+    assert "integrated_multimodal_description" not in prompt
+
+
+# ---------------------------------------------------------------------------
 # 3. patch_minimax_h3_workflow — against the real workflow JSON
 # ---------------------------------------------------------------------------
 

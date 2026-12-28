@@ -294,3 +294,65 @@ def test_scene_crop_anchor_accepts_known_values(anchor: str) -> None:
 def test_scene_crop_anchor_rejects_unknown_values() -> None:
     with pytest.raises(ValidationError, match="crop_anchor"):
         _manifest_with_first_scene(crop_anchor="diagonal")
+
+
+# ---------------------------------------------------------------------------
+# MiniMax H3 native multi-shot: duration blocks up to 15s, dialogue_engine,
+# verbatim h3_script (S3)
+# ---------------------------------------------------------------------------
+
+
+def test_scene_duration_accepts_native_multishot_block_up_to_15s() -> None:
+    """The MiniMax H3 multi-shot route renders native blocks up to 15.0s."""
+    scenes = [make_scene(scene_id=1, duration_sec=15.0)]
+    scenes += [make_scene(scene_id=i, duration_sec=4.0) for i in (2, 3)]
+    scenes.append(make_scene(scene_id=4, duration_sec=3.0))
+    manifest = ProjectManifest.model_validate(make_manifest(scenes=scenes))
+    assert manifest.scenes[0].duration_sec == 15.0
+
+
+def test_scene_duration_above_15s_rejected() -> None:
+    scenes = [make_scene(scene_id=1, duration_sec=15.1)]
+    scenes += [make_scene(scene_id=i, duration_sec=4.0) for i in (2, 3)]
+    scenes.append(make_scene(scene_id=4, duration_sec=3.0))
+    with pytest.raises(ValidationError, match="duration_sec"):
+        ProjectManifest.model_validate(make_manifest(scenes=scenes))
+
+
+def test_dialogue_engine_defaults_to_tts() -> None:
+    """Backward compatibility: manifests written before the field existed
+    load unchanged and keep the historical TTS narration engine."""
+    manifest = ProjectManifest.model_validate(make_manifest())
+    assert manifest.dialogue_engine == "tts"
+
+
+def test_dialogue_engine_h3_native_accepted() -> None:
+    manifest = ProjectManifest.model_validate(
+        make_manifest(dialogue_engine="h3_native")
+    )
+    assert manifest.dialogue_engine == "h3_native"
+
+
+def test_dialogue_engine_rejects_unknown_values() -> None:
+    with pytest.raises(ValidationError, match="dialogue_engine"):
+        ProjectManifest.model_validate(make_manifest(dialogue_engine="elevenlabs"))
+
+
+def test_h3_script_defaults_empty_and_roundtrips_verbatim() -> None:
+    """Old manifests (no h3_script key) keep the empty default; a filled
+    script survives a JSON round-trip byte-for-byte."""
+    manifest = ProjectManifest.model_validate(make_manifest())
+    assert manifest.scenes[0].h3_script == ""
+    script = (
+        "integrated_multimodal_description: A knight draws his blade. "
+        "(S1) <d>[English] I will not fall.</d>\n"
+        "overall_soundscape: rain, steel\n"
+        "non_diegetic_music: N/A"
+    )
+    scenes = [make_scene(scene_id=1, duration_sec=4.0, h3_script=script)]
+    scenes += [make_scene(scene_id=i, duration_sec=4.0) for i in (2, 3)]
+    scenes.append(make_scene(scene_id=4, duration_sec=3.0))
+    reloaded = ProjectManifest.model_validate(
+        json.loads(json.dumps(make_manifest(scenes=scenes)))
+    )
+    assert reloaded.scenes[0].h3_script == script

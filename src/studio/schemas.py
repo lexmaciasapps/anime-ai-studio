@@ -75,10 +75,12 @@ class Scene(BaseModel):
     scene_id: int = Field(ge=1, description="Sequential scene number, starting at 1.")
     duration_sec: float = Field(
         ge=0.8,
-        le=6.0,
+        le=15.0,
         description=(
             "Shot duration in seconds (min 0.8 for micro reaction cuts; "
-            "Buzzy AI fast pacing: 1.5-2.8s sweet spot)."
+            "Buzzy AI fast pacing: 1.5-2.8s sweet spot). The MiniMax H3 "
+            "multi-shot route accepts native blocks up to 15.0s; the Wan 2.2 "
+            "routes still render one pass per <=6.0s scene."
         ),
     )
     narration_text: str = Field(
@@ -115,6 +117,17 @@ class Scene(BaseModel):
     sfx_cue: str = Field(
         min_length=3,
         description="Sound design cue, e.g. 'heavy rain, distant thunder, low bass impact'.",
+    )
+    h3_script: str = Field(
+        default="",
+        description=(
+            "Verbatim MiniMax H3 H3-Context-IR script for this scene, used ONLY "
+            "when the manifest runs dialogue_engine='h3_native': when filled it "
+            "is sent to H3 exactly as written (must respect the three official "
+            "fields integrated_multimodal_description / overall_soundscape / "
+            "non_diegetic_music and the <d>[...]</d> dialogue tags). Empty keeps "
+            "the automatic prompt build."
+        ),
     )
     character_refs: list[str] = Field(
         default_factory=list,
@@ -419,6 +432,17 @@ class ProjectManifest(BaseModel):
             "'story' keeps the classic Buzzy narration pacing; 'trailer' switches to "
             "the gritty 35mm Seedance-style action trailer look: mostly silent "
             "action scenes with MMAudio foley and only a few iconic voice lines."
+        ),
+    )
+    dialogue_engine: Literal["tts", "h3_native"] = Field(
+        default="tts",
+        description=(
+            "'tts' renders narration with Qwen3-TTS and layers it over the clips "
+            "(classic Bloque 3 flow); 'h3_native' lets MiniMax H3 generate the "
+            "dialogue, SFX and ambience INSIDE the video pass (official "
+            "H3-Context-IR prompts with <d>[...]</d> dialogue tags): TTS and "
+            "MMAudio foley are both skipped and the H3 native 32 kHz stereo "
+            "audio rides the assembly untouched."
         ),
     )
     fps: Literal[24, 30] = 24

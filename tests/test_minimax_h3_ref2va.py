@@ -512,6 +512,55 @@ def test_ref2va_prompt_never_duplicates_the_audio_clause() -> None:
     assert "distant thunder only." in prompt
 
 
+def test_ref2va_prompt_h3_native_uses_the_official_script_format() -> None:
+    """h3_native mode emits the official H3-Context-IR three-field script with
+    the <Picture N> continuity clauses kept inside integrated_multimodal_description,
+    the narration as an <d>[...] tag and non_diegetic_music: N/A."""
+    scene = _scene(
+        image_prompt="The soldier on cables rockets past Picture 1.",
+        motion_prompt="",
+        narration_text="I will not fall.",
+        sfx_cue="high-pressure gas burst, blade slashes",
+    )
+    prompt = comfy._ref2va_clip_prompt(
+        scene, ["levi"], dialogue_engine="h3_native", language="en"
+    )
+    assert prompt.startswith("integrated_multimodal_description: ")
+    assert "<Picture 1>" in prompt
+    assert "(S1) <d>[English] I will not fall.</d>" in prompt
+    assert "overall_soundscape: high-pressure gas burst, blade slashes" in prompt
+    assert "non_diegetic_music: N/A" in prompt
+    assert "no spoken dialogue" not in prompt
+
+
+def test_ref2va_prompt_h3_native_silent_scene_keeps_lips_closed() -> None:
+    scene = _scene(
+        image_prompt="The giant roars.",
+        motion_prompt="",
+        narration_text="",
+        sfx_cue="high-pressure gas burst",
+    )
+    prompt = comfy._ref2va_clip_prompt(
+        scene, ["beast"], dialogue_engine="h3_native", language="en"
+    )
+    assert "no one speaks; all characters keep their lips closed." in prompt
+    assert "<d>[" not in prompt
+
+
+def test_ref2va_prompt_h3_native_sends_h3_script_verbatim() -> None:
+    script = (
+        "integrated_multimodal_description: Wide shot of the gate. "
+        "(S1) <d>[Japanese] ochitekure!</d>\n"
+        "overall_soundscape: fire roar\n"
+        "non_diegetic_music: N/A"
+    )
+    scene = _scene(h3_script=script, narration_text="ignored in verbatim mode")
+    assert (
+        comfy._ref2va_clip_prompt(scene, ["levi"], dialogue_engine="h3_native")
+        == script
+    )
+
+
 # ---------------------------------------------------------------------------
 # 4. render_clips hybrid routing
 # ---------------------------------------------------------------------------
