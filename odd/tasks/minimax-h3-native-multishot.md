@@ -62,11 +62,11 @@ Test runner: `uv run pytest -v` + `uv run ruff check .`.
 
 ## Tasks
 
-- [x] T1 (S3, inline): schemas — `duration_sec` cap 15.0, `ProjectManifest.dialogue_engine`, `Scene.h3_script`. commit: (this unit)
-- [x] T2 (S1,S2,S6, inline): comfy — `format_h3_official_prompt`, `_h3_clip_prompt`/`_ref2va_clip_prompt` h3_native, `render_foley(skip_voiced)`, `_effective_clip_duration` cap. commit: (this unit)
-- [x] T3 (S4, inline): assemble — `TRAILER_MUSIC_VOLUME`, native AV mode, warnings. commit: (this unit)
-- [x] T4 (S5, inline): cli — `--dialogue-engine` on build, `h3-test` command. commit: (this unit)
-- [ ] T5 (S7, inline): linter — 3 new rules. commit: <pending>
+- [x] T1 (S3, inline): schemas — `duration_sec` cap 15.0, `ProjectManifest.dialogue_engine`, `Scene.h3_script`. commit: 3092e46
+- [x] T2 (S1,S2,S6, inline): comfy — `format_h3_official_prompt`, `_h3_clip_prompt`/`_ref2va_clip_prompt` h3_native, `render_foley(skip_voiced)`, `_effective_clip_duration` cap. commit: 3092e46
+- [x] T3 (S4, inline): assemble — `TRAILER_MUSIC_VOLUME`, native AV mode, warnings. commit: e4e6c8f
+- [x] T4 (S5, inline): cli — `--dialogue-engine` on build, `h3-test` command. commit: 1205cfa
+- [x] T5 (S7, inline): linter — 3 new rules. commit: (this unit)
 - [ ] T6 (S8, inline): full `uv run pytest` + `uv run ruff check .`. commit: <pending>
 
 ## Log
@@ -93,3 +93,12 @@ Test runner: `uv run pytest -v` + `uv run ruff check .`.
   --foley-source mmaudio); warns when h3_native runs without an H3 backend.
   ``studio h3-test`` = standalone multi-shot test command (VRAM handshake +
   preflight + free). Suite green (1275 passed), ruff clean. Next: T5 (linter).
+- 2026-12-28: T5 (linter) done. Three new rules: ``vocal_word_in_sfx_cue``
+  (error — MMAudio Synchformer hallucinates speech over vocal tokens in
+  sfx_cue), ``engine_roar_in_sfx_cue`` (warning — aura/dread roars resolve
+  into a literal engine roar), ``male_pitch_drift_in_voice_instruct``
+  (warning — 'male' + high/bright/cracked pitch without a deep/baritone/low
+  anchor drifts feminine/childish). 8 new tests in section 10 of
+  test_linter.py (scene-patching helper since the schema requires >= 4
+  scenes; sfx_cue min_length=3 forbids empty strings). Suite green (1283
+  passed), ruff clean. Next: T6 (final verification + report).

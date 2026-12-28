@@ -147,6 +147,37 @@ _PICTURE_REF_RE = re.compile(r"\bpicture\s+(\d+)\b", re.IGNORECASE)
 _MAX_TWO_CHAR_RATIO = 0.35
 _TRAILER_PACING_MIN_SCENES = 12
 
+#: Vocal tokens that must NEVER ride in ``sfx_cue``: MMAudio's Synchformer
+#: hears them as speech and hallucinates vocal words over the foley bed
+#: (the "I bet" / "like sugar" artifacts). Dialogue belongs in narration_text
+#: (tts) or the <d>[...]</d> tag (h3_native) — never in the sound cue.
+_VOCAL_SFX_TOKENS = (
+    "vocal",
+    "voice",
+    "speech",
+    "whisper",
+    "talking",
+    "mutter",
+    "singing",
+    "shout",
+    "scream",
+    "laugh",
+    "giggle",
+)
+
+#: Aura/dread roars that MMAudio resolves into a literal ENGINE roar: the
+#: cue describes energy, not a machine, so the foley pass would render a
+#: car engine over a dark-fantasy shot. Warning severity: the render still
+#: ships, but the bed is wrong.
+_ENGINE_ROAR_TOKENS = ("aura roar", "roar building")
+
+#: Male-voice anchors that keep a ``male`` voice_instruct grounded. A male
+#: instruction WITHOUT any of these but WITH a high/bright/cracked pitch
+#: descriptor drifts toward a feminine/child timbre (Qwen3-TTS voice design
+#: follows the pitch words, not the gender word).
+_MALE_ANCHOR_TOKENS = ("deep", "baritone", "low")
+_MALE_DRIFT_TOKENS = ("pitch rising", "high-pitched", "bright", "cracked")
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -491,6 +522,91 @@ def _lint_combat_rules(manifest: ProjectManifest) -> list[LintIssue]:
     return issues
 
 
+def _lint_vocal_tokens_in_audio_fields(manifest: ProjectManifest) -> list[LintIssue]:
+    """Vocal words and engine roars hiding inside ``sfx_cue``.
+
+    MMAudio's Synchformer turns vocal tokens into hallucinated speech over
+    the foley bed (the "I bet" / "like sugar" artifacts the h3_native work
+    unit exists to prevent), so ANY vocal token in ``sfx_cue`` is an error:
+    dialogue belongs in ``narration_text`` (tts) or the ``<d>[...]</d>`` tag
+    (h3_native). Aura/dread roars are a warning: MMAudio resolves them into
+    a literal engine roar over a dark-fantasy shot.
+    """
+    issues: list[LintIssue] = []
+    for scene in manifest.scenes:
+        cue = scene.sfx_cue
+        if not cue.strip():
+            continue
+        hit = _any_token(cue, _VOCAL_SFX_TOKENS)
+        if hit:
+            issues.append(
+                LintIssue(
+                    scene_id=scene.scene_id,
+                    severity="error",
+                    code="vocal_word_in_sfx_cue",
+                    message=(
+                        f"scene {scene.scene_id:02d}: sfx_cue carries the vocal "
+                        f"word '{hit}' — MMAudio hallucinates speech over the "
+                        "foley bed; move the line to narration_text (tts) or "
+                        "the <d>[...]</d> dialogue tag (h3_native)"
+                    ),
+                )
+            )
+            continue
+        roar = _any_token(cue, _ENGINE_ROAR_TOKENS)
+        if roar:
+            issues.append(
+                LintIssue(
+                    scene_id=scene.scene_id,
+                    severity="warning",
+                    code="engine_roar_in_sfx_cue",
+                    message=(
+                        f"scene {scene.scene_id:02d}: sfx_cue '{roar}' resolves "
+                        "into a literal engine roar in the foley bed — describe "
+                        "the energy instead (e.g. 'pressure wave', 'dread hum')"
+                    ),
+                )
+            )
+    return issues
+
+
+def _lint_male_pitch_drift(manifest: ProjectManifest) -> list[LintIssue]:
+    """``voice_instruct`` instructions whose pitch drifts off a male anchor.
+
+    Qwen3-TTS voice design follows the pitch words, not the gender word: a
+    ``male`` instruction carrying ``pitch rising`` / ``high-pitched`` /
+    ``bright`` / ``cracked`` WITHOUT a ``deep`` / ``baritone`` / ``low``
+    anchor drifts toward a feminine/child timbre. Warning severity: the
+    render ships, the voice is just wrong for the cast.
+    """
+    issues: list[LintIssue] = []
+    for scene in manifest.scenes:
+        instruct = scene.voice_instruct
+        if not instruct:
+            continue
+        lowered = instruct.lower()
+        if "male" not in lowered:
+            continue
+        if any(anchor in lowered for anchor in _MALE_ANCHOR_TOKENS):
+            continue
+        drift = _any_token(lowered, _MALE_DRIFT_TOKENS)
+        if drift:
+            issues.append(
+                LintIssue(
+                    scene_id=scene.scene_id,
+                    severity="warning",
+                    code="male_pitch_drift_in_voice_instruct",
+                    message=(
+                        f"scene {scene.scene_id:02d}: voice_instruct says 'male' "
+                        f"but pairs it with '{drift}' and no deep/baritone/low "
+                        "anchor — Qwen3-TTS will drift the timbre feminine or "
+                        "childish; anchor the pitch explicitly"
+                    ),
+                )
+            )
+    return issues
+
+
 def _lint_unclosed_signs(text: str, scene_id: int | None) -> list[LintIssue]:
     """Spanish-style duplicated unclosed signs (¡...¡ without the closing !)."""
     issues: list[LintIssue] = []
@@ -556,5 +672,7 @@ def lint_manifest(manifest: ProjectManifest) -> list[LintIssue]:
     issues.extend(_lint_character_ref_order(manifest))
     issues.extend(_lint_trailer_two_char_pacing(manifest))
     issues.extend(_lint_combat_rules(manifest))
+    issues.extend(_lint_vocal_tokens_in_audio_fields(manifest))
+    issues.extend(_lint_male_pitch_drift(manifest))
     issues.extend(_lint_subtitle_signs(manifest))
     return issues

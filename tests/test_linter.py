@@ -703,3 +703,124 @@ def test_validate_prints_lint_table_and_strict_fails(tmp_path: Path) -> None:
     # With --strict: error-severity findings exit 1 (CI gate).
     strict = runner.invoke(cli.app, ["validate", str(project_dir), "--strict"])
     assert strict.exit_code == 1
+
+
+# ---------------------------------------------------------------------------
+# 10. Audio-field rules (h3_native / MMAudio Synchformer protection)
+# ---------------------------------------------------------------------------
+
+
+def _patch_scene(data: dict, scene_id: int, **overrides: Any) -> dict:
+    """Patch one scene of the 4-scene baseline in place (the schema
+    requires >= 4 scenes, so single-scene manifests are not an option)."""
+    for scene in data["scenes"]:
+        if scene["scene_id"] == scene_id:
+            scene.update(overrides)
+    return data
+
+
+def test_vocal_word_in_sfx_cue_is_an_error() -> None:
+    """MMAudio's Synchformer turns vocal tokens into hallucinated speech:
+    ANY vocal word in sfx_cue is a guaranteed-foley-defect error."""
+    data = _patch_scene(
+        make_manifest(), 1, sfx_cue="sword clash, he screams in pain"
+    )
+    issues = lint_manifest(ProjectManifest.model_validate(data))
+    hits = [i for i in issues if i.code == "vocal_word_in_sfx_cue"]
+    assert len(hits) == 1
+    assert hits[0].severity == "error"
+    assert hits[0].scene_id == 1
+    # The message quotes the matched token ('scream'), not the inflected word.
+    assert "scream" in hits[0].message
+
+
+def test_every_vocal_token_trips_the_rule() -> None:
+    tokens = (
+        "vocal",
+        "voice",
+        "speech",
+        "whisper",
+        "talking",
+        "mutter",
+        "singing",
+        "shout",
+        "scream",
+        "laugh",
+        "giggle",
+    )
+    for token in tokens:
+        data = _patch_scene(make_manifest(), 1, sfx_cue=f"rain, {token} hits")
+        codes = lint_codes(data)
+        assert ("error", "vocal_word_in_sfx_cue") in codes, token
+
+
+def test_physical_sfx_cues_stay_clean() -> None:
+    """The rule must NOT fire on concrete physical sound design — including
+    'groaning metal' (not a vocal token) and the Director prompt's own
+    examples."""
+    for cue in (
+        "heavy rain, distant thunder",
+        "groaning metal",
+        "clashing steel katana blades, heavy boots skidding in dry dirt",
+        "deep electric thunder crackle, giant energy roar, shattering boulders",
+        "booming footsteps",
+        "   ",  # whitespace-only: passes min_length=3, the strip() guard skips it
+    ):
+        data = _patch_scene(make_manifest(), 1, sfx_cue=cue)
+        codes = lint_codes(data)
+        assert ("error", "vocal_word_in_sfx_cue") not in codes, cue
+        assert ("warning", "engine_roar_in_sfx_cue") not in codes, cue
+
+
+def test_engine_roar_in_sfx_cue_is_a_warning() -> None:
+    """Aura/dread roars resolve into a literal engine roar: warning severity
+    (the render ships, the bed is wrong)."""
+    for cue in ("aura roar swell", "the roar building behind him"):
+        data = _patch_scene(make_manifest(), 2, sfx_cue=cue)
+        issues = lint_manifest(ProjectManifest.model_validate(data))
+        hits = [i for i in issues if i.code == "engine_roar_in_sfx_cue"]
+        assert len(hits) == 1, cue
+        assert hits[0].severity == "warning"
+        assert hits[0].scene_id == 2
+
+
+def test_vocal_error_wins_over_engine_roar_on_the_same_cue() -> None:
+    data = _patch_scene(
+        make_manifest(), 1, sfx_cue="aura roar, he screams"
+    )
+    codes = lint_codes(data)
+    assert ("error", "vocal_word_in_sfx_cue") in codes
+    assert ("warning", "engine_roar_in_sfx_cue") not in codes
+
+
+def test_male_pitch_drift_in_voice_instruct_is_a_warning() -> None:
+    """A 'male' voice_instruct with high/bright/cracked pitch and no
+    deep/baritone/low anchor drifts feminine/childish: warning."""
+    for instruct in (
+        "male voice, pitch rising at the end",
+        "male narrator, high-pitched tone",
+        "male, bright and cracked delivery",
+    ):
+        data = _patch_scene(make_manifest(), 3, voice_instruct=instruct)
+        issues = lint_manifest(ProjectManifest.model_validate(data))
+        hits = [i for i in issues if i.code == "male_pitch_drift_in_voice_instruct"]
+        assert len(hits) == 1, instruct
+        assert hits[0].severity == "warning"
+        assert hits[0].scene_id == 3
+
+
+def test_male_voice_with_a_low_anchor_stays_clean() -> None:
+    for instruct in (
+        "deep male narrator, slow cadence",
+        "male baritone, low and steady",
+        "male, low gravel voice",
+        "calm documentary narrator",  # no 'male' at all
+        "raspy old villain voice",  # no drift tokens either
+    ):
+        data = _patch_scene(make_manifest(), 1, voice_instruct=instruct)
+        codes = lint_codes(data)
+        assert ("warning", "male_pitch_drift_in_voice_instruct") not in codes, instruct
+
+
+def test_audio_field_rules_do_not_break_the_clean_baseline() -> None:
+    assert lint_manifest(ProjectManifest.model_validate(make_manifest())) == []
