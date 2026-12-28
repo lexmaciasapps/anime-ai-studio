@@ -1189,3 +1189,227 @@ def test_mcp_cast_episode_uses_the_series_context_for_refs(
     monkeypatch.setattr(comfy, "cast_characters", lambda *a, **kw: [])
     mcp_server.cast_episode("ep1", no_unload=True)
     assert captured["context"] == "Attack on Titan"
+
+# ---------------------------------------------------------------------------
+# h3_native dialogue engine: build wiring + studio h3-test command
+# ---------------------------------------------------------------------------
+
+
+def test_build_help_advertises_dialogue_engine() -> None:
+    from typer.testing import CliRunner
+
+    result = CliRunner().invoke(cli.app, ["build", "--help"])
+    assert result.exit_code == 0
+    assert "--dialogue-engine" in result.output
+
+
+def test_h3_test_help_advertises_its_options() -> None:
+    from typer.testing import CliRunner
+
+    result = CliRunner().invoke(cli.app, ["h3-test", "--help"])
+    assert result.exit_code == 0
+    for option in ("--script-file", "--refs", "--duration", "--aspect", "--out", "--hq", "--fl2va"):
+        assert option in result.output, option
+
+
+def test_build_h3_native_persists_engine_and_skips_tts_and_foley(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``build --dialogue-engine h3_native`` persists the engine in the
+    manifest and skips BOTH the TTS and the MMAudio foley stages: MiniMax H3
+    renders dialogue + foley + ambience in the clips' native audio track."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "manifest.json").write_text(
+        json.dumps(make_manifest()), encoding="utf-8"
+    )
+    calls: list[str] = []
+    _patch_build_steps(monkeypatch, calls)
+    monkeypatch.setattr(
+        comfy, "minimax_h3_workflow_path", lambda: Path("workflows/minimax_h3_fl2va_api.json")
+    )
+    monkeypatch.setattr(
+        comfy, "mmaudio_workflow_path", lambda: Path("workflows/mmaudio_api.json")
+    )
+    cli.build(project, stage_all=False, no_unload=False, dialogue_engine="h3_native")
+    assert calls == ["render", "render", "subtitles", "assemble"]
+    persisted = json.loads((project / "manifest.json").read_text(encoding="utf-8"))
+    assert persisted["dialogue_engine"] == "h3_native"
+
+
+def test_build_h3_native_never_runs_mmaudio_even_when_forced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Even ``--foley-source mmaudio`` cannot resurrect the foley pass in
+    h3_native mode: a second sound-design layer would double every hit on
+    top of the native track."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "manifest.json").write_text(
+        json.dumps(make_manifest()), encoding="utf-8"
+    )
+    calls: list[str] = []
+    _patch_build_steps(monkeypatch, calls)
+    monkeypatch.setattr(comfy, "mmaudio_workflow_path", lambda: Path("workflows/mmaudio_api.json"))
+    cli.build(
+        project,
+        stage_all=False,
+        no_unload=False,
+        dialogue_engine="h3_native",
+        foley_source="mmaudio",
+    )
+    assert "foley" not in calls
+    assert "tts" not in calls
+
+
+def _h3_script_file(tmp_path: Path) -> Path:
+    script = tmp_path / "script.txt"
+    script.write_text(
+        "integrated_multimodal_description: A lone swordsman draws steel.\n"
+        "overall_soundscape: rain, distant thunder\n"
+        "non_diegetic_music: N/A\n",
+        encoding="utf-8",
+    )
+    return script
+
+
+def _ref_image(tmp_path: Path, name: str = "ref.png") -> Path:
+    path = tmp_path / name
+    PILImage.new("RGB", (64, 64), (10, 20, 30)).save(path)
+    return path
+
+
+def test_render_h3_script_rejects_an_empty_script(tmp_path: Path) -> None:
+    ref = _ref_image(tmp_path)
+    with pytest.raises(ValueError, match="empty"):
+        comfy.render_h3_script("   ", [ref], settings=make_settings(), dest=tmp_path / "o.mp4")
+
+
+def test_render_h3_script_rejects_a_bad_aspect(tmp_path: Path) -> None:
+    ref = _ref_image(tmp_path)
+    with pytest.raises(ValueError, match="aspect"):
+        comfy.render_h3_script(
+            "integrated_multimodal_description: x",
+            [ref],
+            settings=make_settings(),
+            aspect="4:3",
+            dest=tmp_path / "o.mp4",
+        )
+
+
+def test_render_h3_script_ref2va_accepts_1_to_3_refs_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    refs = [_ref_image(tmp_path, f"r{i}.png") for i in range(4)]
+    with pytest.raises(ValueError, match="1-3"):
+        comfy.render_h3_script(
+            "integrated_multimodal_description: x",
+            refs,
+            settings=make_settings(),
+            dest=tmp_path / "o.mp4",
+        )
+
+
+def test_render_h3_script_fl2va_accepts_1_to_2_images_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    refs = [_ref_image(tmp_path, f"r{i}.png") for i in range(3)]
+    with pytest.raises(ValueError, match="1-2"):
+        comfy.render_h3_script(
+            "integrated_multimodal_description: x",
+            refs,
+            settings=make_settings(),
+            fl2va=True,
+            dest=tmp_path / "o.mp4",
+        )
+
+
+def test_render_h3_script_ref2va_happy_path_sends_script_verbatim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The official script text reaches the workflow prompt UNCHANGED, and the
+    mp4 is downloaded to --out."""
+    script_text = _h3_script_file(tmp_path).read_text(encoding="utf-8")
+    ref = _ref_image(tmp_path)
+    captured: dict[str, Any] = {}
+
+    def fake_upload(client, base_url, path):
+        return f"up_{Path(path).name}"
+
+    def fake_queue(client, base_url, workflow, client_id):
+        captured["workflow"] = workflow
+        return "prompt-1"
+
+    def fake_wait(client, base_url, prompt_id, *, client_id=None):
+        return {"outputs": {}}
+
+    def fake_items(entry):
+        return [{"filename": "out.mp4", "subfolder": "", "type": "output"}]
+
+    def fake_download(client, base_url, item, dest):
+        Path(dest).write_bytes(b"mp4")
+        return Path(dest)
+
+    monkeypatch.setattr(comfy, "upload_image", fake_upload)
+    monkeypatch.setattr(comfy, "queue_prompt", fake_queue)
+    monkeypatch.setattr(comfy, "wait_for_completion", fake_wait)
+    monkeypatch.setattr(comfy, "extract_output_items", fake_items)
+    monkeypatch.setattr(comfy, "download_view", fake_download)
+    dest, seed = comfy.render_h3_script(
+        script_text,
+        [ref],
+        settings=make_settings(),
+        duration_sec=10.0,
+        aspect="16:9",
+        dest=tmp_path / "clip.mp4",
+    )
+    assert dest.read_bytes() == b"mp4"
+    assert isinstance(seed, int)
+    # The verbatim script lands on the workflow's prompt primitive.
+    found = False
+    for node in captured["workflow"].values():
+        inputs = node.get("inputs", {}) if isinstance(node, dict) else {}
+        if inputs.get("value") == script_text or inputs.get("prompt") == script_text:
+            found = True
+            break
+    assert found, "the official H3-Context-IR script must reach the workflow verbatim"
+
+
+def test_render_h3_script_fl2va_happy_path_uses_the_fl2va_workflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script_text = _h3_script_file(tmp_path).read_text(encoding="utf-8")
+    keyframe = _ref_image(tmp_path, "key.png")
+    end_frame = _ref_image(tmp_path, "end.png")
+    captured: dict[str, Any] = {}
+
+    monkeypatch.setattr(comfy, "upload_image", lambda client, base_url, path: f"up_{Path(path).name}")
+    monkeypatch.setattr(
+        comfy, "queue_prompt",
+        lambda client, base_url, workflow, client_id: captured.setdefault("workflow", workflow) or "p",
+    )
+    monkeypatch.setattr(comfy, "wait_for_completion", lambda client, base_url, prompt_id, *, client_id=None: {"outputs": {}})
+    monkeypatch.setattr(
+        comfy, "extract_output_items",
+        lambda entry: [{"filename": "out.mp4", "subfolder": "", "type": "output"}],
+    )
+    monkeypatch.setattr(
+        comfy, "download_view",
+        lambda client, base_url, item, dest: (Path(dest).write_bytes(b"mp4"), Path(dest))[1],
+    )
+    dest, _seed = comfy.render_h3_script(
+        script_text,
+        [keyframe, end_frame],
+        settings=make_settings(),
+        fl2va=True,
+        dest=tmp_path / "clip.mp4",
+    )
+    assert dest.exists()
+    # FL2VA's Auto-FLF2V: the end frame is wired as last_frame on both i2v nodes.
+    last_frame_wired = False
+    for node in captured["workflow"].values():
+        inputs = node.get("inputs", {}) if isinstance(node, dict) else {}
+        if "last_frame" in inputs:
+            last_frame_wired = True
+            break
+    assert last_frame_wired

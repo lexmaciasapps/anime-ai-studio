@@ -65,7 +65,7 @@ Test runner: `uv run pytest -v` + `uv run ruff check .`.
 - [x] T1 (S3, inline): schemas — `duration_sec` cap 15.0, `ProjectManifest.dialogue_engine`, `Scene.h3_script`. commit: (this unit)
 - [x] T2 (S1,S2,S6, inline): comfy — `format_h3_official_prompt`, `_h3_clip_prompt`/`_ref2va_clip_prompt` h3_native, `render_foley(skip_voiced)`, `_effective_clip_duration` cap. commit: (this unit)
 - [x] T3 (S4, inline): assemble — `TRAILER_MUSIC_VOLUME`, native AV mode, warnings. commit: (this unit)
-- [ ] T4 (S5, inline): cli — `--dialogue-engine` on build, `h3-test` command. commit: <pending>
+- [x] T4 (S5, inline): cli — `--dialogue-engine` on build, `h3-test` command. commit: (this unit)
 - [ ] T5 (S7, inline): linter — 3 new rules. commit: <pending>
 - [ ] T6 (S8, inline): full `uv run pytest` + `uv run ruff check .`. commit: <pending>
 
@@ -83,3 +83,13 @@ Test runner: `uv run pytest -v` + `uv run ruff check .`.
 - 2026-12-28: Feature branch created; context gathering complete (schemas,
   comfy H3 regions, assemble audio graph, linter, cli build, tests, both
   workflow JSONs). Implementation starting with T1.
+- 2026-12-28: T3 (assemble native A/V mode) done and committed as e4e6c8f.
+  Full suite green (1265 passed), ruff clean. RDD assess: medium/under_budget
+  (no native review). Next: T4 (cli).
+- 2026-12-28: T4 (cli --dialogue-engine + h3-test) done. New comfy
+  ``render_h3_script`` harness (verbatim script -> Ref2VA/FL2VA workflow,
+  native audio + lip-sync mp4). ``build --dialogue-engine h3_native``
+  persists the engine and skips tts + MMAudio foley (even with
+  --foley-source mmaudio); warns when h3_native runs without an H3 backend.
+  ``studio h3-test`` = standalone multi-shot test command (VRAM handshake +
+  preflight + free). Suite green (1275 passed), ruff clean. Next: T5 (linter).

@@ -2265,6 +2265,21 @@ def build(
             ),
         ),
     ] = "auto",
+    dialogue_engine: Annotated[
+        Literal["tts", "h3_native"],
+        typer.Option(
+            "--dialogue-engine",
+            help=(
+                "Voice engine for the episode: 'tts' (default) renders the "
+                "Qwen3-TTS narration before the clips; 'h3_native' lets "
+                "MiniMax H3 synthesize dialogue + foley + ambience in one "
+                "native audio track (official H3-Context-IR prompts with "
+                "<d>[...]</d> tags) — the TTS and MMAudio foley stages are "
+                "skipped and the assembly rides the clips' own audio. The "
+                "choice is persisted in the manifest."
+            ),
+        ),
+    ] = "tts",
     foley_source: Annotated[
         Literal["auto", "mmaudio", "h3"],
         typer.Option(
@@ -2349,6 +2364,18 @@ def build(
     ] = "lite",
 ) -> None:
     """Run everything pending: images -> tts -> clips -> foley -> music -> subtitles -> assemble."""
+    if dialogue_engine == "h3_native":
+        # Persist the engine choice FIRST: every downstream stage (clip render,
+        # foley gate, assembly plan) reads manifest.dialogue_engine.
+        manifest = _load_manifest(project_dir)
+        if manifest.dialogue_engine != "h3_native":
+            manifest.dialogue_engine = "h3_native"
+            comfy.persist_manifest(project_dir, manifest)
+            console.print(
+                "[green]dialogue_engine=h3_native[/green] — MiniMax H3 will "
+                "render dialogue + foley + ambience in one native audio track; "
+                "TTS and MMAudio foley stages are skipped."
+            )
     if previs_step:
         build_previs(project_dir)
     render(
@@ -2378,7 +2405,11 @@ def build(
     # assembly's eff_dur then equals the clip length natively: the setpts
     # stretch ratio stays exactly 1.0 and clips play at native speed
     # (the levi_vs_beast_v5 slow-motion drift is gone).
-    tts(project_dir, scene=None, force=stage_all, no_unload=no_unload)
+    # H3 native A/V mode skips TTS entirely: MiniMax H3 synthesizes the
+    # dialogue inside the clip's native audio track (H3-Context-IR prompts
+    # with <d>[...]</d> tags), so there is no wav to render.
+    if dialogue_engine != "h3_native":
+        tts(project_dir, scene=None, force=stage_all, no_unload=no_unload)
     # MiniMax H3 renders each clip's NATIVE audio track (extracted as foley
     # during the render stage) on BOTH routes — FL2VA keyframe and Ref2VA
     # direct-portrait: with either H3 backend active the MMAudio foley pass
@@ -2401,6 +2432,13 @@ def build(
             )
         )
     )
+    if dialogue_engine == "h3_native" and not h3_active:
+        console.print(
+            "[yellow]--dialogue-engine h3_native with no active H3 backend: "
+            "clips will carry NO native audio (the Wan routes are silent) and "
+            "the assembly will ride silent tracks. Install the H3 workflows or "
+            "use --backend minimax_h3[_ref2va] (or plain tts mode).[/yellow]"
+        )
     render(
         project_dir,
         stage="clips",
@@ -2419,8 +2457,16 @@ def build(
     # keeps the Wan VACE source-segment route on v2v projects, whose clips
     # carry no native audio, so the foley pass must still run there).
     # 'mmaudio' always runs the MMAudio pass; 'h3' never does.
+    # H3 native A/V mode NEVER runs MMAudio: the native track already owns
+    # dialogue + foley + ambience, and a second sound-design layer on top of
+    # it would double every hit and fight the baked-in lip-sync.
     run_foley = False
-    if foley_source == "auto":
+    if dialogue_engine == "h3_native":
+        console.print(
+            "[dim]dialogue_engine=h3_native: skipping the MMAudio foley pass "
+            "(the H3 native audio track owns the full sound design).[/dim]"
+        )
+    elif foley_source == "auto":
         run_foley = comfy.mmaudio_workflow_path() is not None and not h3_active
     elif foley_source == "mmaudio":
         run_foley = comfy.mmaudio_workflow_path() is not None
@@ -2536,3 +2582,118 @@ def upload(
     console.print()
     console.print("--- Copy & paste description ---")
     console.print(escape(str(result["description_block"])))
+
+
+@app.command("h3-test")
+def h3_test(
+    script_file: Annotated[
+        Path,
+        typer.Option(
+            "--script-file",
+            exists=True,
+            dir_okay=False,
+            help=(
+                "Official H3-Context-IR script: integrated_multimodal_description "
+                "/ overall_soundscape / non_diegetic_music with <d>[...]</d> "
+                "dialogue tags. Sent to MiniMax H3 verbatim."
+            ),
+        ),
+    ],
+    refs: Annotated[
+        list[Path],
+        typer.Option(
+            "--refs",
+            exists=True,
+            dir_okay=False,
+            help=(
+                "Reference image(s): 1-3 portraits/plates for the Ref2VA route "
+                "(default), or the keyframe + optional end frame with --fl2va. "
+                "Repeatable."
+            ),
+        ),
+    ],
+    duration: Annotated[
+        float,
+        typer.Option(
+            "--duration",
+            min=4.0,
+            max=15.0,
+            help="Clip length in seconds (multi-shot blocks span 4-15 s).",
+        ),
+    ] = 10.0,
+    aspect: Annotated[
+        Literal["9:16", "16:9"],
+        typer.Option("--aspect", help="Output aspect (H3 native sizes)."),
+    ] = "16:9",
+    out: Annotated[
+        Path,
+        typer.Option("--out", help="Destination .mp4 (native audio + lip-sync)."),
+    ] = Path("h3_test.mp4"),
+    hq: Annotated[
+        bool,
+        typer.Option(
+            "--hq",
+            help="Full-quality 20-step route (turbo LoRA OFF, 1.5x latent upscale).",
+        ),
+    ] = False,
+    fl2va: Annotated[
+        bool,
+        typer.Option(
+            "--fl2va",
+            help=(
+                "Use the FL2VA keyframe workflow instead of Ref2VA: the first "
+                "--refs image is the keyframe, an optional second one is the "
+                "end frame (Auto-FLF2V)."
+            ),
+        ),
+    ] = False,
+    no_unload: Annotated[
+        bool,
+        typer.Option("--no-unload", help="Skip the Strata VRAM unload handshake."),
+    ] = False,
+) -> None:
+    """Send an official H3-Context-IR multi-shot script straight to MiniMax H3.
+
+    Standalone test harness for the h3_native dialogue engine — no project and
+    no manifest needed: the script file is queued as-is against
+    workflows/minimax_h3_ref2va_api.json (or minimax_h3_fl2va_api.json with
+    --fl2va) and the rendered mp4 lands at --out with the native stereo audio
+    and lip-sync H3 bakes in the same pass.
+    """
+    settings = get_settings()
+    _comfy_preflight(settings)
+    if not no_unload:
+        console.print("Unloading Strata from VRAM ...")
+        vram.unload_strata(settings=settings)
+    script = script_file.read_text(encoding="utf-8")
+    client = comfy.default_client()
+    try:
+        dest, seed = comfy.render_h3_script(
+            script,
+            refs,
+            settings=settings,
+            client=client,
+            duration_sec=duration,
+            aspect=aspect,
+            hq=hq,
+            fl2va=fl2va,
+            dest=out,
+        )
+    except (RuntimeError, ValueError) as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(code=1) from exc
+    finally:
+        client.close()
+    console.print("Freeing ComfyUI memory ...")
+    vram.free_comfyui(settings=settings)
+    console.print(
+        Panel(
+            f"[green]H3 test clip rendered.[/green]\n"
+            f"Output: [bold]{escape(str(dest))}[/bold]\n"
+            f"Seed: {seed} | {duration:.1f}s | {aspect} | "
+            f"{'HQ' if hq else 'fast'} | {'fl2va' if fl2va else 'ref2va'}\n"
+            "Native stereo audio + lip-sync are baked into the mp4.",
+            title="studio h3-test",
+            border_style="green",
+        )
+    )

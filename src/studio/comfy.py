@@ -4829,6 +4829,108 @@ def _resolve_h3_clip_size(
     )
 
 
+def render_h3_script(
+    script: str,
+    ref_paths: list[Path],
+    *,
+    settings: Settings | None = None,
+    client: httpx.Client | None = None,
+    duration_sec: float = 10.0,
+    aspect: str = "16:9",
+    hq: bool = False,
+    fl2va: bool = False,
+    dest: Path,
+) -> tuple[Path, int]:
+    """One-off MiniMax H3 render from an OFFICIAL H3-Context-IR script.
+
+    Standalone test harness for the ``h3_native`` dialogue engine: no project,
+    no manifest — the script text (``integrated_multimodal_description`` /
+    ``overall_soundscape`` / ``non_diegetic_music`` with ``<d>[...]</d>``
+    dialogue tags) is sent VERBATIM as the workflow prompt, and the rendered
+    mp4 carries the native stereo audio + lip-sync H3 bakes in the same pass.
+
+    Routing mirrors :func:`render_clips`:
+
+    - default (Ref2VA, ``minimax_h3_ref2va_api.json``): 1-3 reference images
+      uploaded into the ``ref_image_0/1/2`` slots — direct portrait/plate
+      animation, keyframe-free.
+    - ``fl2va=True`` (``minimax_h3_fl2va_api.json``): the FIRST reference is
+      the keyframe; an optional SECOND one rides as ``last_frame``
+      (Auto-FLF2V interpolation).
+
+    Returns ``(dest, seed)``. The caller owns the VRAM handshake and the
+    client lifecycle (see the ``studio h3-test`` CLI command).
+    """
+    if not script.strip():
+        raise ValueError("the H3-Context-IR script is empty")
+    settings = settings or get_settings()
+    owns_client = client is None
+    client = client or default_client()
+    base_url = settings.comfyui_url
+    seed = _new_seed()
+    try:
+        if aspect not in ("9:16", "16:9"):
+            raise ValueError(f"aspect must be '9:16' or '16:9', got {aspect!r}")
+        width, height = (
+            (H3_HEIGHT, H3_WIDTH) if aspect == "16:9" else (H3_WIDTH, H3_HEIGHT)
+        )
+        duration = max(4.0, min(float(duration_sec), H3_MAX_CLIP_SEC))
+        if fl2va:
+            if not (1 <= len(ref_paths) <= 2):
+                raise ValueError(
+                    "the FL2VA route needs 1-2 images (keyframe + optional "
+                    f"end frame), got {len(ref_paths)}"
+                )
+            if minimax_h3_workflow_path() is None:
+                raise RuntimeError(
+                    "workflows/minimax_h3_fl2va_api.json is not installed"
+                )
+            uploaded = [upload_image(client, base_url, path) for path in ref_paths]
+            workflow = patch_minimax_h3_workflow(
+                load_workflow(MINIMAX_H3_WORKFLOW),
+                image=uploaded[0],
+                motion_prompt=script,
+                width=width,
+                height=height,
+                duration_sec=duration,
+                seed=seed,
+                hq=hq,
+                end_image=uploaded[1] if len(uploaded) > 1 else None,
+            )
+        else:
+            if not (1 <= len(ref_paths) <= 3):
+                raise ValueError(
+                    f"Ref2VA needs 1-3 reference images, got {len(ref_paths)}"
+                )
+            if minimax_h3_ref2va_workflow_path() is None:
+                raise RuntimeError(
+                    "workflows/minimax_h3_ref2va_api.json is not installed"
+                )
+            uploaded = [upload_image(client, base_url, path) for path in ref_paths]
+            workflow = patch_minimax_h3_ref2va_workflow(
+                load_workflow(MINIMAX_H3_REF2VA_WORKFLOW),
+                ref_images=uploaded,
+                prompt=script,
+                width=width,
+                height=height,
+                duration_sec=duration,
+                seed=seed,
+                hq=hq,
+            )
+        client_id = uuid.uuid4().hex
+        prompt_id = queue_prompt(client, base_url, workflow, client_id)
+        entry = wait_for_completion(client, base_url, prompt_id, client_id=client_id)
+        items = extract_output_items(entry)
+        if not items:
+            raise RuntimeError("ComfyUI returned no output for the MiniMax H3 prompt")
+        dest = Path(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        return download_view(client, base_url, items[0], dest), seed
+    finally:
+        if owns_client:
+            client.close()
+
+
 def render_clips(
     project_dir: Path,
     manifest: ProjectManifest,
