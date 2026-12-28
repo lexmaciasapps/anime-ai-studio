@@ -26,11 +26,14 @@ purpose (the suite has no conftest.py and no cross-file test imports).
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
+
+import pytest
 
 from studio import assemble, comfy
 from studio.config import Settings
-from studio.schemas import Scene
+from studio.schemas import ProjectManifest, Scene
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -252,3 +255,206 @@ def test_ref2va_prompt_no_sfx_guard_is_hardened_too() -> None:
     )
     assert "no whispers" in prompt
     assert "no vocalizations" in prompt
+
+
+# ---------------------------------------------------------------------------
+# 8. H3 native A/V mode: the clip's own track is the mix — no duck, no SFX
+# ---------------------------------------------------------------------------
+
+
+def _native_plan_item(tmp_path: Path, *, index: int = 0, **overrides: object) -> assemble._ScenePlan:
+    clip = tmp_path / f"c{index}.mp4"
+    clip.write_bytes(b"clip")
+    base: dict[str, object] = {
+        "clip": clip,
+        "audio": None,
+        "clip_dur": 5.0,
+        "eff_dur": 5.0,
+        "native_av": True,
+    }
+    base.update(overrides)
+    return assemble._ScenePlan(**base)  # type: ignore[arg-type]
+
+
+def test_native_av_constants_pin_the_spec() -> None:
+    # The native track rides at unity (never ducked/muted), the trailer score
+    # sits under the dialogue, and a tts stretch past 1.2x is flagged.
+    assert assemble.NATIVE_AV_FOLEY_VOLUME == 1.0
+    assert assemble.TRAILER_MUSIC_VOLUME == 0.22
+    assert assemble.TTS_STRETCH_WARN_RATIO == 1.20
+
+
+def test_native_av_graph_rides_clip_audio_stereo_at_unity(tmp_path: Path) -> None:
+    graph = _graph_for_plan(tmp_path, [_native_plan_item(tmp_path)])
+    # The clip's OWN audio stream is the scene sound, kept in stereo.
+    assert "channel_layouts=stereo[a0]" in graph
+    # Unity gain — the native track is never attenuated.
+    assert "volume=1.0," in graph
+    # No duck stage touches a native track (it IS the lead).
+    assert "sidechaincompress" not in graph
+    assert "foley_ducked" not in graph
+    # No synthetic SFX bed: the native audio owns the sound design.
+    assert "sfxbed" not in graph
+    # No music vocal-band carve (that only exists to make room for TTS voice).
+    assert "[msc_eq]" not in graph
+    # Simple two-source mix: concatenated native audio + music bed.
+    assert "[ca][msc]amix=inputs=2:duration=first:normalize=0[mixed]" in graph
+
+
+def test_native_av_black_lead_delays_and_pads_the_clip_audio(tmp_path: Path) -> None:
+    item = _native_plan_item(tmp_path, black_lead_sec=1.0)
+    graph = _graph_for_plan(tmp_path, [item])
+    assert "adelay=1000:all=1" in graph
+    assert "apad=whole_dur=6.000" in graph
+    assert "channel_layouts=stereo[a0]" in graph
+
+
+def test_native_av_plan_needs_no_separate_foley_input(tmp_path: Path) -> None:
+    # The native clip audio is read from the clip input itself, so no extra
+    # ``-i`` foley input is appended for native scenes.
+    inputs, _graph, _ = assemble._build_graph(
+        [_native_plan_item(tmp_path)],
+        total=5.0,
+        project_dir=tmp_path,
+        music=None,
+        settings=Settings(_env_file=None),
+        burn_subtitles=False,
+    )
+    # Only the clip input (plus the fallback-bed lavfi sources) — no foley file.
+    assert all("foley" not in arg for arg in inputs)
+
+
+def test_plan_scenes_h3_native_routes_every_scene_to_native_av(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # One voiced and one silent scene: BOTH become native_av using the clip's
+    # own audio, and the voiced one must NOT raise "narration without audio".
+    scenes = [
+        Scene.model_construct(
+            scene_id=1, clip_path="02_clips/scene_01.mp4", duration_sec=5.0,
+            narration_text="ka", sfx_cue="", motion_prompt="push",
+            image_prompt="x", black_lead_sec=0.0, fade_in_sec=0.0,
+        ),
+        Scene.model_construct(
+            scene_id=2, clip_path="02_clips/scene_02.mp4", duration_sec=4.0,
+            narration_text="", sfx_cue="roar", motion_prompt="",
+            image_prompt="y", black_lead_sec=0.0, fade_in_sec=0.0,
+        ),
+    ]
+    manifest = ProjectManifest.model_construct(
+        dialogue_engine="h3_native", scenes=scenes, style_mode="story"
+    )
+    clips = tmp_path / "02_clips"
+    clips.mkdir(parents=True)
+    for name in ("scene_01.mp4", "scene_02.mp4"):
+        (clips / name).write_bytes(b"clip")
+    monkeypatch.setattr(assemble, "_probe_duration", lambda _p: 5.0)
+    plan = assemble.plan_scenes(manifest, tmp_path)
+    assert len(plan) == 2
+    assert all(item.native_av for item in plan)
+    assert all(item.audio is None for item in plan)
+    assert all(item.foley is None for item in plan)
+    # Effective duration is the clip itself — no TTS stretch.
+    assert plan[0].eff_dur == 5.0
+    assert plan[1].eff_dur == 5.0
+
+
+def test_plan_scenes_tts_mode_still_raises_on_narration_without_audio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The native-AV exemption must NOT leak into tts mode: a voiced scene with
+    # no audio file still fails fast.
+    scenes = [
+        Scene.model_construct(
+            scene_id=1, clip_path="02_clips/scene_01.mp4", duration_sec=5.0,
+            narration_text="ka", audio_path=None, sfx_cue="", motion_prompt="",
+            image_prompt="x", black_lead_sec=0.0, fade_in_sec=0.0,
+        ),
+    ]
+    manifest = ProjectManifest.model_construct(
+        dialogue_engine="tts", scenes=scenes, style_mode="story"
+    )
+    clips = tmp_path / "02_clips"
+    clips.mkdir(parents=True)
+    (clips / "scene_01.mp4").write_bytes(b"clip")
+    monkeypatch.setattr(assemble, "_probe_duration", lambda _p: 5.0)
+    with pytest.raises(RuntimeError, match="narration text but no audio"):
+        assemble.plan_scenes(manifest, tmp_path)
+
+
+def test_trailer_music_volume_quiets_the_bed(tmp_path: Path) -> None:
+    bed = tmp_path / "bgm.mp3"
+    bed.write_bytes(b"bed")
+    inputs: list[str] = []
+    filters: list[str] = []
+    assemble._append_music_branch(
+        inputs, filters, 0, 30.0, bed, music_volume=assemble.TRAILER_MUSIC_VOLUME
+    )
+    assert any("volume=0.22[msc]" in f for f in filters)
+
+
+def test_music_branch_default_gain_unchanged(tmp_path: Path) -> None:
+    # music_volume=None keeps the cinematic 0.42 default (existing contract).
+    bed = tmp_path / "bgm.mp3"
+    bed.write_bytes(b"bed")
+    inputs: list[str] = []
+    filters: list[str] = []
+    assemble._append_music_branch(inputs, filters, 0, 30.0, bed)
+    assert any("volume=0.42[msc]" in f for f in filters)
+
+
+def test_tts_stretch_over_ratio_warns(tmp_path: Path) -> None:
+    # A tts take 1.5x the clip duration forces slow-motion video — flag it.
+    audio = tmp_path / "a0.wav"
+    audio.write_bytes(b"wav")
+    item = assemble._ScenePlan(
+        clip=tmp_path / "c0.mp4", audio=audio, clip_dur=4.0, eff_dur=6.0
+    )
+    (tmp_path / "c0.mp4").write_bytes(b"clip")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _graph_for_plan(tmp_path, [item])
+    assert any("stretches its clip" in str(w.message) for w in caught)
+
+
+def test_render_final_warns_when_no_music_bed_resolves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = ProjectManifest.model_construct(
+        grade_preset="none", letterbox=False, tiktok_frame=False,
+        subtitle_style="karaoke", style_mode="story", aspect_ratio="9:16",
+    )
+    monkeypatch.setattr(assemble, "load_manifest", lambda _: manifest)
+    monkeypatch.setattr(assemble, "plan_scenes", lambda _m, _d: [])
+    monkeypatch.setattr(assemble, "_resolve_music", lambda *a, **k: None)
+    monkeypatch.setattr(assemble, "_build_graph", lambda *a, **k: ([], "", "[cv]"))
+    monkeypatch.setattr(assemble, "_encode", lambda *a, **k: None)
+    monkeypatch.setattr(assemble, "persist_manifest", lambda *a, **k: None)
+    with pytest.warns(UserWarning, match="no music bed available"):
+        assemble.render_final(tmp_path)
+
+
+def test_render_final_trailer_style_uses_quiet_music_volume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # style_mode="trailer" derives the quiet 0.22 bed gain into _build_graph.
+    manifest = ProjectManifest.model_construct(
+        grade_preset="none", letterbox=False, tiktok_frame=False,
+        subtitle_style="karaoke", style_mode="trailer", aspect_ratio="9:16",
+    )
+    captured: dict[str, object] = {}
+
+    def _capture(*args: object, **kwargs: object) -> tuple[list[str], str, str]:
+        captured.update(kwargs)
+        return ([], "", "[cv]")
+
+    monkeypatch.setattr(assemble, "load_manifest", lambda _: manifest)
+    monkeypatch.setattr(assemble, "plan_scenes", lambda _m, _d: [])
+    monkeypatch.setattr(assemble, "_resolve_music", lambda *a, **k: None)
+    monkeypatch.setattr(assemble, "_build_graph", _capture)
+    monkeypatch.setattr(assemble, "_encode", lambda *a, **k: None)
+    monkeypatch.setattr(assemble, "persist_manifest", lambda *a, **k: None)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assemble.render_final(tmp_path)
+    assert captured.get("music_volume") == assemble.TRAILER_MUSIC_VOLUME

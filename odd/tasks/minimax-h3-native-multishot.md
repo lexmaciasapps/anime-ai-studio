@@ -64,7 +64,7 @@ Test runner: `uv run pytest -v` + `uv run ruff check .`.
 
 - [x] T1 (S3, inline): schemas — `duration_sec` cap 15.0, `ProjectManifest.dialogue_engine`, `Scene.h3_script`. commit: (this unit)
 - [x] T2 (S1,S2,S6, inline): comfy — `format_h3_official_prompt`, `_h3_clip_prompt`/`_ref2va_clip_prompt` h3_native, `render_foley(skip_voiced)`, `_effective_clip_duration` cap. commit: (this unit)
-- [ ] T3 (S4, inline): assemble — `TRAILER_MUSIC_VOLUME`, native AV mode, warnings. commit: <pending>
+- [x] T3 (S4, inline): assemble — `TRAILER_MUSIC_VOLUME`, native AV mode, warnings. commit: (this unit)
 - [ ] T4 (S5, inline): cli — `--dialogue-engine` on build, `h3-test` command. commit: <pending>
 - [ ] T5 (S7, inline): linter — 3 new rules. commit: <pending>
 - [ ] T6 (S8, inline): full `uv run pytest` + `uv run ruff check .`. commit: <pending>

@@ -402,6 +402,10 @@ def test_render_final_no_letterbox_warning_on_16_9(tmp_path: Path, monkeypatch: 
     monkeypatch.setattr(assemble, "persist_manifest", lambda *a, **k: None)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
+        # The music-fallback notice is an expected side effect of stubbing
+        # ``_resolve_music`` to None here; this test pins the LETTERBOX
+        # contract, so only that warning may turn into an error.
+        warnings.filterwarnings("ignore", message="no music bed available")
         assemble.render_final(tmp_path)
 
 
