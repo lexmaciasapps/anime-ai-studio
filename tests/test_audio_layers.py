@@ -284,9 +284,15 @@ def test_native_av_constants_pin_the_spec() -> None:
     assert assemble.TTS_STRETCH_WARN_RATIO == 1.20
 
 
-def test_native_av_graph_rides_clip_audio_stereo_at_unity(tmp_path: Path) -> None:
+def test_native_av_graph_rides_clip_audio_stereo_at_unity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The fake clip bytes carry no real audio stream, so force the probe to
+    # report one and exercise the native-track branch.
+    monkeypatch.setattr(assemble, "_has_audio_stream", lambda _p: True)
     graph = _graph_for_plan(tmp_path, [_native_plan_item(tmp_path)])
     # The clip's OWN audio stream is the scene sound, kept in stereo.
+    assert "[0:a]aresample=" in graph
     assert "channel_layouts=stereo[a0]" in graph
     # Unity gain — the native track is never attenuated.
     assert "volume=1.0," in graph
@@ -295,13 +301,20 @@ def test_native_av_graph_rides_clip_audio_stereo_at_unity(tmp_path: Path) -> Non
     assert "foley_ducked" not in graph
     # No synthetic SFX bed: the native audio owns the sound design.
     assert "sfxbed" not in graph
-    # No music vocal-band carve (that only exists to make room for TTS voice).
+    # Clean-audio assembly (S4): no bed resolved for a native reel -> the
+    # music branch is skipped ENTIRELY (no drone/rain fallback either) and
+    # [ca] goes straight to loudnorm.
+    assert "[ca]loudnorm=I=-14:TP=-1.5:LRA=11[mixout]" in graph
+    assert "[msc]" not in graph
     assert "[msc_eq]" not in graph
-    # Simple two-source mix: concatenated native audio + music bed.
-    assert "[ca][msc]amix=inputs=2:duration=first:normalize=0[mixed]" in graph
+    assert "amix" not in graph
+    assert "sine=frequency=55" not in graph
 
 
-def test_native_av_black_lead_delays_and_pads_the_clip_audio(tmp_path: Path) -> None:
+def test_native_av_black_lead_delays_and_pads_the_clip_audio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(assemble, "_has_audio_stream", lambda _p: True)
     item = _native_plan_item(tmp_path, black_lead_sec=1.0)
     graph = _graph_for_plan(tmp_path, [item])
     assert "adelay=1000:all=1" in graph
@@ -309,9 +322,78 @@ def test_native_av_black_lead_delays_and_pads_the_clip_audio(tmp_path: Path) -> 
     assert "channel_layouts=stereo[a0]" in graph
 
 
-def test_native_av_plan_needs_no_separate_foley_input(tmp_path: Path) -> None:
+def test_native_av_clip_without_audio_stream_substitutes_silence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The fake clip bytes genuinely carry no audio stream: the assembly must
+    # warn and substitute stereo silence instead of aborting on [0:a].
+    monkeypatch.setattr(assemble, "_has_audio_stream", lambda _p: False)
+    with pytest.warns(UserWarning, match="the h3_native clip has no audio stream"):
+        graph = _graph_for_plan(tmp_path, [_native_plan_item(tmp_path)])
+    assert "anullsrc=r=48000:cl=stereo" in graph
+    assert "atrim=duration=5.000" in graph
+    assert "channel_layouts=stereo[a0]" in graph
+    # The silent scene still rides the clean-audio chain (no bed resolved).
+    assert "[ca]loudnorm=I=-14:TP=-1.5:LRA=11[mixout]" in graph
+
+
+def test_no_music_flag_builds_a_clean_graph_in_tts_mode(
+    tmp_path: Path,
+) -> None:
+    # --no-music (assemble CLI): the music branch — real bed AND the drone/rain
+    # fallback alike — is skipped even for a tts plan; [ca] goes straight to
+    # loudnorm.
+    _, graph, _ = assemble._build_graph(
+        [_plan_item(tmp_path)],
+        total=5.0,
+        project_dir=tmp_path,
+        music=None,
+        settings=Settings(_env_file=None),
+        burn_subtitles=False,
+        no_music=True,
+    )
+    assert "[ca]loudnorm=I=-14:TP=-1.5:LRA=11[mixout]" in graph
+    assert "[msc]" not in graph
+    assert "sidechaincompress" not in graph
+    assert "sfxbed" not in graph
+    assert "sine=frequency=55" not in graph
+
+
+def test_native_av_with_real_bed_soft_ducks_the_score(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # h3_native WITH a real music bed: the native track stays the lead and the
+    # score gets ONE gentle sidechain stage (threshold 0.06 / ratio 3.5) under
+    # it — never the hard tts duck chain (ratio 5.5 / 0.05).
+    monkeypatch.setattr(assemble, "_has_audio_stream", lambda _p: True)
+    bed = tmp_path / "bed.mp3"
+    bed.write_bytes(b"fake-bed")
+    _, graph, _ = assemble._build_graph(
+        [_native_plan_item(tmp_path)],
+        total=5.0,
+        project_dir=tmp_path,
+        music=bed,
+        settings=Settings(_env_file=None),
+        burn_subtitles=False,
+    )
+    assert "[ca]asplit=2[ca_sc][ca_mix]" in graph
+    assert (
+        "[msc][ca_sc]sidechaincompress="
+        "threshold=0.06:ratio=3.5:attack=15:release=280[msc_ducked]" in graph
+    )
+    assert "[ca_mix][msc_ducked]amix=inputs=2:duration=first:normalize=0[mixed]" in graph
+    # The hard tts duck stages never fire in native mode.
+    assert "threshold=0.05:ratio=5.5" not in graph
+    assert "threshold=0.14:ratio=2.8" not in graph
+    assert "sfxbed" not in graph
+
+
+def test_native_av_plan_needs_no_separate_foley_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # The native clip audio is read from the clip input itself, so no extra
     # ``-i`` foley input is appended for native scenes.
+    monkeypatch.setattr(assemble, "_has_audio_stream", lambda _p: True)
     inputs, _graph, _ = assemble._build_graph(
         [_native_plan_item(tmp_path)],
         total=5.0,
@@ -320,8 +402,9 @@ def test_native_av_plan_needs_no_separate_foley_input(tmp_path: Path) -> None:
         settings=Settings(_env_file=None),
         burn_subtitles=False,
     )
-    # Only the clip input (plus the fallback-bed lavfi sources) — no foley file.
+    # Only the clip input — no foley file, no fallback-bed lavfi sources.
     assert all("foley" not in arg for arg in inputs)
+    assert all("lavfi" not in arg for arg in inputs)
 
 
 def test_plan_scenes_h3_native_routes_every_scene_to_native_av(

@@ -254,6 +254,18 @@ def new(
             ),
         ),
     ] = "story",
+    dialogue_engine: Annotated[
+        Literal["tts", "h3_native"],
+        typer.Option(
+            "--dialogue-engine",
+            help=(
+                "Audio pipeline: 'tts' (default — Qwen3-TTS narration + per-scene "
+                "foley/music beds) or 'h3_native' (MiniMax H3 Ref2VA renders each "
+                "scene as ONE native multi-shot A/V block with native dialogue; "
+                "the Director writes 2-3 multi-shot scenes of 5-15 s each)."
+            ),
+        ),
+    ] = "tts",
     aspect: Annotated[
         Literal["9:16", "16:9"],
         typer.Option(
@@ -317,6 +329,7 @@ def new(
             tiktok_frame=tiktok_frame,
             color_atmosphere=color_atmosphere,
             style_bible=style_bible or None,
+            dialogue_engine=dialogue_engine,
         )
     except DirectorError as exc:
         console.print(f"[red]Director failed:[/red] {escape(str(exc))}")
@@ -1186,6 +1199,18 @@ def render(
             ),
         ),
     ] = False,
+    upscale: Annotated[
+        bool | None,
+        typer.Option(
+            "--upscale/--no-upscale",
+            help=(
+                "MiniMax H3 native latent upscale, DECOUPLED from --hq: "
+                "--upscale forces the 1.5x refine pass ON, --no-upscale "
+                "forces it OFF (refine at base size). Default (neither "
+                "flag) follows --hq: ON with --hq, OFF without."
+            ),
+        ),
+    ] = None,
     vace: Annotated[
         bool,
         typer.Option(
@@ -1294,6 +1319,12 @@ def render(
     manifest = _load_manifest(project_dir)
     settings = get_settings()
     _comfy_preflight(settings)
+    if hq and upscale is False:
+        console.print(
+            "[yellow]--hq with --no-upscale: the MiniMax H3 turbo LoRA stays "
+            "OFF (full-quality 20-step route) but the native latent upscale "
+            "is forced OFF too — the refine pass runs at base size.[/yellow]"
+        )
     if not no_unload:
         console.print("Unloading Strata from VRAM ...")
         vram.unload_strata(settings=settings)
@@ -1573,6 +1604,7 @@ def render(
                 width=width,
                 height=height,
                 hq=hq,
+                upscale=upscale,
                 use_vace=vace,
                 video_backend=backend,
             )
@@ -1599,6 +1631,7 @@ def render(
                         width=width,
                         height=height,
                         hq=hq,
+                        upscale=upscale,
                         use_vace=vace,
                         video_backend=backend,
                     )
@@ -2171,6 +2204,18 @@ def assemble(
             ),
         ),
     ] = None,
+    no_music: Annotated[
+        bool,
+        typer.Option(
+            "--no-music",
+            help=(
+                "Clean-audio assembly: skip the music bed entirely (no real "
+                "bed, no synthesized drone/rain fallback). The reel keeps its "
+                "audio tracks only — h3_native reels assemble with their "
+                "native H3 audio."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Assemble the studio draft reel 05_output/draft.mp4 with FFmpeg."""
     settings = get_settings()
@@ -2184,6 +2229,7 @@ def assemble(
             grade_preset=grade_preset,
             letterbox=letterbox,
             tiktok_frame=tiktok_frame,
+            no_music=no_music,
         )
     except (RuntimeError, ValueError) as exc:
         console.print(f"[red]{escape(str(exc))}[/red]")
@@ -2606,7 +2652,7 @@ def h3_test(
             exists=True,
             dir_okay=False,
             help=(
-                "Reference image(s): 1-3 portraits/plates for the Ref2VA route "
+                "Reference image(s): 1-9 portraits/plates for the Ref2VA route "
                 "(default), or the keyframe + optional end frame with --fl2va. "
                 "Repeatable."
             ),
@@ -2636,6 +2682,16 @@ def h3_test(
             help="Full-quality 20-step route (turbo LoRA OFF, 1.5x latent upscale).",
         ),
     ] = False,
+    upscale: Annotated[
+        bool | None,
+        typer.Option(
+            "--upscale/--no-upscale",
+            help=(
+                "Force the native latent upscale ON/OFF independent of --hq "
+                "(default: follows --hq)."
+            ),
+        ),
+    ] = None,
     fl2va: Annotated[
         bool,
         typer.Option(
@@ -2677,6 +2733,7 @@ def h3_test(
             aspect=aspect,
             hq=hq,
             fl2va=fl2va,
+            upscale=upscale,
             dest=out,
         )
     except (RuntimeError, ValueError) as exc:

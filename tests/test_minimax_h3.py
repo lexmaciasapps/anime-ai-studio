@@ -324,19 +324,23 @@ def test_format_h3_official_prompt_passes_custom_music_through() -> None:
 
 
 def test_h3_clip_prompt_h3_native_voiced_scene_uses_the_d_tag() -> None:
-    """Voiced h3_native scenes carry the narration as an ``(S1)
-    <d>[<language>] ...</d>`` tag inside integrated_multimodal_description
-    with the vocal performance from voice_instruct — never the "no spoken
-    dialogue" guard, which would kill the lip-sync H3 just rendered."""
+    """Voiced h3_native scenes carry the narration as the validated vocal
+    syntax — ``speaking in a <voice_instruct> voice (S1), says:
+    <d>[<language>] ...</d>`` — inside integrated_multimodal_description,
+    with the ``[Shot N] At MM:SS.mmm,`` multi-shot prefix. The vocal
+    description rides BEFORE the ``<d>`` tag (the tag triggers H3's joint
+    lip-sync audio pass); never the "no spoken dialogue" guard, which would
+    kill the lip-sync H3 just rendered."""
     scene = _scene(
         narration_text="I will not fall.",
         voice_instruct="deep baritone narrator, slow cadence",
     )
     prompt = comfy._h3_clip_prompt(scene, dialogue_engine="h3_native", language="en")
     assert prompt == (
-        "integrated_multimodal_description: Slow push-in on the face as rain "
-        "droplets fall. (S1) <d>[English] I will not fall.</d>, delivered "
-        "with a deep baritone narrator, slow cadence voice.\n"
+        "integrated_multimodal_description: [Shot 1] At 00:00.000, Slow push-in "
+        "on the face as rain droplets fall. speaking in a deep baritone "
+        "narrator, slow cadence voice (S1), says: <d>[English] I will not "
+        "fall.</d>.\n"
         "overall_soundscape: heavy rain, distant thunder\n"
         "non_diegetic_music: N/A"
     )
@@ -357,9 +361,9 @@ def test_h3_clip_prompt_h3_native_silent_scene_keeps_lips_closed() -> None:
     scene = _scene(narration_text="")
     prompt = comfy._h3_clip_prompt(scene, dialogue_engine="h3_native", language="en")
     assert prompt == (
-        "integrated_multimodal_description: Slow push-in on the face as rain "
-        "droplets fall. no one speaks; all characters keep their lips "
-        "closed.\n"
+        "integrated_multimodal_description: [Shot 1] At 00:00.000, Slow push-in "
+        "on the face as rain droplets fall. no one speaks; all characters keep "
+        "their lips closed.\n"
         "overall_soundscape: heavy rain, distant thunder\n"
         "non_diegetic_music: N/A"
     )
@@ -474,6 +478,27 @@ def test_patch_h3_hq_enables_latent_upscale_with_factor_1_5() -> None:
     assert fast[upscale[0]]["inputs"]["value"] is False
     assert fast[factor[0]]["inputs"]["value"] == 1.0
     assert fast[turbo[0]]["inputs"]["value"] is True
+
+
+def test_patch_h3_upscale_decouples_latent_upscale_from_hq() -> None:
+    """``upscale=True`` forces the 1.5x refine pass ON even on the fast route
+    (turbo stays ON); ``upscale=False`` forces it OFF even on the full-quality
+    route (turbo stays OFF, factor flattened to 1.0). ``upscale=None`` (the
+    default) keeps following ``hq`` — the behavior pinned above."""
+    fast_up = _patch_h3(hq=False, upscale=True)
+    turbo = comfy.find_nodes_by_title(fast_up, "Boolean (Turbo mode)")
+    assert fast_up[turbo[0]]["inputs"]["value"] is True
+    upscale = comfy.find_nodes_by_title(fast_up, "Boolean (enable latent upscale)")
+    assert fast_up[upscale[0]]["inputs"]["value"] is True
+    factor = comfy.find_nodes_by_title(fast_up, "Float (upscale factor)")
+    assert fast_up[factor[0]]["inputs"]["value"] == 1.5
+    hq_no = _patch_h3(hq=True, upscale=False)
+    turbo2 = comfy.find_nodes_by_title(hq_no, "Boolean (Turbo mode)")
+    assert hq_no[turbo2[0]]["inputs"]["value"] is False
+    upscale2 = comfy.find_nodes_by_title(hq_no, "Boolean (enable latent upscale)")
+    assert hq_no[upscale2[0]]["inputs"]["value"] is False
+    factor2 = comfy.find_nodes_by_title(hq_no, "Float (upscale factor)")
+    assert hq_no[factor2[0]]["inputs"]["value"] == 1.0
 
 
 def test_resolve_h3_clip_size_defaults_are_32_multiples() -> None:
@@ -1297,11 +1322,13 @@ def test_render_h3_script_rejects_a_bad_aspect(tmp_path: Path) -> None:
         )
 
 
-def test_render_h3_script_ref2va_accepts_1_to_3_refs_only(
+def test_render_h3_script_ref2va_accepts_1_to_9_refs_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    refs = [_ref_image(tmp_path, f"r{i}.png") for i in range(4)]
-    with pytest.raises(ValueError, match="1-3"):
+    # The Ref2VA budget is 9 reference images (RTX-5090 validated multi-shot
+    # mode): 10 must be rejected, 1-9 accepted.
+    refs = [_ref_image(tmp_path, f"r{i}.png") for i in range(10)]
+    with pytest.raises(ValueError, match="1-9"):
         comfy.render_h3_script(
             "integrated_multimodal_description: x",
             refs,
@@ -1413,3 +1440,153 @@ def test_render_h3_script_fl2va_happy_path_uses_the_fl2va_workflow(
             last_frame_wired = True
             break
     assert last_frame_wired
+
+
+# ---------------------------------------------------------------------------
+# h3_native alignment lines (I2VA single-reference / Auto-FLF2V marks) and
+# the --upscale/--no-upscale decoupling (S2)
+# ---------------------------------------------------------------------------
+
+
+def _h3_workflow_prompt(workflow: dict[str, Any]) -> str:
+    """The prompt as submitted to ComfyUI (both H3 i2v nodes share it)."""
+    nodes = comfy.find_nodes_by_class(workflow, "MiniMaxH3ImageToVideo")
+    assert len(nodes) == 2
+    return workflow[nodes[0]]["inputs"]["prompt"]
+
+
+def test_render_clips_h3_native_i2va_prepends_the_alignment_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The h3_native I2VA route (single keyframe, no end image) prepends the
+    official single-reference anchor: ``<Picture 1> (from [Shot 1])`` fully
+    referenced at 0.00 s, then a blank line, then the H3-Context-IR script."""
+    monkeypatch.setattr(comfy.subprocess, "run", fake_ffmpeg_success)
+    project, manifest = _clips_project(tmp_path, name="i2va-align")
+    manifest.dialogue_engine = "h3_native"
+    client, state = make_comfy_mock(view_content=b"mp4-bytes")
+    comfy.render_clips(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+    )
+    prompt = _h3_workflow_prompt(state["workflows"][0])
+    assert prompt.startswith(
+        "For the target video, at 0.00 seconds into the target video, "
+        "<Picture 1> (from [Shot 1]) is fully referenced.\n\n"
+    )
+    assert "integrated_multimodal_description:" in prompt
+
+
+def test_render_clips_h3_native_fl2va_alignment_line_names_both_marks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Auto-FLF2V route (end image on disk) swaps the single-reference
+    anchor for the start/end second marks: Picture 1 at 0.00 s, Picture 2 at
+    the clip's duration mark (scene 1 plans 2.0 s -> ``2.00-second``)."""
+    monkeypatch.setattr(comfy.subprocess, "run", fake_ffmpeg_success)
+    project, manifest = _clips_project(
+        tmp_path, name="fl2va-align", end_image_path="01_images/scene_01_end.png"
+    )
+    (project / "01_images" / "scene_01_end.png").write_bytes(png_bytes())
+    manifest.dialogue_engine = "h3_native"
+    client, state = make_comfy_mock(view_content=b"mp4-bytes")
+    comfy.render_clips(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+    )
+    prompt = _h3_workflow_prompt(state["workflows"][0])
+    assert prompt.startswith(
+        "How the reference pictures align with the target video — "
+        "Picture 1 (from Shot 1) aligns with the 0.00-second mark of "
+        "the target video; Picture 2 (from Shot 1) aligns with the "
+        "2.00-second mark of the target video.\n\n"
+    )
+
+
+def test_render_clips_tts_mode_carries_no_alignment_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Backward compatibility: the tts engine never sees an alignment line —
+    the H3-Context-IR anchors exist only for h3_native multi-shot blocks."""
+    monkeypatch.setattr(comfy.subprocess, "run", fake_ffmpeg_success)
+    project, manifest = _clips_project(tmp_path, name="tts-noalign")
+    client, state = make_comfy_mock(view_content=b"mp4-bytes")
+    comfy.render_clips(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+    )
+    prompt = _h3_workflow_prompt(state["workflows"][0])
+    assert "fully referenced" not in prompt
+    assert "aligns with the" not in prompt
+    # The tts prompt is the plain visual direction + Audio guard clause.
+    assert prompt.startswith("Slow push-in on the face")
+
+
+def test_render_clips_upscale_decouples_latent_upscale_from_hq(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``--upscale/--no-upscale`` decouple the native latent upscale from
+    ``--hq``: the fast route with ``upscale=True`` keeps the turbo LoRA but
+    forces the 1.5x refine pass ON; ``--hq`` with ``upscale=False`` keeps the
+    full-quality 20-step route but forces the refine pass OFF (factor 1.0)."""
+    monkeypatch.setattr(comfy.subprocess, "run", fake_ffmpeg_success)
+    # Fast route + forced upscale: turbo ON, latent upscale ON, factor 1.5.
+    project, manifest = _clips_project(tmp_path, name="fast-up")
+    client, state = make_comfy_mock(view_content=b"mp4-bytes")
+    comfy.render_clips(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+        hq=False,
+        upscale=True,
+    )
+    workflow = state["workflows"][0]
+    turbo = comfy.find_nodes_by_title(workflow, "Boolean (Turbo mode)")
+    assert workflow[turbo[0]]["inputs"]["value"] is True
+    upscale = comfy.find_nodes_by_title(workflow, "Boolean (enable latent upscale)")
+    assert workflow[upscale[0]]["inputs"]["value"] is True
+    factor = comfy.find_nodes_by_title(workflow, "Float (upscale factor)")
+    assert workflow[factor[0]]["inputs"]["value"] == 1.5
+    # HQ + forced no-upscale: turbo OFF, latent upscale OFF, factor 1.0.
+    project2, manifest2 = _clips_project(tmp_path, name="hq-noup")
+    client2, state2 = make_comfy_mock(view_content=b"mp4-bytes")
+    comfy.render_clips(
+        project2,
+        manifest2,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client2,
+        scene=1,
+        hq=True,
+        upscale=False,
+    )
+    workflow2 = state2["workflows"][0]
+    turbo2 = comfy.find_nodes_by_title(workflow2, "Boolean (Turbo mode)")
+    assert workflow2[turbo2[0]]["inputs"]["value"] is False
+    upscale2 = comfy.find_nodes_by_title(workflow2, "Boolean (enable latent upscale)")
+    assert workflow2[upscale2[0]]["inputs"]["value"] is False
+    factor2 = comfy.find_nodes_by_title(workflow2, "Float (upscale factor)")
+    assert workflow2[factor2[0]]["inputs"]["value"] == 1.0
+
+
+def test_render_and_assemble_help_advertise_the_new_flags() -> None:
+    """The CLI surfaces the decoupled upscale and the clean-audio flag."""
+    from typer.testing import CliRunner
+
+    render_help = CliRunner().invoke(cli.app, ["render", "--help"])
+    assert render_help.exit_code == 0
+    assert "--upscale" in render_help.output
+    assert "--no-upscale" in render_help.output
+    assemble_help = CliRunner().invoke(cli.app, ["assemble", "--help"])
+    assert assemble_help.exit_code == 0
+    assert "--no-music" in assemble_help.output

@@ -824,3 +824,92 @@ def test_male_voice_with_a_low_anchor_stays_clean() -> None:
 
 def test_audio_field_rules_do_not_break_the_clean_baseline() -> None:
     assert lint_manifest(ProjectManifest.model_validate(make_manifest())) == []
+
+
+# ---------------------------------------------------------------------------
+# 9. h3_native multi-shot engine (S5): linter exemption + Director injection
+# ---------------------------------------------------------------------------
+
+
+def test_trailer_two_char_pacing_is_exempt_for_h3_native() -> None:
+    """A native multi-shot trailer conveys a confrontation as ONE multi-shot
+    block (2-3 beats whose every shot is a two-character exchange by design):
+    the tts 80/20 scene pacing simply does not apply to it."""
+    scenes = []
+    for i in range(1, 13):
+        refs = ["levi_ackerman", "zeke_yeager"] if i <= 5 else ["levi_ackerman"]
+        scenes.append(make_scene(scene_id=i, duration_sec=1.5, character_refs=refs))
+    data = make_manifest(
+        style_mode="trailer",
+        characters=["Levi Ackerman", "Zeke Yeager"],
+        character_profiles={
+            "levi_ackerman": "pale slim man, black undercut, stern red eyes",
+            "zeke_yeager": "blond soldier, athletic build",
+        },
+        scenes=scenes,
+    )
+    # 5/12 two-character scenes (41.7%) blow the tts 35% ceiling.
+    assert ("error", "too_many_two_char_scenes") in lint_codes(data)
+    native = ProjectManifest.model_validate({**data, "dialogue_engine": "h3_native"})
+    native_codes = [(issue.severity, issue.code) for issue in lint_manifest(native)]
+    assert ("error", "too_many_two_char_scenes") not in native_codes
+
+
+def _h3_native_manifest_dict() -> dict:
+    """A lint-clean 2-scene h3_native manifest (the multi-shot minimum)."""
+    return make_manifest(
+        dialogue_engine="h3_native",
+        target_duration_sec=16.0,
+        scenes=[
+            make_scene(scene_id=1, duration_sec=8.0, character_refs=["levi_ackerman"]),
+            make_scene(scene_id=2, duration_sec=8.0),
+        ],
+    )
+
+
+def test_director_h3_native_injects_multishot_rules_and_stamps_engine() -> None:
+    """``dialogue_engine="h3_native"`` appends H3_MULTISHOT_RULES to the system
+    prompt and stamps the engine onto the payload BEFORE validation — the LLM
+    never writes it, so even a wrong value in its reply is overridden."""
+    from studio.prompts import H3_MULTISHOT_RULES
+
+    data = _h3_native_manifest_dict()
+    data["dialogue_engine"] = "tts"  # the LLM's wrong guess: the stamp wins
+    client = _FakeOpenAIClient([json.dumps(data)])
+    manifest = director.generate_manifest(
+        "idea", settings=make_settings(), client=client, dialogue_engine="h3_native"
+    )
+    assert manifest.dialogue_engine == "h3_native"
+    assert len(client.chat.completions.calls) == 1
+    system_prompt = client.chat.completions.calls[0]["messages"][0]["content"]
+    assert system_prompt.endswith(H3_MULTISHOT_RULES)
+
+
+def test_director_tts_default_keeps_the_system_prompt_untouched() -> None:
+    """Backward compatibility: the default tts engine never sees the
+    multi-shot rules in its system prompt."""
+    from studio.prompts import H3_MULTISHOT_RULES
+
+    client = _FakeOpenAIClient([json.dumps(make_manifest())])
+    director.generate_manifest("idea", settings=make_settings(), client=client)
+    system_prompt = client.chat.completions.calls[0]["messages"][0]["content"]
+    assert H3_MULTISHOT_RULES not in system_prompt
+
+
+def test_director_h3_native_scene_count_rule_fires_in_correction_loop() -> None:
+    """The engine is stamped BEFORE validation, so a 1-scene h3_native reply
+    fails with the engine-specific scene-count error INSIDE the self-correction
+    loop (the LLM gets the exact message to fix), never after it."""
+    one_scene = _h3_native_manifest_dict()
+    one_scene["scenes"] = [dict(one_scene["scenes"][0], duration_sec=15.0)]
+    bad = json.dumps(one_scene)
+    good = json.dumps(_h3_native_manifest_dict())
+    client = _FakeOpenAIClient([bad, good])
+    manifest = director.generate_manifest(
+        "idea", settings=make_settings(), client=client, dialogue_engine="h3_native"
+    )
+    assert len(client.chat.completions.calls) == 2
+    correction = client.chat.completions.calls[1]["messages"][-1]["content"]
+    assert "requires at least 2 scenes, got 1" in correction
+    assert manifest.dialogue_engine == "h3_native"
+    assert len(manifest.scenes) == 2

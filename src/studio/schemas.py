@@ -42,6 +42,9 @@ _MAX_HOOK_WORDS = 8
 _MIN_HASHTAGS = 3
 _MAX_HASHTAGS = 6
 _MIN_SCENES = 4
+#: h3_native multi-shot blocks carry whole beats (up to 15 s each), so a
+#: native reel needs fewer cuts than a tts reel to tell the story.
+_H3_NATIVE_MIN_SCENES = 2
 _MIN_TOTAL_DURATION = 15.0
 _MAX_TOTAL_DURATION = 95.0
 _MAX_CHARACTER_REFS = 3
@@ -646,7 +649,10 @@ class ProjectManifest(BaseModel):
         default=True,
         description="Must stay true: the content is AI-generated and must be labeled.",
     )
-    scenes: list[Scene] = Field(min_length=_MIN_SCENES)
+    #: At least one scene is structurally valid; the engine-specific minimum
+    #: (4 for tts, 2 for h3_native) is enforced by ``_validate_scene_sequence``
+    #: so the error message can name the dialogue engine.
+    scenes: list[Scene] = Field(min_length=1)
 
     @field_validator("project_id")
     @classmethod
@@ -702,6 +708,16 @@ class ProjectManifest(BaseModel):
 
     @model_validator(mode="after")
     def _validate_scene_sequence(self) -> ProjectManifest:
+        min_scenes = (
+            _H3_NATIVE_MIN_SCENES
+            if self.dialogue_engine == "h3_native"
+            else _MIN_SCENES
+        )
+        if len(self.scenes) < min_scenes:
+            raise ValueError(
+                f"dialogue_engine='{self.dialogue_engine}' requires at least "
+                f"{min_scenes} scenes, got {len(self.scenes)}"
+            )
         scene_ids = [scene.scene_id for scene in self.scenes]
         expected = list(range(1, len(scene_ids) + 1))
         if scene_ids != expected:

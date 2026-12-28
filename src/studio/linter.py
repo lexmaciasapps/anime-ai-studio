@@ -473,7 +473,14 @@ def _lint_trailer_two_char_pacing(manifest: ProjectManifest) -> list[LintIssue]:
     ``style_mode == "trailer"`` reels with >= 12 scenes where the two-char
     ratio exceeds 35% (manifest-level issue: the defect is the reel, not a
     single scene).
+
+    h3_native trailers are EXEMPT: a native multi-shot trailer conveys a
+    confrontation as ONE multi-shot block (2-3 beats whose every shot is a
+    two-character exchange by design), so the tts 80/20 scene pacing simply
+    does not apply to it.
     """
+    if manifest.dialogue_engine == "h3_native":
+        return []
     if manifest.style_mode != "trailer" or len(manifest.scenes) < _TRAILER_PACING_MIN_SCENES:
         return []
     total = len(manifest.scenes)

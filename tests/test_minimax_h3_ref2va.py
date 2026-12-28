@@ -254,8 +254,9 @@ def test_ref2va_workflow_path_none_when_not_installed(
 
 
 def test_patch_ref2va_validates_the_reference_count() -> None:
-    for refs in ([], ["a.png", "b.png", "c.png", "d.png"]):
-        with pytest.raises(ValueError, match="between 1 and 3"):
+    # The Ref2VA budget is 9 reference images: 0 and 10 must be rejected.
+    for refs in ([], [f"r{i}.png" for i in range(10)]):
+        with pytest.raises(ValueError, match="between 1 and 9"):
             comfy.patch_minimax_h3_ref2va_workflow(
                 _ref2va_workflow(),
                 ref_images=refs,
@@ -360,6 +361,26 @@ def test_patch_ref2va_hq_disables_turbo_and_enables_the_latent_upscale() -> None
     assert patched[upscale[0]]["inputs"]["value"] is True
     factor = comfy.find_nodes_by_title(patched, "Float (upscale factor)")
     assert patched[factor[0]]["inputs"]["value"] == 1.5
+
+
+def test_patch_ref2va_upscale_decouples_latent_upscale_from_hq() -> None:
+    """``upscale=True`` forces the 1.5x refine pass ON even on the fast route
+    (turbo stays ON); ``upscale=False`` forces it OFF even on the full-quality
+    route (turbo stays OFF, factor flattened to 1.0)."""
+    fast_up = _patch_ref2va(hq=False, upscale=True)
+    turbo = comfy.find_nodes_by_title(fast_up, "Boolean (Turbo mode)")
+    assert fast_up[turbo[0]]["inputs"]["value"] is True
+    upscale = comfy.find_nodes_by_title(fast_up, "Boolean (enable latent upscale)")
+    assert fast_up[upscale[0]]["inputs"]["value"] is True
+    factor = comfy.find_nodes_by_title(fast_up, "Float (upscale factor)")
+    assert fast_up[factor[0]]["inputs"]["value"] == 1.5
+    hq_no = _patch_ref2va(hq=True, upscale=False)
+    turbo2 = comfy.find_nodes_by_title(hq_no, "Boolean (Turbo mode)")
+    assert hq_no[turbo2[0]]["inputs"]["value"] is False
+    upscale2 = comfy.find_nodes_by_title(hq_no, "Boolean (enable latent upscale)")
+    assert hq_no[upscale2[0]]["inputs"]["value"] is False
+    factor2 = comfy.find_nodes_by_title(hq_no, "Float (upscale factor)")
+    assert hq_no[factor2[0]]["inputs"]["value"] == 1.0
 
 
 def test_patch_ref2va_pins_sizes_to_32_multiples_and_prunes_the_selector() -> None:
@@ -513,9 +534,13 @@ def test_ref2va_prompt_never_duplicates_the_audio_clause() -> None:
 
 
 def test_ref2va_prompt_h3_native_uses_the_official_script_format() -> None:
-    """h3_native mode emits the official H3-Context-IR three-field script with
-    the <Picture N> continuity clauses kept inside integrated_multimodal_description,
-    the narration as an <d>[...] tag and non_diegetic_music: N/A."""
+    """h3_native Ref2VA emits the validated SIX-section script (the RTX-5090
+    ``test_gon_meruem_ref2va.txt`` shape): subject_definitions / summary /
+    retention_analysis / detailed_description / overall_soundscape /
+    non_diegetic_music, blank-line separated. The narration rides inside
+    detailed_description with the validated vocal syntax and the
+    ``<Picture N>`` slot kept; non_diegetic_music stays N/A (never ghost
+    music)."""
     scene = _scene(
         image_prompt="The soldier on cables rockets past Picture 1.",
         motion_prompt="",
@@ -525,9 +550,26 @@ def test_ref2va_prompt_h3_native_uses_the_official_script_format() -> None:
     prompt = comfy._ref2va_clip_prompt(
         scene, ["levi"], dialogue_engine="h3_native", language="en"
     )
-    assert prompt.startswith("integrated_multimodal_description: ")
+    # The six official sections, in order, blank-line separated.
+    sections = prompt.split("\n\n")
+    assert len(sections) == 6
+    assert sections[0].startswith("subject_definitions: ")
+    assert sections[1].startswith("summary: ")
+    assert sections[2].startswith("retention_analysis: ")
+    assert sections[3].startswith("detailed_description: ")
+    assert sections[4].startswith("overall_soundscape: ")
+    assert sections[5].startswith("non_diegetic_music: ")
+    # The <Picture 1> slot, the mechanical <Subject N> definition and the
+    # fully_preserved retention contract ride in the script; the validated
+    # vocal syntax puts the voice BEFORE the <d> tag (the tag triggers H3's
+    # joint lip-sync audio pass).
     assert "<Picture 1>" in prompt
-    assert "(S1) <d>[English] I will not fall.</d>" in prompt
+    assert "<Subject 1> is the character from <Picture 1>." in prompt
+    assert "fully_preserved" in prompt
+    assert (
+        "speaking in the reel's narrator voice (S1), says: "
+        "<d>[English] I will not fall.</d>." in prompt
+    )
     assert "overall_soundscape: high-pressure gas burst, blade slashes" in prompt
     assert "non_diegetic_music: N/A" in prompt
     assert "no spoken dialogue" not in prompt
@@ -765,7 +807,7 @@ def test_render_clips_ref2va_body_sheet_rides_extra_slot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A headless body sheet on disk rides the LAST <Picture N> slot (under
-    the 3-portrait budget): the prompt copies its wardrobe/materials/silhouette
+    the 9-reference budget): the prompt copies its wardrobe/materials/silhouette
     and forbids its head — the cast portraits keep owning the faces."""
     project, manifest = _cast_project(tmp_path, "body1", refs=("levi", "beast"))
     (project / "00_refs" / "levi_body.png").write_bytes(png_bytes())
@@ -787,11 +829,12 @@ def test_render_clips_ref2va_body_sheet_rides_extra_slot(
     assert "never use the sheet's head or face" in sent
 
 
-def test_render_clips_ref2va_body_sheet_skipped_for_three_portraits(
+def test_render_clips_ref2va_body_sheet_rides_with_three_portraits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Three portraits fill the reference budget: the body sheet does NOT
-    ride along (no extra upload, no headless clause in the prompt)."""
+    """The 9-reference Ref2VA budget (was 3): even the maximum schema cast of
+    three portraits leaves room for the headless body sheet, so it rides the
+    LAST <Picture N> slot instead of being dropped."""
     project, manifest = _cast_project(
         tmp_path, "body3", refs=("levi", "beast", "zeke")
     )
@@ -807,9 +850,11 @@ def test_render_clips_ref2va_body_sheet_skipped_for_three_portraits(
         video_backend="minimax_h3_ref2va",
     )
     assert results[0].status == "rendered"
-    assert state["uploads"] == 3  # three portraits, no body sheet
+    assert state["uploads"] == 4  # three portraits + the body sheet
     sent = json.dumps(state["workflows"][0])
-    assert "HEADLESS" not in sent
+    assert "HEADLESS full-body costume sheet" in sent
+    assert "<Picture 4>" in sent
+    assert "never use the sheet's head or face" in sent
 
 
 def test_render_clips_wan_backend_ignores_both_h3_routes(

@@ -356,3 +356,48 @@ def test_h3_script_defaults_empty_and_roundtrips_verbatim() -> None:
         json.loads(json.dumps(make_manifest(scenes=scenes)))
     )
     assert reloaded.scenes[0].h3_script == script
+
+
+# ---------------------------------------------------------------------------
+# Engine-specific scene-count floor (S4): >= 2 for h3_native multi-shot
+# blocks, >= 4 for tts snap-cuts; the scenes list itself accepts >= 1.
+# ---------------------------------------------------------------------------
+
+
+def test_h3_native_two_scene_manifest_accepted() -> None:
+    """An h3_native reel is TWO multi-shot blocks (never tts-style 1.5-2.8s
+    cuts): the 4-scene tts floor no longer applies to it."""
+    scenes = [
+        make_scene(scene_id=1, duration_sec=8.0),
+        make_scene(scene_id=2, duration_sec=8.0),
+    ]
+    manifest = ProjectManifest.model_validate(
+        make_manifest(dialogue_engine="h3_native", target_duration_sec=16.0, scenes=scenes)
+    )
+    assert manifest.dialogue_engine == "h3_native"
+    assert len(manifest.scenes) == 2
+
+
+def test_h3_native_single_scene_rejected_with_engine_message() -> None:
+    """One scene cannot carry a multi-shot confrontation: the engine-specific
+    error names the engine and the count the self-correction loop can act on."""
+    scenes = [make_scene(scene_id=1, duration_sec=15.0)]
+    with pytest.raises(
+        ValidationError,
+        match=r"dialogue_engine='h3_native' requires at least 2 scenes, got 1",
+    ):
+        ProjectManifest.model_validate(make_manifest(dialogue_engine="h3_native", scenes=scenes))
+
+
+def test_tts_manifest_still_requires_four_scenes() -> None:
+    """Backward compatibility: the tts route keeps its historical 4-scene
+    floor with the same engine-specific message shape."""
+    scenes = [
+        make_scene(scene_id=1, duration_sec=5.0),
+        make_scene(scene_id=2, duration_sec=5.0),
+        make_scene(scene_id=3, duration_sec=5.0),
+    ]
+    with pytest.raises(
+        ValidationError, match=r"dialogue_engine='tts' requires at least 4 scenes, got 3"
+    ):
+        ProjectManifest.model_validate(make_manifest(scenes=scenes))

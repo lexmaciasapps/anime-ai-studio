@@ -15,6 +15,7 @@ from studio.config import Settings, get_settings
 from studio.linter import lint_manifest
 from studio.prompts import (
     DIRECTOR_SYSTEM_PROMPT,
+    H3_MULTISHOT_RULES,
     TRAILER_STYLE_RULES,
     V2V_AURA_EYE_RULES,
 )
@@ -259,6 +260,7 @@ def generate_manifest(
     tiktok_frame: bool = False,
     color_atmosphere: str = "",
     style_bible: str | None = None,
+    dialogue_engine: str = "tts",
 ) -> ProjectManifest:
     """Generate a validated :class:`ProjectManifest` from a raw idea.
 
@@ -287,6 +289,12 @@ def generate_manifest(
     prompt and the bible that produced the reel is stamped onto the manifest.
     An unknown name fails fast with :class:`DirectorError` — never a silent
     fallback to no bible.
+
+    ``dialogue_engine`` ("tts" or "h3_native") selects the audio pipeline:
+    h3_native appends the MiniMax H3 multi-shot rules to the system prompt
+    and stamps the engine onto the manifest BEFORE validation, so the
+    engine-specific scene-count rule (2-3 native multi-shot beats, never
+    tts-style 1.5-2.8 s cuts) fires inside the self-correction loop.
     """
     try:
         # Fail fast on an unknown bible name/path: the prompt builders load
@@ -301,6 +309,8 @@ def generate_manifest(
     system_prompt = DIRECTOR_SYSTEM_PROMPT
     if style_mode == "trailer":
         system_prompt = system_prompt + "\n" + TRAILER_STYLE_RULES
+    if dialogue_engine == "h3_native":
+        system_prompt = system_prompt + "\n" + H3_MULTISHOT_RULES
     messages: list[dict[str, str]] = [
         {"role": "system", "content": system_prompt},
         {
@@ -328,7 +338,15 @@ def generate_manifest(
         )
         raw = response.choices[0].message.content or ""
         try:
-            manifest = ProjectManifest.model_validate(json.loads(_extract_json(raw)))
+            payload = json.loads(_extract_json(raw))
+            if isinstance(payload, dict):
+                # Mechanical stamp: dialogue_engine is a pipeline setting, not
+                # something the LLM writes. Stamping it BEFORE validation lets
+                # the engine-specific scene-count rule (2-3 native multi-shot
+                # beats for h3_native, >= 4 for tts) fire inside the
+                # self-correction loop instead of after it.
+                payload["dialogue_engine"] = dialogue_engine
+            manifest = ProjectManifest.model_validate(payload)
         except (json.JSONDecodeError, ValidationError) as exc:
             last_error = str(exc)
             messages.append({"role": "assistant", "content": raw})

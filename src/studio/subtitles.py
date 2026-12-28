@@ -8,10 +8,20 @@ whisper pass only to detect the real speech window and spread the subtitle
 text inside it. Scene offsets reuse the shared effective-duration rule from
 :mod:`studio.assemble`, so the subtitles stay frame-accurate against the
 assembled video.
+
+``dialogue_engine="h3_native"`` projects have no TTS narration wav: the H3
+clip's OWN audio track is the sound design (dialogue + foley + ambience).
+Whisper therefore runs on the native track instead — the foley extraction
+already on disk when present, otherwise the clip's audio demuxed to a temp
+mono 16 kHz wav — so the karaoke/cinema windows follow what the model
+actually spoke. Fully-silent native blocks get no subtitles at all.
 """
 
 from __future__ import annotations
 
+import os
+import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -115,12 +125,18 @@ def render_subtitles(
 
     ``style`` overrides ``manifest.subtitle_style``: ``"karaoke"`` (the
     default — word-level whisper highlight), ``"cinema"`` (one static line
-    per scene, NO whisper pass, no karaoke, no hook) or ``"none"`` (delete a
-    stale captions.ass and write nothing). Whisper runs on the configured
-    device with int8 quantization; scenes without narration contribute no
-    dialogue but still advance the timeline offset by their effective
-    duration PLUS any black lead, so the offsets stay frame-accurate against
-    the assembled video.
+    per scene, NO karaoke, no hook) or ``"none"`` (delete a stale captions.ass
+    and write nothing). Whisper runs on the configured device with int8
+    quantization; scenes without narration contribute no dialogue but still
+    advance the timeline offset by their effective duration PLUS any black
+    lead, so the offsets stay frame-accurate against the assembled video.
+
+    ``dialogue_engine="h3_native"`` projects whisper the clip's NATIVE audio
+    track (the foley extraction on disk, or the clip's audio demuxed to a temp
+    mono 16 kHz wav) instead of a TTS narration: the karaoke/cinema windows
+    follow the real speech H3 generated, and fully-silent native blocks get
+    no subtitles. The cinema style only loads the whisper model when a native
+    block exists — tts-only manifests keep the never-load-whisper contract.
     """
     settings = settings or get_settings()
     manifest = load_manifest(project_dir)
@@ -139,15 +155,47 @@ def render_subtitles(
     events: list[str] = []
     if chosen == "cinema":
         # Static cinema subtitles: one line per scene spanning its content
-        # window (black lead excluded); the whisper model is never loaded.
+        # window (black lead excluded). h3_native blocks whisper their native
+        # audio track first, so the line follows the real speech window and
+        # fully-silent blocks get none; the whisper model is loaded lazily and
+        # ONLY when a native block exists (tts-only manifests never load it).
+        native_model: WhisperModel | None = None
         offset = 0.0
         for scene, item in zip(manifest.scenes, plan, strict=True):
             text = (scene.subtitle_text or scene.narration_text).strip()
             content_start = offset + item.black_lead_sec
-            if text:
+            content_end = content_start + item.eff_dur
+            start, end = content_start, content_end
+            silent = False
+            if item.native_av:
+                resolved = _resolve_native_audio(project_dir, scene, item.clip)
+                if resolved is not None:
+                    wav, temporary = resolved
+                    try:
+                        if native_model is None:
+                            native_model = WhisperModel(
+                                settings.whisper_model,
+                                device=settings.whisper_device,
+                                compute_type="int8",
+                            )
+                        words = _transcribe_words(native_model, wav, manifest.language)
+                    finally:
+                        if temporary:
+                            wav.unlink(missing_ok=True)
+                    if words:
+                        start = max(content_start, content_start + words[0][0])
+                        end = min(content_end, content_start + words[-1][1])
+                        if end - start < MIN_SUBTITLE_SPAN:
+                            end = min(content_end, start + MIN_SUBTITLE_SPAN)
+                    else:
+                        # Fully-silent native block: no subtitles (S3).
+                        silent = True
+                # resolved is None: the clip carries no audio track — fail
+                # soft to the whole-content-window line (pre-native behavior).
+            if text and not silent:
                 events.append(
-                    f"Dialogue: 0,{_fmt_time(content_start)},"
-                    f"{_fmt_time(content_start + item.eff_dur)},Captions,,0,0,0,,"
+                    f"Dialogue: 0,{_fmt_time(start)},"
+                    f"{_fmt_time(end)},Captions,,0,0,0,,"
                     f"{text}"
                 )
             offset += item.eff_dur + item.black_lead_sec
@@ -180,6 +228,26 @@ def render_subtitles(
                     words, content_start, scene_end=content_start + item.eff_dur
                 )
             )
+        elif item.native_av:
+            # h3_native: whisper the clip's NATIVE audio (S3) — the foley
+            # extraction on disk when present, otherwise the clip's audio
+            # demuxed to a temp mono 16 kHz wav. Fully-silent blocks (or a
+            # clip with no audio track at all) get no subtitles.
+            resolved = _resolve_native_audio(project_dir, scene, item.clip)
+            if resolved is not None:
+                wav, temporary = resolved
+                try:
+                    words = _native_scene_words(
+                        model, scene, wav, manifest.language, eff_dur=item.eff_dur
+                    )
+                finally:
+                    if temporary:
+                        wav.unlink(missing_ok=True)
+                events.extend(
+                    _scene_events(
+                        words, content_start, scene_end=content_start + item.eff_dur
+                    )
+                )
         offset += item.eff_dur + item.black_lead_sec
     captions.parent.mkdir(parents=True, exist_ok=True)
     captions.write_text(
@@ -217,6 +285,79 @@ def _transcribe_words(model: WhisperModel, wav: Path, language: str) -> list[tup
             text = word.word.strip()
             if text:
                 words.append((float(word.start), float(word.end), text))
+    return words
+
+
+def _resolve_native_audio(
+    project_dir: Path, scene: Scene, clip: Path
+) -> tuple[Path, bool] | None:
+    """Resolve the audio source for an h3_native scene block (S3).
+
+    Priority: the foley track already on disk (the native audio H3 rendered
+    with the clip, demuxed at render time — ``scene.foley_path``) -> the
+    clip's own audio track demuxed to a TEMP mono 16 kHz wav for whisper.
+    Returns ``(path, is_temporary)`` or ``None`` when the clip carries no
+    decodable audio track at all (fail-soft: the caller skips the block's
+    subtitles instead of crashing). The temporary wav MUST be unlinked by
+    the caller once transcribed.
+    """
+    if scene.foley_path is not None:
+        foley = project_dir / scene.foley_path
+        if foley.is_file():
+            return foley, False
+    fd, name = tempfile.mkstemp(prefix="studio_native_audio_", suffix=".wav")
+    os.close(fd)
+    tmp = Path(name)
+    result = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            str(clip),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            str(WHISPER_SAMPLE_RATE),
+            str(tmp),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0 or not tmp.is_file():
+        tmp.unlink(missing_ok=True)
+        return None
+    return tmp, True
+
+
+def _native_scene_words(
+    model: WhisperModel,
+    scene: Scene,
+    wav: Path,
+    language: str,
+    eff_dur: float | None = None,
+) -> list[tuple[float, float, str]]:
+    """Karaoke words for an h3_native scene over its REAL audio track (S3).
+
+    Whisper transcribes the native H3 audio — the ground truth of what the
+    clip actually speaks. Scenes carrying an explicit ``subtitle_text`` keep
+    whisper ONLY to detect the real speech window and spread the subtitle
+    text inside it (same contract as the tts path, minus the silent-window
+    fallback). A block with no detected speech is fully silent: it gets no
+    subtitles at all.
+    """
+    words = _transcribe_words(model, wav, language)
+    if scene.subtitle_text and scene.subtitle_text.strip():
+        if not words:
+            return []
+        start, end = words[0][0], words[-1][1]
+        if end - start < MIN_SUBTITLE_SPAN:
+            tokens = scene.subtitle_text.split()
+            start, end = _expand_subtitle_window(start, end, len(tokens), eff_dur)
+        return _distributed_words(scene.subtitle_text, start, end)
     return words
 
 

@@ -236,6 +236,7 @@ def render_final(
     tiktok_frame: bool | None = None,
     burn_subtitles: bool = True,
     music_volume: float | None = None,
+    no_music: bool = False,
 ) -> ProjectManifest:
     """Assemble the draft reel and record ``final_video_path`` in the manifest.
 
@@ -245,6 +246,11 @@ def render_final(
     FFmpeg-synthesized bed (55 Hz sub-bass drone + filtered rain) is generated
     instead so the reel is never silent. ``fast_nvenc`` trades the default
     libx264 HQ encode for h264_nvenc (libx264 fallback on failure).
+
+    ``no_music=True`` (CLI ``assemble --no-music``) skips the music branch
+    entirely — no bed, no drone fallback: the reel assembles with its audio
+    tracks only (clean-audio S4). h3_native reels with no bed resolved take
+    the same clean path automatically: the native H3 audio IS the mix.
 
     Bloque 6: the output resolution follows ``manifest.aspect_ratio``;
     ``cinema_grade=False`` skips the 35mm grade; scenes with a foley track on
@@ -275,15 +281,31 @@ def render_final(
     plan = plan_scenes(manifest, project_dir)
     total = sum(item.eff_dur + item.black_lead_sec for item in plan)
     width, height = _video_size(manifest, tiktok_frame=tiktok)
-    music_bed = _resolve_music(settings, music, project_dir, manifest)
-    if music_bed is None:
-        warnings.warn(
-            "no music bed available (no --music, manifest.music_path unset or "
-            "missing, no assets/music track) — synthesizing the FFmpeg "
-            "drone/rain fallback bed instead.",
-            UserWarning,
-            stacklevel=2,
-        )
+    if no_music:
+        music_bed = None
+    else:
+        music_bed = _resolve_music(settings, music, project_dir, manifest)
+        if music_bed is None:
+            native_mode = any(item.native_av for item in plan)
+            if native_mode:
+                # Clean-audio S4: an h3_native reel with no bed resolved never
+                # synthesizes the drone fallback — the native audio IS the mix.
+                warnings.warn(
+                    "no music bed available (no --music, manifest.music_path "
+                    "unset or missing, no assets/music track) — the h3_native "
+                    "reel assembles with its native audio track only (no "
+                    "drone/rain fallback bed).",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            else:
+                warnings.warn(
+                    "no music bed available (no --music, manifest.music_path unset or "
+                    "missing, no assets/music track) — synthesizing the FFmpeg "
+                    "drone/rain fallback bed instead.",
+                    UserWarning,
+                    stacklevel=2,
+                )
     if music_volume is None and manifest.style_mode == "trailer":
         # Trailer style: the score sits UNDER the voice and the mixed H3
         # dialogue, never over them.
@@ -310,6 +332,7 @@ def render_final(
         # disk is NEVER burned, whatever the caller's burn_subtitles flag.
         burn_subtitles=burn_subtitles and manifest.subtitle_style != "none",
         music_volume=music_volume,
+        no_music=no_music,
     )
     output = project_dir / OUTPUT_SUBDIR / DRAFT_FILENAME
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -446,6 +469,40 @@ def _probe_duration(path: Path) -> float:
         raise RuntimeError(msg) from exc
 
 
+def _has_audio_stream(path: Path) -> bool:
+    """True when ``path`` carries at least one decodable audio stream.
+
+    h3_native clips are SUPPOSED to carry the native stereo track H3 renders
+    with the video, but a corrupt/failed demux can leave a silent mp4: the
+    assembly probes first and substitutes silence (with a warning) instead of
+    letting ffmpeg abort on a missing ``[idx:a]`` stream mid-filtergraph.
+    """
+    result = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "stream=codec_type",
+            "-of",
+            "json",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        return False
+    try:
+        streams = json.loads(result.stdout).get("streams", [])
+    except (json.JSONDecodeError, AttributeError):
+        return False
+    return bool(streams)
+
+
 def _audio_duration(path: Path) -> float:
     return float(sf.info(str(path)).duration)
 
@@ -498,6 +555,7 @@ def _build_graph(
     tiktok_frame: bool = False,
     burn_subtitles: bool = True,
     music_volume: float | None = None,
+    no_music: bool = False,
 ) -> tuple[list[str], str, str]:
     """Build the ffmpeg input list, the filter_complex graph and the video output label (S7).
 
@@ -518,6 +576,13 @@ def _build_graph(
     canvas — zero crop, zero distortion) and pads it onto the full
     ``width``x``height`` canvas AFTER the grade, so the bars stay pure
     black; it takes precedence over ``letterbox``.
+
+    Clean-audio assembly (S4): ``no_music=True`` — or an h3_native reel with
+    no bed resolved — skips the music branch entirely (no real bed, no
+    drone/rain fallback): the concatenated audio goes straight to
+    ``loudnorm``. Native reels WITH a real bed duck the score under the
+    native track with one gentle sidechain stage instead of the hard tts
+    duck chain.
     """
     inputs: list[str] = []
     filters: list[str] = []
@@ -594,7 +659,25 @@ def _build_graph(
                 f"fade=t=in:st={item.black_lead_sec:.3f}:d={item.fade_in_sec:.3f}"
             )
         filters.append(f"[{v_idx}:v]{','.join(vchain)}[v{index}]")
-        if item.native_av:
+        if item.native_av and not _has_audio_stream(item.clip):
+            # A native clip WITHOUT an audio stream (corrupt render / failed
+            # demux) would abort the whole filtergraph on the missing
+            # [idx:a] pad: warn and substitute stereo silence for the full
+            # scene window instead (the rest of the reel still assembles).
+            warnings.warn(
+                f"scene {index}: the h3_native clip has no audio stream "
+                f"({item.clip.name}); substituting silence for this scene "
+                "(re-render the clip: studio render --stage clips --scene "
+                f"{index} --force)",
+                UserWarning,
+                stacklevel=2,
+            )
+            filters.append(
+                f"anullsrc=r={AUDIO_SAMPLE_RATE}:cl=stereo,"
+                f"atrim=duration={item.eff_dur + item.black_lead_sec:.3f},"
+                f"aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=stereo[a{index}]"
+            )
+        elif item.native_av:
             # H3 native A/V: the clip's OWN audio stream is the scene sound
             # (dialogue + foley + ambience), kept in stereo end to end. No
             # separate input is added — the clip input [v_idx] carries it.
@@ -664,18 +747,32 @@ def _build_graph(
             black_windows.append((cum, cum + item.black_lead_sec))
         cum += item.eff_dur + item.black_lead_sec
     native_av_mode = any(item.native_av for item in plan)
-    idx = _append_music_branch(
-        inputs, filters, idx, total, music,
-        black_windows=black_windows, music_volume=music_volume,
-    )
-    if native_av_mode:
-        # H3 native A/V mode: the clip's own audio track IS the sound design
-        # (dialogue + foley + ambience), so there is no separate foley layer,
-        # no synthetic SFX and no duck stage — ducking a native track would
-        # crush the very dialogue it is meant to protect. The score simply
-        # rides under the mixed native audio at ``music_volume`` and loudnorm
-        # balances the whole mix.
-        filters.append("[ca][msc]amix=inputs=2:duration=first:normalize=0[mixed]")
+    # Clean-audio assembly (S4): no bed requested (--no-music), or an h3_native
+    # reel with no bed resolved — the native audio IS the mix, so the drone/rain
+    # fallback would only mask it. [ca] goes straight to loudnorm instead.
+    clean_audio = no_music or (native_av_mode and music is None)
+    if not clean_audio:
+        idx = _append_music_branch(
+            inputs, filters, idx, total, music,
+            black_windows=black_windows, music_volume=music_volume,
+        )
+    if clean_audio:
+        filters.append("[ca]loudnorm=I=-14:TP=-1.5:LRA=11[mixout]")
+    elif native_av_mode:
+        # H3 native A/V mode WITH a real music bed: the native track is the
+        # mix's lead (unity gain, never ducked or muted — it IS the dialogue
+        # H3 rendered), and the score gets ONE gentle sidechain stage under
+        # it (threshold 0.06, ratio 3.5): soft ducking that keeps the bed
+        # breathing without crushing the dialogue it is meant to protect.
+        filters.append("[ca]asplit=2[ca_sc][ca_mix]")
+        filters.append(
+            "[msc][ca_sc]sidechaincompress="
+            "threshold=0.06:ratio=3.5:attack=15:release=280[msc_ducked]"
+        )
+        filters.append(
+            "[ca_mix][msc_ducked]amix=inputs=2:duration=first:normalize=0[mixed]"
+        )
+        filters.append("[mixed]loudnorm=I=-14:TP=-1.5:LRA=11[mixout]")
     else:
         # Cinema v6: soft vocal-band carve on the music bed — the score keeps
         # its body while the narration sits in a clean pocket at 2.8 kHz.
@@ -745,7 +842,7 @@ def _build_graph(
         filters.append(
             f"{mixed}amix=inputs={len(mix_labels)}:duration=first:normalize=0[mixed]"
         )
-    filters.append("[mixed]loudnorm=I=-14:TP=-1.5:LRA=11[mixout]")
+        filters.append("[mixed]loudnorm=I=-14:TP=-1.5:LRA=11[mixout]")
     video_out = "[cv]"
     # Cinematic look, before the subtitle burn so grain and vignette never
     # touch the text. A preset REPLACES the Bloque 6 grade (never stacks: two

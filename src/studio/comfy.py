@@ -108,6 +108,13 @@ H3_HEIGHT = 864
 #: past the Wan 2.2 single-pass cap. The Wan routes keep the 6.0 s default.
 H3_MAX_CLIP_SEC = 15.0
 
+#: MiniMax H3 Ref2VA reference budget (validated on RTX 5090): up to 9
+#: uploaded references ride the ``ref_image_0..8`` slots — the cast portraits
+#: first, then the optional headless body sheet and the optional environment
+#: anchor plate. Both Ref2VA patchers, ``render_h3_script`` and
+#: ``_ref2va_scene_refs`` honor this cap.
+REF2VA_MAX_REFS = 9
+
 #: Bloque 7: Wan VACE v2v clip sizes. 9:16 stays 544x960 (fast) / 720x1280
 #: (HQ); 16:9 transposes the pair (960x544 / 1280x720).
 VACE_WIDTH = 544
@@ -1025,6 +1032,7 @@ def patch_minimax_h3_workflow(
     seed: int,
     hq: bool = False,
     end_image: str | None = None,
+    upscale: bool | None = None,
 ) -> dict[str, Any]:
     """Patch the MiniMax H3 FL2VA workflow for one uploaded keyframe clip.
 
@@ -1034,16 +1042,18 @@ def patch_minimax_h3_workflow(
     refine upscale math; this patcher BYPASSES it: the base pass takes literal
     width/height ints (normalized to multiples of 32 — H3 crashes on any
     other size), and the refine math chain is pinned to the same base size.
-    ``hq`` drives the cascade's native latent upscale: HQ switches it ON at
-    factor 1.5 (~704x1280 refine pass), the fast route keeps it OFF (factor
-    flattened to 1.0, refine runs at base size); the now-orphaned
-    selector/helper nodes are pruned.
+    ``hq`` drives the cascade's turbo master switch (fast route = 8-step
+    turbo LoRA, HQ route = 20 steps without the LoRA, mirrors the Wan
+    ``--hq`` contract). ``upscale`` DECOUPLES the cascade's native latent
+    upscale from ``hq``: ``None`` follows ``hq`` (HQ switches it ON at
+    factor 1.5 — ~704x1280 refine pass; the fast route keeps it OFF,
+    factor flattened to 1.0, refine at base size); ``True``/``False`` force
+    the upscale independently; the now-orphaned selector/helper nodes are
+    pruned.
 
     ``duration_sec`` pins the "Float (duration)" primitive (the workflow math
-    derives the frame count from it), ``seed`` pins the ``RandomNoise`` seed,
-    and ``hq`` flips the "Boolean (Turbo mode)" master switch: fast route =
-    8-step turbo LoRA, HQ route = 20 steps without the LoRA (mirrors the Wan
-    ``--hq`` contract).
+    derives the frame count from it) and ``seed`` pins the ``RandomNoise``
+    seed.
 
     ``end_image`` enables Auto-FLF2V: the single ``LoadImage`` is cloned and
     the clone's output is wired as ``last_frame`` on BOTH i2v nodes, so the
@@ -1080,15 +1090,17 @@ def patch_minimax_h3_workflow(
             math_id = _link_target(patched[node_id]["inputs"].get(key))
             if math_id is not None and math_id in patched:
                 patched[math_id]["inputs"]["values.a"] = int(size)
-    # Two-pass cascade control: the HQ route switches the workflow's NATIVE
-    # latent upscale ON (factor 1.5 -> ~704x1280 refine pass); the fast route
-    # keeps it OFF (factor flattened to 1.0, refine runs at base size).
+    # Two-pass cascade control: an explicit ``upscale`` DECOUPLES the NATIVE
+    # latent upscale from the HQ route (None follows hq: HQ switches it ON at
+    # factor 1.5 -> ~704x1280 refine pass; the fast route keeps it OFF with
+    # the factor flattened to 1.0, refine at base size).
+    enable_upscale = bool(hq) if upscale is None else bool(upscale)
     factor_ids = find_nodes_by_title(patched, "Float (upscale factor)")
     if len(factor_ids) == 1:
-        patched[factor_ids[0]]["inputs"]["value"] = 1.5 if hq else 1.0
+        patched[factor_ids[0]]["inputs"]["value"] = 1.5 if enable_upscale else 1.0
     upscale_ids = find_nodes_by_title(patched, "Boolean (enable latent upscale)")
     if len(upscale_ids) == 1:
-        patched[upscale_ids[0]]["inputs"]["value"] = bool(hq)
+        patched[upscale_ids[0]]["inputs"]["value"] = enable_upscale
 
     duration_ids = find_nodes_by_title(patched, "Float (duration)")
     if len(duration_ids) != 1:
@@ -1133,23 +1145,25 @@ def patch_minimax_h3_ref2va_workflow(
     duration_sec: float,
     seed: int,
     hq: bool = False,
+    upscale: bool | None = None,
 ) -> dict[str, Any]:
-    """Patch the MiniMax H3 Ref2VA workflow for 1-3 uploaded reference portraits.
+    """Patch the MiniMax H3 Ref2VA workflow for 1-9 uploaded references.
 
     Ref2VA is the FL2VA sibling that casts DIRECTLY from reference images:
-    the ``MiniMaxH3ReferenceToVideo`` node takes ``ref_image_0/1/2`` (the
-    ``<Picture 1/2/3>`` slots the prompt references), so multi-character
+    the ``MiniMaxH3ReferenceToVideo`` node takes ``ref_image_0..8`` (the
+    ``<Picture 1..9>`` slots the prompt references), so multi-character
     combat scenes animate the ``00_refs/*_real.png`` cast portraits with no
     keyframe and no Qwen Edit face-fusion. The mp4 again carries the NATIVE
     stereo audio track H3 generates with the video.
 
     Wiring (mirrors :func:`patch_minimax_h3_workflow`'s contract):
 
-    - ``ref_images`` (1-3 server-side upload names): the first references
-      reuse the workflow's existing ``LoadImage`` nodes; each additional one
-      clones a ``LoadImage`` with a fresh id. Stale ``ref_images.*`` keys from
-      the validated JSON are cleaned first, so the wired slots always match
-      the reference count exactly.
+    - ``ref_images`` (1-9 server-side upload names, capped at
+      :data:`REF2VA_MAX_REFS`): the first references reuse the workflow's
+      existing ``LoadImage`` nodes; each additional one clones a
+      ``LoadImage`` with a fresh id. Stale ``ref_images.*`` keys from the
+      validated JSON are cleaned first, so the wired slots always match the
+      reference count exactly.
     - ``prompt`` lands on the ``PrimitiveStringMultiline`` the i2v node's
       ``prompt`` link points at (``inputs["value"]``).
     - ``width``/``height`` BYPASS the ``ResolutionSelector``: the base pass
@@ -1161,14 +1175,16 @@ def patch_minimax_h3_ref2va_workflow(
     - ``duration_sec`` pins the "Float (Duration)" primitive (capital D,
       unlike FL2VA's lowercase "Float (duration)"); ``seed`` pins the
       ``RandomNoise`` seed.
-    - ``hq`` drives the same three-way cascade control as FL2VA: fast route =
-      "Boolean (Turbo mode)" ON (4-step turbo LoRA), latent upscale OFF,
-      factor 1.0; HQ route = turbo OFF (full 20-step base), latent upscale ON
-      at factor 1.5.
+    - ``hq`` drives the turbo master switch: fast route = "Boolean (Turbo
+      mode)" ON (4-step turbo LoRA); HQ route = turbo OFF (full 20-step
+      base). ``upscale`` DECOUPLES the latent upscale from ``hq``: ``None``
+      follows ``hq`` (HQ = latent upscale ON at factor 1.5, fast route OFF
+      at factor 1.0); ``True``/``False`` force it independently.
     """
-    if not 1 <= len(ref_images) <= 3:
+    if not 1 <= len(ref_images) <= REF2VA_MAX_REFS:
         raise ValueError(
-            f"Ref2VA needs between 1 and 3 reference images, got {len(ref_images)}"
+            f"Ref2VA needs between 1 and {REF2VA_MAX_REFS} reference images, "
+            f"got {len(ref_images)}"
         )
     patched = copy.deepcopy(workflow)
     r2v_id = _require_single(patched, "MiniMaxH3ReferenceToVideo")
@@ -1200,13 +1216,15 @@ def patch_minimax_h3_ref2va_workflow(
             if math_id is not None and math_id in patched:
                 patched[math_id]["inputs"]["values.a"] = int(size)
 
-    # Two-pass cascade control (same contract as the FL2VA patcher).
+    # Two-pass cascade control (same contract as the FL2VA patcher): an
+    # explicit ``upscale`` DECOUPLES the latent upscale from the HQ route.
+    enable_upscale = bool(hq) if upscale is None else bool(upscale)
     factor_ids = find_nodes_by_title(patched, "Float (upscale factor)")
     if len(factor_ids) == 1:
-        patched[factor_ids[0]]["inputs"]["value"] = 1.5 if hq else 1.0
+        patched[factor_ids[0]]["inputs"]["value"] = 1.5 if enable_upscale else 1.0
     upscale_ids = find_nodes_by_title(patched, "Boolean (enable latent upscale)")
     if len(upscale_ids) == 1:
-        patched[upscale_ids[0]]["inputs"]["value"] = bool(hq)
+        patched[upscale_ids[0]]["inputs"]["value"] = enable_upscale
 
     duration_ids = find_nodes_by_title(patched, "Float (Duration)")
     if len(duration_ids) != 1:
@@ -4299,28 +4317,72 @@ def format_h3_official_prompt(
     return "\n".join(lines)
 
 
+def format_h3_ref2va_prompt(
+    subject_definitions: str,
+    summary: str,
+    retention_analysis: str,
+    detailed_description: str,
+    soundscape: str,
+    *,
+    music: str = "N/A",
+) -> str:
+    """Compose the validated 6-section MiniMax H3 Ref2VA prompt script.
+
+    The RTX-5090-validated Ref2VA shape (``test_gon_meruem_ref2va.txt``):
+    SIX blank-line-separated sections in the official order —
+
+    - ``subject_definitions:`` — one ``<Subject N>`` per uploaded reference
+      (``<Picture N>`` slot), identity + wardrobe + environment anchors.
+    - ``summary:`` — the ``[reference generation]`` one-liner.
+    - ``retention_analysis:`` — per-subject ``fully_preserved`` contract
+      naming the ``<Picture N>`` that owns the identity.
+    - ``detailed_description:`` — the multi-shot visual direction
+      (``[Shot N] At MM:SS.mmm,`` structure + ``<d>[...]</d>`` dialogue).
+    - ``overall_soundscape:`` — the diegetic foley/ambience.
+    - ``non_diegetic_music:`` — the score, or ``"N/A"`` (the default) when
+      the reel must carry NO ghost music.
+    """
+    sections = (
+        ("subject_definitions", subject_definitions),
+        ("summary", summary),
+        ("retention_analysis", retention_analysis),
+        ("detailed_description", detailed_description),
+        ("overall_soundscape", soundscape),
+        ("non_diegetic_music", music),
+    )
+    return "\n\n".join(f"{label}: {body.strip()}" for label, body in sections)
+
+
 def _h3_native_description(scene: Scene, visual: str, *, language: str) -> str:
     """The official ``integrated_multimodal_description`` for h3_native mode.
 
-    Voiced scenes carry the narrator line as an ``(S1) <d>[<language>]
-    ...</d>`` tag with the vocal performance described from the scene's
-    ``voice_instruct`` (gender/timbre/cadence) — never a "no spoken
-    dialogue" guard, which would kill the lip-sync H3 just rendered.
-    Silent scenes state that no one speaks and every character keeps their
-    lips closed (H3 then animates breathing and eye movement only).
+    Every H3 clip is a NATIVE MULTI-SHOT block: when the visual direction
+    carries no ``[Shot N]`` marker the code prepends ``[Shot 1] At
+    00:00.000,`` so H3 reads it as shot 1 of 1 at the block start. Voiced
+    scenes carry the validated vocal syntax — ``speaking in a
+    <voice_instruct> voice (S1), says: <d>[<language>] <line></d>`` — the
+    vocal description rides BEFORE the ``<d>`` tag (the tag is what
+    triggers H3's joint lip-sync audio pass; never a "no spoken dialogue"
+    guard, which would kill the lip-sync H3 just rendered). Without a
+    ``voice_instruct`` the reel's narrator voice is the fallback. Silent
+    scenes state that no one speaks and every character keeps their lips
+    closed (H3 then animates breathing and eye movement only).
     """
     visual = visual.strip()
     if not visual.endswith("."):
         visual += "."
+    if "[Shot " not in visual:
+        visual = f"[Shot 1] At 00:00.000, {visual}"
     narration = (scene.narration_text or "").strip()
     if not narration:
         return f"{visual} no one speaks; all characters keep their lips closed."
     lang_name = _H3_DIALOGUE_LANGUAGES.get(language, "Japanese")
     vocal = (scene.voice_instruct or "").strip().rstrip(".")
-    performance = f"delivered with a {vocal} voice" if vocal else (
-        "delivered as the reel's narrator voice"
-    )
-    return f"{visual} (S1) <d>[{lang_name}] {narration}</d>, {performance}."
+    if vocal:
+        vocal_clause = f"speaking in a {vocal} voice (S1), says:"
+    else:
+        vocal_clause = "speaking in the reel's narrator voice (S1), says:"
+    return f"{visual} {vocal_clause} <d>[{lang_name}] {narration}</d>."
 
 
 def _h3_native_soundscape(scene: Scene) -> str:
@@ -4333,7 +4395,11 @@ def _h3_native_soundscape(scene: Scene) -> str:
 
 
 def _h3_clip_prompt(
-    scene: Scene, *, dialogue_engine: str = "tts", language: str = "ja"
+    scene: Scene,
+    *,
+    dialogue_engine: str = "tts",
+    language: str = "ja",
+    alignment_line: str = "",
 ) -> str:
     """The MiniMax H3 clip prompt: visual direction + native-audio clause.
 
@@ -4352,10 +4418,13 @@ def _h3_clip_prompt(
     ``dialogue_engine="h3_native"`` switches to the official H3-Context-IR
     format (:func:`format_h3_official_prompt`): the three official fields
     with ``non_diegetic_music: N/A`` (never ghost music), the narration
-    inside ``integrated_multimodal_description`` as an ``(S1)
-    <d>[<language>] ...</d>`` tag (H3 lip-syncs it in the same pass) and
-    the hits/ambience in ``overall_soundscape``. A scene whose ``h3_script``
-    is filled in is sent to H3 VERBATIM in h3_native mode.
+    inside ``integrated_multimodal_description`` with the validated vocal
+    syntax (``speaking in a ... voice (S1), says: <d>[<language>]
+    ...</d>``, lip-synced by H3 in the same pass) and the hits/ambience in
+    ``overall_soundscape``. ``alignment_line`` is the optional one-line
+    picture-alignment anchor prepended to the script (I2VA single-reference
+    or Auto-FLF2V start/end marks). A scene whose ``h3_script`` is filled
+    in is sent to H3 VERBATIM in h3_native mode (alignment line dropped).
     """
     if dialogue_engine == "h3_native":
         script = (scene.h3_script or "").strip()
@@ -4372,6 +4441,7 @@ def _h3_clip_prompt(
             _h3_native_description(scene, visual, language=language),
             _h3_native_soundscape(scene),
             music="N/A",
+            alignment_line=alignment_line,
         )
     if "audio:" in visual.lower():
         return visual
@@ -4404,6 +4474,7 @@ def _render_one_clip_h3(
     *,
     dialogue_engine: str = "tts",
     language: str = "ja",
+    upscale: bool | None = None,
 ) -> tuple[Path, int]:
     """One MiniMax H3 FL2VA clip: keyframe (+ optional end frame) -> mp4.
 
@@ -4416,7 +4487,12 @@ def _render_one_clip_h3(
     (capped at :data:`H3_MAX_CLIP_SEC`). ``dialogue_engine``/``language``
     select the prompt format handed to :func:`_h3_clip_prompt` (``tts`` keeps
     the audio-guard clause; ``h3_native`` emits the official H3-Context-IR
-    script with ``<d>[...]</d>``, lip-synced by H3 in the same pass).
+    script with the validated vocal syntax, lip-synced by H3 in the same
+    pass). In h3_native mode the code also prepends the official alignment
+    line: the single-reference ``<Picture 1> (from [Shot 1])`` anchor for
+    I2VA, or the start/end second marks for Auto-FLF2V. ``upscale`` decouples
+    the workflow's native latent upscale from ``hq`` (``None`` follows
+    ``hq``; ``True``/``False`` force the 1.5x/1.0x refine factor).
     """
     base_url = settings.comfyui_url
     client_id = uuid.uuid4().hex
@@ -4429,6 +4505,20 @@ def _render_one_clip_h3(
         if duration_sec is not None
         else _effective_clip_duration(project_dir, scene, max_duration=H3_MAX_CLIP_SEC)
     )
+    alignment_line = ""
+    if dialogue_engine == "h3_native":
+        if end_image is not None:
+            alignment_line = (
+                "How the reference pictures align with the target video — "
+                "Picture 1 (from Shot 1) aligns with the 0.00-second mark of "
+                f"the target video; Picture 2 (from Shot 1) aligns with the "
+                f"{clip_duration:.2f}-second mark of the target video."
+            )
+        else:
+            alignment_line = (
+                "For the target video, at 0.00 seconds into the target video, "
+                "<Picture 1> (from [Shot 1]) is fully referenced."
+            )
     uploaded = upload_image(client, base_url, keyframe)
     uploaded_end = (
         upload_image(client, base_url, end_image) if end_image is not None else None
@@ -4437,7 +4527,10 @@ def _render_one_clip_h3(
         load_workflow(MINIMAX_H3_WORKFLOW),
         image=uploaded,
         motion_prompt=_h3_clip_prompt(
-            scene, dialogue_engine=dialogue_engine, language=language
+            scene,
+            dialogue_engine=dialogue_engine,
+            language=language,
+            alignment_line=alignment_line,
         ),
         width=width,
         height=height,
@@ -4445,6 +4538,7 @@ def _render_one_clip_h3(
         seed=seed,
         hq=hq,
         end_image=uploaded_end,
+        upscale=upscale,
     )
     prompt_id = queue_prompt(client, base_url, workflow, client_id)
     entry = wait_for_completion(client, base_url, prompt_id, client_id=client_id)
@@ -4498,6 +4592,85 @@ def _ref2va_scale_note(
     )
 
 
+def _ref2va_h3_native_script(
+    scene: Scene,
+    visual: str,
+    ref_slugs: list[str],
+    character_profiles: dict[str, str] | None,
+    *,
+    body_sheet_picture: int | None,
+    env_picture: int | None,
+    language: str,
+) -> str:
+    """The validated 6-section H3 Ref2VA script for h3_native mode.
+
+    Built MECHANICALLY from the resolved reference slots (the RTX-5090-
+    validated ``test_gon_meruem_ref2va.txt`` shape, via
+    :func:`format_h3_ref2va_prompt`): one ``<Subject N>`` definition and one
+    ``fully_preserved`` retention line per ``<Picture N>`` — cast portraits
+    first (identity text from ``character_profiles``), then the optional
+    headless body sheet and environment anchor plate. The
+    ``detailed_description`` reuses the shot-structured visual direction
+    (:func:`_h3_native_description` adds the ``[Shot 1]`` prefix and the
+    validated vocal syntax), ``overall_soundscape`` carries the scene's
+    ``sfx_cue`` and ``non_diegetic_music`` stays ``N/A`` (never ghost
+    music).
+    """
+    profiles = character_profiles or {}
+    subject_lines: list[str] = []
+    retention_lines: list[str] = []
+    for index, slug in enumerate(ref_slugs, start=1):
+        profile = (profiles.get(slug) or "").strip().rstrip(".")
+        if profile:
+            subject_lines.append(
+                f"<Subject {index}> is the character from <Picture {index}>, "
+                f"{profile}."
+            )
+        else:
+            subject_lines.append(
+                f"<Subject {index}> is the character from <Picture {index}>."
+            )
+        retention_lines.append(
+            f"<Subject {index}> (appears in [Shot 1]): fully_preserved - "
+            f"exact face, hair, wardrobe and proportions from "
+            f"<Picture {index}>."
+        )
+    if body_sheet_picture is not None:
+        subject_lines.append(
+            f"<Subject {body_sheet_picture}> is a headless full-body costume "
+            f"sheet from <Picture {body_sheet_picture}>: copy its wardrobe, "
+            "materials and silhouette exactly; never use its head or face."
+        )
+        retention_lines.append(
+            f"<Subject {body_sheet_picture}>: fully_preserved - wardrobe, "
+            "materials and silhouette only; its head and face are never used."
+        )
+    if env_picture is not None:
+        subject_lines.append(
+            f"<Subject {env_picture}> is the environment anchor from "
+            f"<Picture {env_picture}>: exact location, sky, lighting, ground "
+            "and color palette."
+        )
+        retention_lines.append(
+            f"<Subject {env_picture}>: fully_preserved - exact location, sky, "
+            "lighting, ground and color palette."
+        )
+    summary = (
+        "[reference generation] A gritty 35mm live-action anime sequence "
+        f"animated directly from {len(subject_lines)} reference pictures, "
+        "preserving every subject's identity, wardrobe and the environment "
+        "exactly as defined."
+    )
+    return format_h3_ref2va_prompt(
+        subject_definitions=" ".join(subject_lines),
+        summary=summary,
+        retention_analysis=" ".join(retention_lines),
+        detailed_description=_h3_native_description(scene, visual, language=language),
+        soundscape=_h3_native_soundscape(scene),
+        music="N/A",
+    )
+
+
 def _ref2va_clip_prompt(
     scene: Scene,
     ref_slugs: list[str],
@@ -4524,11 +4697,12 @@ def _ref2va_clip_prompt(
     with neither prompt fails loudly — the ValueError is caught per-scene by
     ``_RENDER_ERRORS`` as "failed".
 
-    ``dialogue_engine="h3_native"`` mirrors :func:`_h3_clip_prompt`: the
-    official H3-Context-IR format (:func:`format_h3_official_prompt`) with
-    the ``<Picture N>``/continuity clauses inside
-    ``integrated_multimodal_description``, the narration as an ``(S1)
-    <d>[<language>] ...</d>`` tag and ``non_diegetic_music: N/A``; a filled
+    ``dialogue_engine="h3_native"`` switches to the validated 6-section
+    Ref2VA shape (:func:`format_h3_ref2va_prompt` via
+    :func:`_ref2va_h3_native_script`): subject definitions and retention
+    lines built mechanically from the resolved ``<Picture N>`` slots, the
+    shot-structured visual with the validated vocal syntax inside
+    ``detailed_description`` and ``non_diegetic_music: N/A``; a filled
     ``scene.h3_script`` is sent to H3 VERBATIM.
     """
     if dialogue_engine == "h3_native":
@@ -4587,10 +4761,14 @@ def _ref2va_clip_prompt(
             "anchor plate)."
         )
     if dialogue_engine == "h3_native":
-        return format_h3_official_prompt(
-            _h3_native_description(scene, visual, language=language),
-            _h3_native_soundscape(scene),
-            music="N/A",
+        return _ref2va_h3_native_script(
+            scene,
+            visual,
+            ref_slugs,
+            character_profiles,
+            body_sheet_picture=body_sheet_picture,
+            env_picture=env_picture,
+            language=language,
         )
     if "audio:" in visual.lower():
         return visual
@@ -4648,16 +4826,20 @@ def _ref2va_scene_refs(
     Auto-QA -> Supervisor -> H3 FL2VA). The explicit
     ``minimax_h3_ref2va`` backend lowers the bar to >= 1 reference and
     bypasses keyframes on portraits alone; any other backend never routes
-    here. Every referenced portrait must be on disk (cast ``*_real.png``
-    first, anime reference as fallback via :func:`_find_character_image`):
-    a single missing one returns None and the scene falls back to the
-    keyframe routes instead of half-casting.
+    here. The cast is capped at :data:`REF2VA_MAX_REFS` references (the
+    workflow's ``ref_image_0..8`` slots): a bigger cast is INELIGIBLE for
+    Ref2VA and keeps the keyframe routes. Every referenced portrait must be
+    on disk (cast ``*_real.png`` first, anime reference as fallback via
+    :func:`_find_character_image`): a single missing one returns None and
+    the scene falls back to the keyframe routes instead of half-casting.
     """
     if video_backend not in ("auto", "minimax_h3_ref2va"):
         return None
     refs = list(scene.character_refs)
     minimum = 1 if video_backend == "minimax_h3_ref2va" else 2
     if len(refs) < minimum:
+        return None
+    if len(refs) > REF2VA_MAX_REFS:
         return None
     # Auto routing gate: Ref2VA copies wardrobe/materials/silhouette from
     # the headless body sheet; without one, auto must NOT bypass the
@@ -4690,24 +4872,28 @@ def _render_one_clip_h3_ref2va(
     manifest: ProjectManifest | None = None,
     dialogue_engine: str = "tts",
     language: str = "ja",
+    upscale: bool | None = None,
 ) -> tuple[Path, int]:
     """One MiniMax H3 Ref2VA clip: 00_refs portraits -> mp4 (no keyframe).
 
     Mirrors :func:`_render_one_clip_h3` but the references are the cast
-    live-action portraits: each uploads into a ``ref_image_0/1/2`` slot
-    (``<Picture 1/2/3>`` in the prompt), so the render casts the characters
-    DIRECTLY from the portraits — multi-character combat scenes need no
-    keyframe and suffer no Qwen Edit face-fusion. Horizontal references are
-    center-cropped to vertical for 9:16 projects inside a temp dir (the
-    originals are never mutated); the mp4 carries the NATIVE stereo audio
-    track H3 generates with the video (extracted as foley by
-    :func:`_extract_clip_foley`).
+    live-action portraits: each uploads into a ``ref_image_0..8`` slot
+    (``<Picture N>`` in the prompt, capped at :data:`REF2VA_MAX_REFS`), so
+    the render casts the characters DIRECTLY from the portraits —
+    multi-character combat scenes need no keyframe and suffer no Qwen Edit
+    face-fusion. Horizontal references are center-cropped to vertical for
+    9:16 projects inside a temp dir (the originals are never mutated); the
+    mp4 carries the NATIVE stereo audio track H3 generates with the video
+    (extracted as foley by :func:`_extract_clip_foley`).
 
     An optional headless body sheet (``00_refs/<slug>_body.*``) rides along
-    as the LAST reference slot when fewer than 3 cast portraits are present:
-    the prompt copies its wardrobe/materials/silhouette and forbids its head
+    as the LAST reference slot when it fits the 9-reference budget: the
+    prompt copies its wardrobe/materials/silhouette and forbids its head
     (see :func:`_ref2va_body_sheet`). ``duration_sec`` overrides the
     narration-exact length from :func:`_effective_clip_duration`.
+    ``upscale`` decouples the workflow's native latent upscale from ``hq``
+    (``None`` follows ``hq``; ``True``/``False`` force the 1.5x/1.0x refine
+    factor).
     """
     base_url = settings.comfyui_url
     client_id = uuid.uuid4().hex
@@ -4723,7 +4909,7 @@ def _render_one_clip_h3_ref2va(
     body_sheet = _ref2va_body_sheet(project_dir, ref_slugs)
     body_sheet_picture = (
         len(ref_paths) + 1
-        if body_sheet is not None and len(ref_paths) < 3
+        if body_sheet is not None and len(ref_paths) < REF2VA_MAX_REFS
         else None
     )
     with TemporaryDirectory(prefix="studio_ref2va_") as tmp_dir:
@@ -4746,7 +4932,11 @@ def _render_one_clip_h3_ref2va(
         # goes to the environment plate, which anchors location without
         # re-staging the previous shot.
         env_picture: int | None = None
-        if manifest is not None and scene.location_id and len(upload_paths) < 3:
+        if (
+            manifest is not None
+            and scene.location_id
+            and len(upload_paths) < REF2VA_MAX_REFS
+        ):
             env_plate = _find_environment_image(project_dir, scene.location_id)
             if env_plate is not None:
                 env_picture = len(upload_paths) + 1
@@ -4770,6 +4960,7 @@ def _render_one_clip_h3_ref2va(
             duration_sec=clip_duration,
             seed=seed,
             hq=hq,
+            upscale=upscale,
         )
         prompt_id = queue_prompt(client, base_url, workflow, client_id)
         entry = wait_for_completion(client, base_url, prompt_id, client_id=client_id)
@@ -4839,6 +5030,7 @@ def render_h3_script(
     aspect: str = "16:9",
     hq: bool = False,
     fl2va: bool = False,
+    upscale: bool | None = None,
     dest: Path,
 ) -> tuple[Path, int]:
     """One-off MiniMax H3 render from an OFFICIAL H3-Context-IR script.
@@ -4851,8 +5043,8 @@ def render_h3_script(
 
     Routing mirrors :func:`render_clips`:
 
-    - default (Ref2VA, ``minimax_h3_ref2va_api.json``): 1-3 reference images
-      uploaded into the ``ref_image_0/1/2`` slots — direct portrait/plate
+    - default (Ref2VA, ``minimax_h3_ref2va_api.json``): 1-9 reference images
+      uploaded into the ``ref_image_0..8`` slots — direct portrait/plate
       animation, keyframe-free.
     - ``fl2va=True`` (``minimax_h3_fl2va_api.json``): the FIRST reference is
       the keyframe; an optional SECOND one rides as ``last_frame``
@@ -4896,11 +5088,13 @@ def render_h3_script(
                 seed=seed,
                 hq=hq,
                 end_image=uploaded[1] if len(uploaded) > 1 else None,
+                upscale=upscale,
             )
         else:
-            if not (1 <= len(ref_paths) <= 3):
+            if not (1 <= len(ref_paths) <= REF2VA_MAX_REFS):
                 raise ValueError(
-                    f"Ref2VA needs 1-3 reference images, got {len(ref_paths)}"
+                    f"Ref2VA needs 1-{REF2VA_MAX_REFS} reference images, "
+                    f"got {len(ref_paths)}"
                 )
             if minimax_h3_ref2va_workflow_path() is None:
                 raise RuntimeError(
@@ -4916,6 +5110,7 @@ def render_h3_script(
                 duration_sec=duration,
                 seed=seed,
                 hq=hq,
+                upscale=upscale,
             )
         client_id = uuid.uuid4().hex
         prompt_id = queue_prompt(client, base_url, workflow, client_id)
@@ -4942,6 +5137,7 @@ def render_clips(
     width: int | None = None,
     height: int | None = None,
     hq: bool = False,
+    upscale: bool | None = None,
     use_vace: bool = False,
     video_backend: str = "auto",
 ) -> list[SceneRenderResult]:
@@ -4961,7 +5157,10 @@ def render_clips(
     keyframe, no Qwen Edit face-fusion), everything else keeps the FL2VA
     keyframe route (``minimax_h3_fl2va_api.json``). H3 generates the clip's
     NATIVE stereo audio track (extracted into the foley slot, replacing the
-    MMAudio pass) and supports I2V, Auto-FLF2V (``last_frame``) and ``--hq``;
+    MMAudio pass) and supports I2V, Auto-FLF2V (``last_frame``), ``--hq``
+    and ``upscale`` (decouples the native latent upscale from ``hq``:
+    ``None`` follows ``hq``, ``True``/``False`` force the 1.5x/1.0x refine
+    factor);
     ``"wan"`` pins the Wan 2.2 routes; ``"minimax_h3"`` forces the FL2VA
     keyframe route; ``"minimax_h3_ref2va"`` forces direct portrait animation
     (>= 1 reference, keyframe-free). An explicit H3 backend without its JSON
@@ -5105,6 +5304,7 @@ def render_clips(
                             h3_height,
                             landscape=manifest.aspect_ratio == "16:9",
                             hq=hq,
+                            upscale=upscale,
                             manifest=manifest,
                             dialogue_engine=manifest.dialogue_engine,
                             language=manifest.language,
@@ -5155,6 +5355,7 @@ def render_clips(
                         hq,
                         dialogue_engine=manifest.dialogue_engine,
                         language=manifest.language,
+                        upscale=upscale,
                     )
                 except _RENDER_ERRORS as exc:
                     results.append(
@@ -5302,6 +5503,7 @@ def qa_retry_clips(
     width: int | None = None,
     height: int | None = None,
     hq: bool = False,
+    upscale: bool | None = None,
     use_vace: bool = False,
     video_backend: str = "auto",
 ) -> list[SceneRenderResult]:
@@ -5314,8 +5516,8 @@ def qa_retry_clips(
     aggressive eye/mouth/fire clauses so the retry never re-demands the very
     motion that glitched). The clip is then re-rendered exactly once through
     the SAME route resolution as the original render (``render_clips`` with
-    ``force=True`` and the caller's width/height/hq/vace/backend, so an HQ
-    or VACE clip retries at its own size and route). ``clip_status`` is set
+    ``force=True`` and the caller's width/height/hq/upscale/vace/backend, so
+    an HQ or VACE clip retries at its own size and route). ``clip_status`` is set
     to ``needs_redo`` and the manifest persisted BEFORE the retry;
     ``render_clips`` persists it again after every re-rendered clip.
     """
@@ -5355,6 +5557,7 @@ def qa_retry_clips(
                     width=width,
                     height=height,
                     hq=hq,
+                    upscale=upscale,
                     use_vace=use_vace,
                     video_backend=video_backend,
                 )
@@ -5375,6 +5578,7 @@ def run_clip_qa(
     width: int | None = None,
     height: int | None = None,
     hq: bool = False,
+    upscale: bool | None = None,
     use_vace: bool = False,
     video_backend: str = "auto",
 ) -> tuple[list[dict[str, Any]], list[SceneRenderResult]]:
@@ -5405,6 +5609,7 @@ def run_clip_qa(
             width=width,
             height=height,
             hq=hq,
+            upscale=upscale,
             use_vace=use_vace,
             video_backend=video_backend,
         )

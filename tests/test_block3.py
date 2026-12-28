@@ -1107,6 +1107,180 @@ def test_scene_events_backward_compatible_without_scene_end() -> None:
     assert end == pytest.approx(1.0)
 
 
+# ---------------------------------------------------------------------------
+# h3_native subtitles (S3): whisper over the clip's NATIVE audio track
+# ---------------------------------------------------------------------------
+
+
+def _make_native_subtitles_project(tmp_path: Path, *, foley: tuple[int, ...] = ()) -> Path:
+    """A 4-scene h3_native project: every scene has its clip on disk; the
+    scenes in ``foley`` additionally carry the extracted native-audio wav
+    (``foley_path``), the rest fall back to the temp clip demux."""
+    data = _manifest_dict(project_id="native_subs_test", dialogue_engine="h3_native")
+    for scene_id in range(1, 5):
+        scene = data["scenes"][scene_id - 1]
+        scene["clip_status"] = "rendered"
+        scene["clip_path"] = f"02_clips/scene_{scene_id:02d}.mp4"
+        scene["audio_status"] = "pending"
+        scene["audio_path"] = None
+        if scene_id in foley:
+            scene["foley_status"] = "rendered"
+            scene["foley_path"] = f"03_audio/scene_{scene_id:02d}_foley.wav"
+    project_dir = tmp_path / "native_subs_test"
+    for subdir in ("02_clips", "03_audio", "04_subtitles"):
+        (project_dir / subdir).mkdir(parents=True)
+    for scene_id in range(1, 5):
+        (project_dir / "02_clips" / f"scene_{scene_id:02d}.mp4").write_bytes(b"clip")
+        if scene_id in foley:
+            (project_dir / "03_audio" / f"scene_{scene_id:02d}_foley.wav").write_bytes(b"wav")
+    (project_dir / "manifest.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
+    return project_dir
+
+
+def _patch_native_demux(monkeypatch: pytest.MonkeyPatch, env: SimpleNamespace) -> None:
+    """``subtitles.subprocess.run`` fake for the h3_native temp demux: it
+    CREATES the temp wav the real ffmpeg would produce (the fixture clips are
+    placeholder bytes) and records every invocation."""
+    calls: list[list[str]] = []
+
+    def fake_demux(cmd, **kwargs):
+        argv = [str(arg) for arg in cmd]
+        calls.append(argv)
+        Path(argv[-1]).write_bytes(b"RIFF-fake-wav")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(env.subtitles, "subprocess", SimpleNamespace(run=fake_demux))
+    env.demux_calls = calls
+
+
+def test_subtitles_h3_native_karaoke_prefers_the_foley_track(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """h3_native karaoke whispers the clip's NATIVE audio: the foley
+    extraction already on disk when present (no demux needed), and the temp
+    demux wavs of the remaining blocks are unlinked after transcription."""
+    project_dir = _make_native_subtitles_project(tmp_path, foley=(1, 2))
+    env = _subtitles_env(
+        monkeypatch,
+        project_dir,
+        script={
+            "scene_01_foley.wav": [(0.0, 0.4, "katana"), (0.5, 0.9, "drawn")],
+            "scene_02_foley.wav": [(0.0, 0.5, "steel")],
+        },
+    )
+    _patch_native_demux(monkeypatch, env)
+    out = env.subtitles.render_subtitles(project_dir, settings=_settings())
+    # Scenes 1-2 whisper their foley wav (the native audio H3 rendered);
+    # scenes 3-4 demux to silence (script miss -> no events).
+    assert [wav.name for wav in env.loaded[:2]] == [
+        "scene_01_foley.wav",
+        "scene_02_foley.wav",
+    ]
+    assert all(not wav.exists() for wav in env.loaded[2:])
+    captions = _ass_lines(out, "Captions")
+    assert captions, "the native speech must karaoke"
+    assert "katana" in out.read_text(encoding="utf-8")
+
+
+def test_subtitles_h3_native_demuxes_clip_audio_when_no_foley(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without a foley extraction on disk, the block's audio is demuxed from
+    the clip itself (mono 16 kHz temp wav) and whispered like any other
+    narration: every scene gets karaoke events over its real native speech."""
+    project_dir = _make_native_subtitles_project(tmp_path, foley=())
+    env = _subtitles_env(monkeypatch, project_dir, script={})
+    _patch_native_demux(monkeypatch, env)
+
+    words = [(0.0, 0.4, "hola"), (0.5, 0.9, "mundo")]
+
+    class _AnyWordsModel:
+        """Whisper fake answering with ``words`` for ANY wav (the temp demux
+        names are random mkstemp names, so the script dict cannot key them)."""
+
+        def __init__(self, model_name: str, **kwargs: object) -> None:
+            env.created.append(self)
+
+        def transcribe(self, audio: object, **kwargs: object):
+            segments = [
+                SimpleNamespace(
+                    words=[
+                        SimpleNamespace(start=start, end=end, word=text)
+                        for start, end, text in words
+                    ]
+                )
+            ]
+            return iter(segments), SimpleNamespace(language="en")
+
+    monkeypatch.setattr(env.subtitles, "WhisperModel", _AnyWordsModel)
+    out = env.subtitles.render_subtitles(project_dir, settings=_settings())
+    # One demux per scene, always from the clip itself.
+    assert len(env.demux_calls) == 4
+    for argv in env.demux_calls:
+        assert argv[argv.index("-i") + 1].endswith(".mp4")
+    assert len(env.loaded) == 4
+    assert len(_ass_lines(out, "Captions")) == 4  # one karaoke block per scene
+
+
+def test_subtitles_h3_native_silent_block_gets_no_subtitles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A fully-silent native block (no detected speech) gets NO subtitles —
+    never a flash of text over silence."""
+    project_dir = _make_native_subtitles_project(tmp_path, foley=(1,))
+    env = _subtitles_env(
+        monkeypatch,
+        project_dir,
+        script={"scene_01_foley.wav": [(0.0, 0.4, "katana"), (0.5, 0.9, "drawn")]},
+    )
+    _patch_native_demux(monkeypatch, env)
+    out = env.subtitles.render_subtitles(project_dir, settings=_settings())
+    captions = _ass_lines(out, "Captions")
+    # Only scene 1 gets karaoke events (2 words -> one block); 2-4 are silent.
+    assert len(captions) == 1
+    assert "katana" in captions[0]
+
+
+def test_subtitles_cinema_native_block_follows_the_speech_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cinema style on an h3_native project whispers each block's native
+    audio and pins the static line to the REAL speech window (expanded to
+    MIN_SUBTITLE_SPAN when shorter), loading the model lazily ONCE."""
+    from studio.subtitles import MIN_SUBTITLE_SPAN
+
+    project_dir = _make_native_subtitles_project(tmp_path, foley=(1,))
+    env = _subtitles_env(
+        monkeypatch,
+        project_dir,
+        script={"scene_01_foley.wav": [(0.5, 0.9, "line"), (1.0, 1.5, "two")]},
+    )
+    _patch_native_demux(monkeypatch, env)
+    out = env.subtitles.render_subtitles(project_dir, style="cinema", settings=_settings())
+    lines = _ass_lines(out, "Captions")
+    # Only scene 1 has detected speech; its line starts at the first word
+    # (0.5s) and its 1.0s window expands to MIN_SUBTITLE_SPAN (1.4s).
+    assert len(lines) == 1
+    start, end = _dialogue_times(lines[0])
+    assert start == pytest.approx(0.5)
+    assert end == pytest.approx(0.5 + MIN_SUBTITLE_SPAN)
+    # One whisper model, loaded lazily inside the loop and reused.
+    assert len(env.created) == 1
+
+
+def test_subtitles_cinema_tts_manifest_never_loads_whisper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The lazy-whisper contract holds for tts-only manifests too: the cinema
+    style never instantiates the model when no native block exists."""
+    project_dir = _make_assemble_project(tmp_path)
+    env = _subtitles_env(monkeypatch, project_dir, script=_script_two_scenes())
+    out = env.subtitles.render_subtitles(project_dir, style="cinema", settings=_settings())
+    assert env.created == []
+    # Scenes 1-2 carry narration text; the silent 3-4 contribute no lines.
+    assert len(_ass_lines(out, "Captions")) == 2
+
+
 def test_assemble_graph_splits_concat_audio_for_ducking(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

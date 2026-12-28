@@ -739,11 +739,12 @@ def test_render_clips_ref2va_env_plate_only_no_continuity_frame(
     assert "previous shot reference" not in sent
 
 
-def test_render_clips_ref2va_never_exceeds_three_uploads(
+def test_render_clips_ref2va_env_plate_rides_with_three_portraits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A 3-character scene fills the picture budget with portraits: the
-    environment plate is dropped, not crammed in as a 4th upload."""
+    """The 9-reference Ref2VA budget (was 3): even the maximum schema cast of
+    three portraits leaves room for the environment anchor plate, so it rides
+    the LAST <Picture N> slot instead of being dropped."""
     project, _ = _ref2va_project(
         tmp_path,
         refs=("levi", "beast", "zeus"),
@@ -768,9 +769,10 @@ def test_render_clips_ref2va_never_exceeds_three_uploads(
     )
 
     assert results[0].status == "rendered"
-    assert state["uploads"] == 3  # exactly the three portraits
+    assert state["uploads"] == 4  # three portraits + the env plate
     sent = json.dumps(state["workflows"][0])
-    assert "empty environment anchor plate" not in sent
+    assert "<Picture 4>" in sent
+    assert "empty environment anchor plate" in sent
 
 
 def test_render_clips_ref2va_without_continuity_is_unchanged(
