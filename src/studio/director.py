@@ -12,6 +12,7 @@ from pydantic import ValidationError
 
 from studio.comfy import load_manifest, persist_manifest
 from studio.config import Settings, get_settings
+from studio.linter import lint_manifest
 from studio.prompts import (
     DIRECTOR_SYSTEM_PROMPT,
     TRAILER_STYLE_RULES,
@@ -22,6 +23,58 @@ from studio.styles import load_style_bible, style_bible_prompt_block
 
 #: Maximum LLM attempts: the first generation plus up to 2 self-correction retries.
 MAX_ATTEMPTS = 3
+
+
+def _format_lint_errors(manifest: ProjectManifest) -> str:
+    """Anti-hallucination lint errors as one correction message.
+
+    Returns the ``error``-severity findings joined as a bullet list, or an
+    empty string when the manifest is lint-clean. The Director correction
+    loops feed this back to the LLM exactly like a Pydantic
+    ``ValidationError``: a manifest with a profile contradiction, an I2V
+    poison or an off-canon attack is never persisted. Warnings do not block
+    (they are pacing/stylistic guidance, not guaranteed visual defects).
+    """
+    errors = [
+        issue.message
+        for issue in lint_manifest(manifest)
+        if issue.severity == "error"
+    ]
+    return "\n".join(f"- {message}" for message in errors)
+
+
+#: ``picture 2``/``picture 3`` mentions inside single-reference scenes
+#: (adult_gon_vs_meruem v3 audit): the classic Qwen Edit route uploads
+#: exactly ONE portrait (picture 1 = character_refs[0]), so a higher slot
+#: reference points at nothing. Remapped deterministically instead of
+#: burning a self-correction round on it.
+_LOCAL_PICTURE_REMAP_RE = re.compile(r"\bpicture\s+[23]\b", re.IGNORECASE)
+
+#: The three prompt surfaces a local picture reference can live in.
+_LOCAL_PICTURE_FIELDS = ("image_prompt", "motion_prompt", "end_image_prompt")
+
+
+def _normalize_local_picture_refs(manifest: ProjectManifest) -> None:
+    """Deterministic pre-lint repair of out-of-range local picture refs.
+
+    A single-reference scene that writes ``picture 2``/``picture 3`` (the
+    audit trailer did it in every two-character prompt) is remapped to
+    ``picture 1`` IN PLACE before the anti-hallucination contract judges the
+    text — the LLM self-correction loop then only has to catch what text
+    repair cannot fix. v2v manifests are untouched: there the source frame
+    occupies picture 1 and the cast portraits legitimately ride picture 2/3.
+    """
+    if manifest.v2v_mode:
+        return
+    for scene in manifest.scenes:
+        if len(scene.character_refs) != 1:
+            continue
+        for field in _LOCAL_PICTURE_FIELDS:
+            text = getattr(scene, field)
+            repaired = _LOCAL_PICTURE_REMAP_RE.sub("picture 1", text)
+            if repaired != text:
+                setattr(scene, field, repaired)
+
 
 _THINK_BLOCK_RE = re.compile(r"<think(?:ing)?\s*>.*?</think(?:ing)?>", re.DOTALL | re.IGNORECASE)
 _FENCED_BLOCK_RE = re.compile(r"```(?:json)?\s*\n?(.*?)```", re.DOTALL | re.IGNORECASE)
@@ -67,7 +120,8 @@ def _subtitle_language_line(language: str, subtitle_language: str | None) -> str
         "(the punchy translation of each Japanese narration line), hook_text_overlay, "
         f"caption, cta_comment_question and hashtags. Set \"subtitle_language\": "
         f"\"{subtitle_language}\" in the JSON. Japanese appears ONLY inside "
-        "narration_text (hiragana/katakana phonetics)."
+        "narration_text (natural Japanese; the pipeline phoneticizes it for "
+        "TTS)."
     )
 
 
@@ -219,7 +273,8 @@ def generate_manifest(
 
     ``subtitle_language`` (Bloque 7) selects the subtitle language for "ja"
     reels ("en" or "es"); the Director writes all audience-facing text in that
-    language while narration stays hiragana/katakana Japanese.
+    language while narration stays natural Japanese (the pipeline
+    phoneticizes it for the TTS).
 
     The cinematic-look kwargs (``grade_preset``, ``subtitle_style``,
     ``show_hook``, ``letterbox``, ``tiktok_frame``, ``color_atmosphere``) are
@@ -288,18 +343,43 @@ def generate_manifest(
                     ),
                 }
             )
-        else:
-            _stamp_cinematic_look(
-                manifest,
-                grade_preset=grade_preset,
-                subtitle_style=subtitle_style,
-                show_hook=show_hook,
-                letterbox=letterbox,
-                tiktok_frame=tiktok_frame,
-                color_atmosphere=color_atmosphere,
+            continue
+        # Anti-hallucination contract: schema-valid JSON can still contradict
+        # the cast profiles, the I2V motion rules or the reel's combat_rules.
+        # Those errors feed the self-correction loop exactly like a Pydantic
+        # ValidationError, so a hallucinating manifest is never persisted.
+        # Deterministic text repair runs FIRST: single-reference scenes that
+        # write "picture 2/3" get the mention remapped to picture 1 (the only
+        # slot the classic route uploads) before the contract judges the text.
+        _normalize_local_picture_refs(manifest)
+        lint_errors = _format_lint_errors(manifest)
+        if lint_errors:
+            last_error = lint_errors
+            messages.append({"role": "assistant", "content": raw})
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "Your previous JSON passed schema validation but violates the "
+                        "anti-hallucination contract with these exact errors:\n"
+                        f"{last_error}\n\n"
+                        "Fix every reported problem and reply again with the corrected "
+                        "JSON object only."
+                    ),
+                }
             )
-            manifest.style_bible = style_bible
-            return manifest
+            continue
+        _stamp_cinematic_look(
+            manifest,
+            grade_preset=grade_preset,
+            subtitle_style=subtitle_style,
+            show_hook=show_hook,
+            letterbox=letterbox,
+            tiktok_frame=tiktok_frame,
+            color_atmosphere=color_atmosphere,
+        )
+        manifest.style_bible = style_bible
+        return manifest
 
     raise DirectorError(
         f"The Director failed after {MAX_ATTEMPTS} attempts. Last error:\n{last_error}"
@@ -375,15 +455,16 @@ def _build_v2v_user_prompt(
                         "For language ja with a user-supplied script: copy "
                         "each user line VERBATIM into the scene's "
                         "subtitle_text, and write its dramatic equivalent "
-                        "phoneticized in hiragana/katakana ONLY (never "
-                        "kanji) into narration_text."
+                        "in NATURAL Japanese (kanji + kana) into "
+                        "narration_text — the pipeline phoneticizes it for "
+                        "the TTS."
                     )
                 else:
                     lines.append(
-                        "For language ja, write every script line "
-                        "phoneticized in hiragana/katakana ONLY (never "
-                        "kanji), keeping the exact wording, order and intent "
-                        "of each line."
+                        "For language ja, write every script line in "
+                        "NATURAL Japanese (kanji + kana), keeping the exact "
+                        "wording, order and intent of each line — the "
+                        "pipeline phoneticizes narration_text for the TTS."
                     )
     lines += [
         (
@@ -539,7 +620,8 @@ def generate_v2v_manifest(
     and ``visual_hint`` (Bloque 8: VLM ground truth observed from the frame)
     are stamped from the segment data (never from the LLM). The Director writes
     the creative fields: ``character_profiles``, per-character ``voice_instruct``,
-    ``narration_text`` (hiragana/katakana ja by default), ``subtitle_text``,
+    ``narration_text`` (natural ja by default; the pipeline phoneticizes it for
+    the TTS), ``subtitle_text``,
     ``image_prompt`` and ``motion_prompt``. When ``script`` is given (one line
     per scene), the Director uses ONLY those exact lines for ``narration_text``
     — never inventing dialogue from the whisper transcript hints.
@@ -800,6 +882,29 @@ def revise_scenes(
                     "content": (
                         "Your previous revision JSON failed validation with this exact "
                         f"error:\n{last_error}\n\n"
+                        "Fix every reported problem and reply again with the corrected "
+                        "JSON object only."
+                    ),
+                }
+            )
+            continue
+        # Anti-hallucination contract: a revision can reintroduce a profile
+        # contradiction, an I2V poison or an off-canon attack. Those errors
+        # feed the correction loop exactly like a validation failure. The
+        # deterministic picture-ref repair runs first (single-reference
+        # scenes writing "picture 2/3" get the mention remapped to picture 1).
+        _normalize_local_picture_refs(revised)
+        lint_errors = _format_lint_errors(revised)
+        if lint_errors:
+            last_error = lint_errors
+            messages.append({"role": "assistant", "content": raw})
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "Your previous revision passed schema validation but violates "
+                        "the anti-hallucination contract with these exact errors:\n"
+                        f"{last_error}\n\n"
                         "Fix every reported problem and reply again with the corrected "
                         "JSON object only."
                     ),

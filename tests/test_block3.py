@@ -1181,6 +1181,14 @@ def test_assemble_filtergraph_accepted_by_real_ffmpeg(tmp_path: Path) -> None:
     from studio.subtitles import _render_ass
 
     project_dir = _make_assemble_project(tmp_path)
+    # Black lead on scene 2: the real-ffmpeg run must also accept the labeled
+    # drawbox chain that repaints pure black over the black windows AFTER the
+    # grade (a standalone unlabeled chain is rejected by filter_complex:
+    # "Cannot find an unused video input stream").
+    manifest_path = project_dir / "manifest.json"
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    data["scenes"][1]["black_lead_sec"] = 0.8
+    manifest_path.write_text(json.dumps(data), encoding="utf-8")
     # Replace the placeholder clips with tiny real videos (video-only).
     for scene_id in (1, 2, 3, 4):
         clip = project_dir / "02_clips" / f"scene_{scene_id:02d}.mp4"
@@ -1293,6 +1301,184 @@ def test_build_stage_all_forces_full_reprocess(
     # Cinema v5 order: render(images), tts, render(clips), foley and music all
     # receive force=True from --stage-all (tts moved before the clips stage).
     assert forces == [True, True, True, True, True]
+
+
+def _build_foley_source_env(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    mmaudio_installed: bool,
+) -> tuple[object, list[str], list[str]]:
+    """Hermetic ``cli.build`` env: every heavy stage records into ``calls``,
+    the MMAudio workflow presence is patched, and console output is captured.
+    Returns ``(cli_module, calls, printed_lines)``."""
+    from studio import cli
+
+    data = _manifest_dict()
+    (tmp_path / "manifest.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
+    calls: list[str] = []
+    monkeypatch.setattr(cli, "render", lambda *a, **k: calls.append("render"))
+    monkeypatch.setattr(cli, "tts", lambda *a, **k: calls.append("tts"))
+    monkeypatch.setattr(cli, "foley", lambda *a, **k: calls.append("foley"))
+    monkeypatch.setattr(cli, "music", lambda *a, **k: calls.append("music"))
+    monkeypatch.setattr(cli, "subtitles", lambda *a, **k: calls.append("subtitles"))
+    monkeypatch.setattr(cli, "assemble", lambda *a, **k: calls.append("assemble"))
+    monkeypatch.setattr(cli, "_music_pending", lambda project_dir, *, stage_all: False)
+    monkeypatch.setattr(
+        cli.comfy,
+        "mmaudio_workflow_path",
+        lambda: Path("workflows/mmaudio_api.json") if mmaudio_installed else None,
+    )
+    # Keep the H3 auto-detection hermetic too (backend="wan" evaluates it).
+    monkeypatch.setattr(cli.comfy, "minimax_h3_workflow_path", lambda: None)
+    monkeypatch.setattr(cli.comfy, "minimax_h3_ref2va_workflow_path", lambda: None)
+    printed: list[str] = []
+
+    class _FakeConsole:
+        def print(self, *args: object, **kwargs: object) -> None:
+            printed.append(" ".join(str(a) for a in args))
+
+    monkeypatch.setattr(cli, "console", _FakeConsole())
+    return cli, calls, printed
+
+
+def test_build_foley_source_auto_skips_foley_under_h3(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """'auto' (default) keeps the historical gate: H3 native audio replaces
+    the foley pass even when the MMAudio workflow is installed."""
+    cli, calls, _printed = _build_foley_source_env(
+        monkeypatch, tmp_path, mmaudio_installed=True
+    )
+    cli.build(  # type: ignore[attr-defined]
+        tmp_path, stage_all=False, no_unload=False,
+        backend="minimax_h3", foley_source="auto",
+    )
+    assert "foley" not in calls
+    assert calls.count("render") == 2  # images + clips still run
+
+
+def test_build_foley_source_mmaudio_overrides_h3_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """'mmaudio' ALWAYS runs the foley pass when the workflow is installed,
+    even under an active H3 backend (the operator opted into MMAudio foley)."""
+    cli, calls, _printed = _build_foley_source_env(
+        monkeypatch, tmp_path, mmaudio_installed=True
+    )
+    cli.build(  # type: ignore[attr-defined]
+        tmp_path, stage_all=False, no_unload=False,
+        backend="minimax_h3", foley_source="mmaudio",
+    )
+    assert "foley" in calls
+
+
+def test_build_foley_source_mmaudio_forces_under_h3_without_stage_all(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression pin: ``--foley-source mmaudio`` over an H3-active build runs
+    the foley pass with ``force=True`` even WITHOUT ``--stage-all`` — the
+    operator explicitly opted into the MMAudio pass, so an existing foley bed
+    must be OVERWRITTEN, not skipped as already-rendered."""
+    cli, calls, _printed = _build_foley_source_env(
+        monkeypatch, tmp_path, mmaudio_installed=True
+    )
+    forces: list[bool | None] = []
+
+    def _fake_foley(*args: object, **kwargs: object) -> None:
+        calls.append("foley")
+        forces.append(kwargs.get("force"))  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cli, "foley", _fake_foley)
+    cli.build(  # type: ignore[attr-defined]
+        tmp_path, stage_all=False, no_unload=False,
+        backend="minimax_h3", foley_source="mmaudio",
+    )
+    assert calls.count("foley") == 1
+    assert forces == [True]
+
+
+def test_build_foley_auto_under_wan_does_not_force_without_stage_all(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """'auto' without an H3 backend keeps the historical smart-skip: the foley
+    pass runs with ``force=stage_all`` (False here), so already-rendered beds
+    are not recomputed."""
+    cli, calls, _printed = _build_foley_source_env(
+        monkeypatch, tmp_path, mmaudio_installed=True
+    )
+    forces: list[bool | None] = []
+
+    def _fake_foley(*args: object, **kwargs: object) -> None:
+        calls.append("foley")
+        forces.append(kwargs.get("force"))  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cli, "foley", _fake_foley)
+    cli.build(  # type: ignore[attr-defined]
+        tmp_path, stage_all=False, no_unload=False,
+        backend="wan", foley_source="auto",
+    )
+    assert calls.count("foley") == 1
+    assert forces == [False]
+
+
+def test_build_foley_source_mmaudio_without_workflow_warns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """'mmaudio' without workflows/mmaudio_api.json: no foley pass + a
+    yellow warning instead of a silent skip."""
+    cli, calls, printed = _build_foley_source_env(
+        monkeypatch, tmp_path, mmaudio_installed=False
+    )
+    cli.build(  # type: ignore[attr-defined]
+        tmp_path, stage_all=False, no_unload=False,
+        backend="wan", foley_source="mmaudio",
+    )
+    assert "foley" not in calls
+    assert any("not installed" in line for line in printed)
+
+
+def test_build_foley_source_h3_silent_when_active(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """'h3' with an active H3 backend: no foley pass and NO warning (the
+    requested source is exactly what is running)."""
+    cli, calls, printed = _build_foley_source_env(
+        monkeypatch, tmp_path, mmaudio_installed=True
+    )
+    cli.build(  # type: ignore[attr-defined]
+        tmp_path, stage_all=False, no_unload=False,
+        backend="minimax_h3", foley_source="h3",
+    )
+    assert "foley" not in calls
+    assert not any("no H3 backend" in line for line in printed)
+
+
+def test_build_foley_source_h3_without_backend_warns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """'h3' without any H3 backend: no foley pass + a yellow warning (the
+    clips carry no native audio, so no sound design runs at all)."""
+    cli, calls, printed = _build_foley_source_env(
+        monkeypatch, tmp_path, mmaudio_installed=True
+    )
+    cli.build(  # type: ignore[attr-defined]
+        tmp_path, stage_all=False, no_unload=False,
+        backend="wan", foley_source="h3",
+    )
+    assert "foley" not in calls
+    assert any("no H3 backend is active" in line for line in printed)
+
+
+def test_cli_build_exposes_foley_source_option() -> None:
+    """--foley-source is a documented build option with the three choices."""
+    from typer.testing import CliRunner
+
+    from studio import cli
+
+    result = CliRunner().invoke(cli.app, ["build", "--help"])
+    assert result.exit_code == 0
+    assert "--foley-source" in result.output
 
 
 # ---------------------------------------------------------------------------

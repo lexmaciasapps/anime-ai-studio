@@ -74,11 +74,11 @@ class Scene(BaseModel):
 
     scene_id: int = Field(ge=1, description="Sequential scene number, starting at 1.")
     duration_sec: float = Field(
-        ge=1.2,
+        ge=0.8,
         le=6.0,
         description=(
-            "Shot duration in seconds (Buzzy AI fast pacing: 1.5-2.8s sweet spot; "
-            "kept short for TikTok retention)."
+            "Shot duration in seconds (min 0.8 for micro reaction cuts; "
+            "Buzzy AI fast pacing: 1.5-2.8s sweet spot)."
         ),
     )
     narration_text: str = Field(
@@ -282,13 +282,17 @@ class Scene(BaseModel):
             "keeps the historical direction-free behavior."
         ),
     )
-    damage_state: str = Field(
-        default="",
+    damage_state: dict[str, str] | str = Field(
+        default_factory=dict,
         description=(
             "Continuity Engine: cumulative wardrobe/wound state at this point "
-            "of the reel (e.g. 'blood streak on the left cheek'). The render "
-            "prompts carry it forward so damage never resets between cuts. "
-            "Empty keeps the historical prompts untouched."
+            "of the reel. A plain string applies to the whole shot "
+            "(historical behavior); a dict maps a character name to that "
+            "character's state (e.g. {'Levi': 'blood streak on the left cheek'}) "
+            "and each render consumes only the entries matching the shot's "
+            "character_refs via Scene.damage_for_refs. The render prompts carry "
+            "it forward so damage never resets between cuts. Empty keeps the "
+            "historical prompts untouched."
         ),
     )
     continue_from_scene: int | None = Field(
@@ -302,6 +306,31 @@ class Scene(BaseModel):
             "reference (< scene_id); self/forward references are rejected."
         ),
     )
+
+    @field_validator("damage_state", mode="before")
+    @classmethod
+    def _normalize_damage_state(cls, value: object) -> dict[str, str] | str:
+        """Slugify dict keys, drop blank entries; strings pass through.
+
+        Old manifests carry a plain string: it stays untouched so every
+        historical prompt behaves exactly as before. New dicts get their
+        keys normalized with the same ``slugify_name`` rule as
+        ``character_refs`` (so ``damage_for_refs`` can match slugs), and
+        empty/blank values are dropped instead of poisoning prompts.
+        """
+        if isinstance(value, str):
+            return value
+        if isinstance(value, dict):
+            normalized: dict[str, str] = {}
+            for key, val in value.items():
+                if not isinstance(key, str) or not isinstance(val, str):
+                    continue
+                slug = slugify_name(key)
+                text = val.strip()
+                if slug and text:
+                    normalized[slug] = text
+            return normalized
+        return value  # let pydantic report the type error
 
     @field_validator("location_id")
     @classmethod
@@ -325,6 +354,25 @@ class Scene(BaseModel):
                 "(Qwen Edit multi-reference limit)"
             )
         return normalized
+
+    def damage_for_refs(self, refs: list[str]) -> str:
+        """Damage text relevant to this shot's ``character_refs``.
+
+        Plain-string ``damage_state`` (old manifests) is returned as-is.
+        For dicts, only the entries whose slugified key matches one of
+        ``refs`` are kept, joined with ``"; "``. Returns ``""`` when no
+        entry applies so callers can keep their "empty = untouched"
+        branch.
+        """
+        if isinstance(self.damage_state, str):
+            return self.damage_state
+        wanted = {slugify_name(ref) for ref in refs}
+        parts = [
+            text
+            for slug, text in self.damage_state.items()
+            if slug in wanted
+        ]
+        return "; ".join(parts)
 
 
 class ProjectManifest(BaseModel):
@@ -441,6 +489,15 @@ class ProjectManifest(BaseModel):
             "Voice-design instruction for Qwen3-TTS narration (Bloque 3): timbre, "
             "cadence and delivery; never names a real voice actor. Scenes may "
             "override it per scene with their own voice_instruct (Bloque 7)."
+        ),
+    )
+    combat_rules: str = Field(
+        default="",
+        description=(
+            "Project-wide choreography rules the action scenes must respect "
+            "(e.g. 'the hero never uses his right arm after scene 4'): free "
+            "text consumed by the action-direction prompts. Empty on manifests "
+            "written before this field existed and on non-action episodes."
         ),
     )
     source_video_path: str | None = Field(

@@ -501,6 +501,7 @@ def render_episode(
     use_vace: bool = False,
     video_backend: str = "auto",
     auto_qa: bool = True,
+    auto_clip_qa: bool = True,
     no_refs: bool = False,
     web_refs: bool = True,
     depth_mode: str = "lite",
@@ -523,7 +524,12 @@ def render_episode(
     ``auto_qa`` (default True) runs the VLM keyframe audit after the images
     stage and smart-retries each failed keyframe once (targeted positive
     reinforcement + fresh seed) before any clip renders; single-``scene``
-    runs skip it. ``no_refs`` renders keyframes from picture 1 (the source
+    runs skip it. ``auto_clip_qa`` (default True) runs the clip-level VLM
+    audit after the clips stage (three frames per clip at 20%/55%/85% of the
+    real duration vs the cast portraits) and smart-retries each failed clip
+    once (fresh seed; aggressive eye/mouth motion clauses stripped for
+    eye/physics defects); single-``scene`` runs skip it too. ``no_refs``
+    renders keyframes from picture 1 (the source
     frame) only: no 00_refs/*_real.png portraits are uploaded and a v2v
     project with empty 00_refs/ skips the auto-cast preflight.
     ``web_refs`` (default True) fetches web references for ALL characters
@@ -535,7 +541,8 @@ def render_episode(
     character-less pre-vis keyframes: "lite" (default, 8-step distilled
     sheet) or "full" (full-quality variant); anything else raises ValueError.
     The summary gains ``qa_audit`` (per-keyframe verdicts) and ``qa_retry``
-    (re-render outcomes) keys when the audit runs.
+    (re-render outcomes) keys when the keyframe audit runs, and
+    ``clip_qa_audit`` / ``clip_qa_retry`` when the clip audit runs.
     """
     if stage not in _RENDER_STAGES:
         msg = "stage must be one of: all, images, clips"
@@ -731,19 +738,48 @@ def render_episode(
                     )
                 )
         if stage in ("all", "clips"):
-            summary["clips"] = _asset_rows(
-                comfy.render_clips(
+            raw_clip_results = comfy.render_clips(
+                project_dir,
+                manifest,
+                settings=settings,
+                client=client,
+                scene=scene,
+                force=force,
+                hq=hq,
+                use_vace=use_vace,
+                video_backend=video_backend,
+            )
+            summary["clips"] = _asset_rows(raw_clip_results)
+            # Clip-level auto-QA (mirrors the CLI): audit every rendered clip
+            # with one VLM load (three frames per clip) and smart-retry the
+            # failures once. Single-scene runs skip it, and so do runs that
+            # rendered nothing new: clips already approved on disk are never
+            # re-audited (no VLM load).
+            if (
+                auto_clip_qa
+                and scene is None
+                and settings.vision_enabled
+                and any(r.status == "rendered" for r in raw_clip_results)
+            ):
+                clip_verdicts, clip_retries = comfy.run_clip_qa(
                     project_dir,
                     manifest,
                     settings=settings,
+                    no_unload=no_unload,
                     client=client,
-                    scene=scene,
-                    force=force,
                     hq=hq,
                     use_vace=use_vace,
                     video_backend=video_backend,
                 )
-            )
+                summary["clip_qa_audit"] = [
+                    {
+                        "label": f"scene {verdict['scene_id']:02d}",
+                        "status": "pass" if verdict["pass"] else "fail",
+                        "detail": f"{verdict['defect']}: {verdict['reason']}",
+                    }
+                    for verdict in clip_verdicts
+                ]
+                summary["clip_qa_retry"] = _asset_rows(clip_retries)
     finally:
         client.close()
         # Bloque 4 follow-up: VRAM is freed even when rendering throws halfway
@@ -832,12 +868,12 @@ def previs_episode(
     rig) validated by Pydantic and aligned to the manifest scene ids; a pure
     NumPy pinhole engine rasterizes a depth map and a blocking diagram per
     scene into ``00_previs/``; a self-contained Three.js viewer lands at
-    ``00_previs/viewer.html``; the asset paths are persisted on the manifest
-    and — when ``apply_prompts`` — a numeric ``Framing:`` clause is stamped
-    into every scene image_prompt (idempotently; the ``Color atmosphere:``
-    suffix always stays last). ``force`` re-renders existing assets. An
-    unrepairable LLM plan falls back to deterministic default shots: the
-    pre-vis never blocks the pipeline.
+    ``00_previs/viewer.html``; the asset paths are persisted on the manifest.
+    Framing injection is IN-MEMORY at render time (the cached plan feeds the
+    keyframe prompt), so scene ``image_prompt`` is never stamped anymore and
+    ``apply_prompts`` is a vestigial no-op kept for backward compatibility.
+    ``force`` re-renders existing assets. An unrepairable LLM plan falls back
+    to deterministic default shots: the pre-vis never blocks the pipeline.
     """
     project_dir = _resolve_project_dir(project)
     plan = build_previs(project_dir, apply_prompts=apply_prompts, force=force)
@@ -888,6 +924,54 @@ def audit_episode(
             "failed scenes marked needs_redo; render_episode/build smart-retries them"
             if any(not verdict["pass"] for verdict in verdicts)
             else "all audited keyframes passed"
+        ),
+    }
+
+
+@server.tool()
+def audit_clips_episode(
+    project: str,
+    no_unload: bool = False,
+) -> dict:
+    """Clip auto-QA: audit every rendered clip of an episode with the local VLM.
+
+    One VLM load reviews every clip on disk through three frames extracted at
+    20% / 55% / 85% of the clip's REAL duration, compared against the cast
+    reference portraits, for five mid-clip defects (identity_drift,
+    eye_artifact, wardrobe_morph, ghost_cut, physics_or_mouth_glitch). Failed
+    clips are marked ``clip_status = "needs_redo"`` and the manifest is
+    persisted; the next ``render_episode``/``studio build`` re-animates
+    exactly those clips once with a fresh seed (aggressive eye/mouth motion
+    clauses stripped for eye/physics defects). Returns one verdict per
+    audited clip: ``{"scene_id", "pass", "defect", "reason"}``. This tool is
+    a pure audit: it never re-renders anything itself. No-ops
+    (``verdicts: []``) when vision is disabled or no clip exists.
+    """
+    from studio.vision import audit_clips  # lazy: VLM domain
+
+    project_dir = _resolve_project_dir(project)
+    settings = get_settings()
+    manifest = load_manifest(project_dir)
+    if not settings.vision_enabled:
+        return {
+            "project_id": manifest.project_id,
+            "audited": 0,
+            "failed": 0,
+            "verdicts": [],
+            "detail": "vision disabled (VISION_ENABLED=false): nothing to audit",
+        }
+    verdicts = audit_clips(
+        project_dir, manifest, settings=settings, no_unload=no_unload
+    )
+    return {
+        "project_id": manifest.project_id,
+        "audited": len(verdicts),
+        "failed": sum(1 for verdict in verdicts if not verdict["pass"]),
+        "verdicts": verdicts,
+        "detail": (
+            "failed clips marked needs_redo; render_episode/build smart-retries them"
+            if any(not verdict["pass"] for verdict in verdicts)
+            else "all audited clips passed"
         ),
     }
 

@@ -198,6 +198,16 @@ def test_absurd_artifact_is_a_known_audit_defect() -> None:
     assert "absurd_artifact" in vision.AUDIT_PROMPT
 
 
+def test_audit_prompt_names_the_v3_collage_artifacts() -> None:
+    """adult_gon_vs_meruem v3 audit: the keyframe audit PASSED frames with a
+    split collage (the same character twice), a floating disembodied head and
+    a fighter frozen mid-air — absurd_artifact now names all three
+    explicitly so the inspector can no longer wave them through."""
+    assert "split collage" in vision.AUDIT_PROMPT
+    assert "floating disembodied head" in vision.AUDIT_PROMPT
+    assert "frozen mid-air" in vision.AUDIT_PROMPT
+
+
 def test_audit_discards_broken_end_frame_and_keeps_main_keyframe(
     tmp_path: Path,
 ) -> None:

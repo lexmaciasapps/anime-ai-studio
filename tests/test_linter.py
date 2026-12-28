@@ -1,0 +1,705 @@
+"""Unit tests for the deterministic anti-hallucination linter (studio.linter).
+
+The linter is the Director's last line of defense: schema-valid JSON can
+still contradict the cast profiles (a bald shell-headed creature growing a
+mane), the I2V motion rules (a mouth-closed scene that roars, doll-eye
+direction poisons), the reel's own ``combat_rules`` (off-canon beam attacks)
+or basic Spanish subtitle typography (unclosed ``¡``/``¿``). Every rule is
+pure text inspection — no VLM, no GPU, no network — and these tests pin each
+rule, the Director self-correction integration (lint errors feed the retry
+loop exactly like a Pydantic ``ValidationError``) and the ``studio validate``
+CLI surface (Rich table + ``--strict`` exit code).
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from pydantic import ValidationError
+from typer.testing import CliRunner
+
+from studio import cli, director
+from studio.config import Settings
+from studio.linter import LintIssue, lint_manifest
+from studio.schemas import ProjectManifest
+
+# ---------------------------------------------------------------------------
+# Shared fixtures (same patterns as test_block2/test_block3)
+# ---------------------------------------------------------------------------
+
+
+def make_settings(**overrides: Any) -> Settings:
+    """Settings that never read the repo .env file."""
+    values: dict[str, Any] = {"_env_file": None}
+    values.update(overrides)
+    return Settings(**values)
+
+
+def make_scene(**overrides: Any) -> dict:
+    """Return a valid scene dict, applying any overrides."""
+    scene: dict = {
+        "scene_id": 1,
+        "duration_sec": 3.0,
+        "narration_text": "",
+        "image_prompt": (
+            "Photorealistic cinematic portrait in the rain, 85mm lens, detailed "
+            "skin texture, dark fantasy live-action film still"
+        ),
+        "negative_prompt": "cartoon, anime, watermark",
+        "motion_prompt": "Slow push-in on the face as rain droplets fall",
+        "camera_movement": "push_in",
+        "sfx_cue": "heavy rain, distant thunder",
+    }
+    scene.update(overrides)
+    return scene
+
+
+def make_manifest(**overrides: Any) -> dict:
+    """Return a valid lint-clean manifest dict (4 scenes)."""
+    manifest: dict = {
+        "project_id": "lint_test",
+        "title": "Lint Test Reel",
+        "language": "en",
+        "target_duration_sec": 15.0,
+        "hook_text_overlay": "Rain never stopped",
+        "caption": "Dark fantasy short shot in 1989 Shibuya.",
+        "hashtags": ["darkfantasy", "liveaction", "aigc"],
+        "music_mood": "slow dark orchestral, royalty-free",
+        "cta_comment_question": "Would you walk past him?",
+        "characters": ["Levi Ackerman"],
+        "character_profiles": {
+            "levi_ackerman": "pale slim man, black undercut, stern red eyes",
+        },
+        "scenes": [
+            make_scene(scene_id=1, duration_sec=4.0, character_refs=["levi_ackerman"]),
+            make_scene(scene_id=2, duration_sec=4.0),
+            make_scene(scene_id=3, duration_sec=4.0),
+            make_scene(scene_id=4, duration_sec=3.0),
+        ],
+    }
+    manifest.update(overrides)
+    return manifest
+
+
+def lint_codes(manifest_dict: dict) -> list[tuple[str, str]]:
+    """[(severity, code), ...] for a manifest dict, in emission order."""
+    manifest = ProjectManifest.model_validate(manifest_dict)
+    return [(issue.severity, issue.code) for issue in lint_manifest(manifest)]
+
+
+def test_lint_issue_contract() -> None:
+    """The public finding shape: severity is exactly error|warning (no
+    'info' third tier — warnings never block), and every finding carries a
+    machine-readable code, a human message and an optional scene_id."""
+    issue = LintIssue(
+        severity="error",
+        code="profile_hair_contradiction",
+        message="profile says 'bald' but a prompt asks for 'mane'",
+        scene_id=1,
+    )
+    dumped = issue.model_dump()
+    assert dumped == {
+        "severity": "error",
+        "code": "profile_hair_contradiction",
+        "message": "profile says 'bald' but a prompt asks for 'mane'",
+        "scene_id": 1,
+    }
+    with pytest.raises(ValidationError):
+        LintIssue(
+            severity="info",  # type: ignore[arg-type]
+            code="x",
+            message="y",
+        )
+
+
+# ---------------------------------------------------------------------------
+# 1. Clean baseline
+# ---------------------------------------------------------------------------
+
+
+def test_clean_manifest_lints_clean() -> None:
+    assert lint_manifest(ProjectManifest.model_validate(make_manifest())) == []
+
+
+# ---------------------------------------------------------------------------
+# 2. Profile contradictions (the mane-on-a-bald-head class)
+# ---------------------------------------------------------------------------
+
+
+def test_bald_profile_with_hair_token_is_error() -> None:
+    data = make_manifest(
+        character_profiles={"levi_ackerman": "bald shell-headed creature, no head hair"},
+    )
+    data["scenes"][0]["image_prompt"] = (
+        "the bald shell-headed creature whips a long golden mane through the dust"
+    )
+    issues = lint_manifest(ProjectManifest.model_validate(data))
+    codes = [(i.severity, i.code) for i in issues]
+    assert ("error", "profile_hair_contradiction") in codes
+    issue = next(i for i in issues if i.code == "profile_hair_contradiction")
+    assert issue.scene_id == 1
+    assert "mane" in issue.message
+
+
+def test_bald_profile_mentioning_mane_self_resolves() -> None:
+    """A profile that legitimately says 'mane' (a lion-maned titan) does not
+    contradict its own prompts."""
+    data = make_manifest(
+        character_profiles={"levi_ackerman": "colossal titan, shaggy dark mane of fur"},
+    )
+    data["scenes"][0]["image_prompt"] = "the colossal titan's shaggy mane billows"
+    assert lint_manifest(ProjectManifest.model_validate(data)) == []
+
+
+def test_tanktop_profile_with_jacket_is_error() -> None:
+    data = make_manifest(
+        character_profiles={"levi_ackerman": "muscular man, tank top, sleeveless arms"},
+    )
+    data["scenes"][0]["image_prompt"] = "the soldier strides in a worn leather jacket"
+    issues = lint_manifest(ProjectManifest.model_validate(data))
+    codes = [(i.severity, i.code) for i in issues]
+    assert ("error", "profile_wardrobe_contradiction") in codes
+
+
+def test_tanktop_profile_with_open_jacket_self_resolves() -> None:
+    data = make_manifest(
+        character_profiles={
+            "levi_ackerman": "muscular man, tank top under an open green jacket"
+        },
+    )
+    data["scenes"][0]["image_prompt"] = "the soldier strides in his open jacket"
+    assert lint_manifest(ProjectManifest.model_validate(data)) == []
+
+
+# ---------------------------------------------------------------------------
+# 3. I2V motion poisons
+# ---------------------------------------------------------------------------
+
+
+def test_mouth_closed_scene_demanding_roar_is_error() -> None:
+    data = make_manifest()
+    data["scenes"][0]["motion_prompt"] = (
+        "mouth closed, no talking, subtle natural breathing — then he roars "
+        "at the titan"
+    )
+    issues = lint_manifest(ProjectManifest.model_validate(data))
+    codes = [(i.severity, i.code) for i in issues]
+    assert ("error", "i2v_mouth_contradiction") in codes
+
+
+def test_eye_direction_poison_is_error() -> None:
+    for poison in ("his eyes dart between the fighters", "twin laser eyes ignite"):
+        data = make_manifest()
+        data["scenes"][0]["motion_prompt"] = f"static wide shot — {poison}"
+        issues = lint_manifest(ProjectManifest.model_validate(data))
+        codes = [(i.severity, i.code) for i in issues]
+        assert ("error", "i2v_eye_poison") in codes, poison
+
+
+def test_multi_beat_timed_prompt_is_warning() -> None:
+    data = make_manifest()
+    data["scenes"][0]["motion_prompt"] = (
+        "Timed beats: 0.0-1.2s dash forward, 1.2-2.4s blade slash, "
+        "2.4-3.0s landing crouch"
+    )
+    issues = lint_manifest(ProjectManifest.model_validate(data))
+    codes = [(i.severity, i.code) for i in issues]
+    assert ("warning", "i2v_multi_beat") in codes
+
+
+def test_direction_desync_is_error() -> None:
+    data = make_manifest()
+    data["scenes"][0]["image_prompt"] = "the soldier is charging forward mid-stride"
+    data["scenes"][0]["motion_prompt"] = "the soldier skids backwards through the debris"
+    issues = lint_manifest(ProjectManifest.model_validate(data))
+    codes = [(i.severity, i.code) for i in issues]
+    assert ("error", "i2v_direction_desync") in codes
+
+
+def test_ragdoll_pose_tokens_are_error() -> None:
+    """adult_gon_vs_meruem v3 audit: 'upside-down flips', ragdoll and
+    frozen mid-air tokens render as frozen-pose glitches — the rule fires at
+    error severity (a guaranteed visible artifact, like the eye poisons) so
+    the Director loop self-corrects before the render."""
+    for poison in (
+        "the fighter does an upside-down flip off the cliff",
+        "he flips upside-down into the pit",
+        "his body goes ragdoll mid-blow",
+        "the warrior hangs frozen mid-air over the rubble",
+        "he is spinning uncontrollably across the arena",
+    ):
+        data = make_manifest()
+        data["scenes"][0]["motion_prompt"] = f"static wide shot — {poison}"
+        issues = lint_manifest(ProjectManifest.model_validate(data))
+        codes = [(i.severity, i.code) for i in issues]
+        assert ("error", "i2v_ragdoll_pose") in codes, poison
+
+
+def test_ragdoll_rule_scans_image_prompt_too() -> None:
+    """The rule is not motion-only: a frozen pose written into the still's
+    image_prompt renders the same glitch."""
+    data = make_manifest()
+    data["scenes"][0]["image_prompt"] = (
+        "the fighter frozen mid-air over the rubble, 35mm cinema still"
+    )
+    issues = lint_manifest(ProjectManifest.model_validate(data))
+    codes = [(i.severity, i.code) for i in issues]
+    assert ("error", "i2v_ragdoll_pose") in codes
+
+
+def test_upside_down_kick_is_not_a_ragdoll_pose() -> None:
+    """The token list is deliberately narrow: an 'upside-down kick' is
+    legitimate combat and must NOT trip the rule."""
+    data = make_manifest()
+    data["scenes"][0]["motion_prompt"] = "he lands an upside-down kick on the beast"
+    issues = lint_manifest(ProjectManifest.model_validate(data))
+    codes = [(i.severity, i.code) for i in issues]
+    assert ("error", "i2v_ragdoll_pose") not in codes
+
+
+# ---------------------------------------------------------------------------
+# 4. Combat-rule violations
+# ---------------------------------------------------------------------------
+
+
+def test_off_canon_beam_under_combat_rules_is_error() -> None:
+    data = make_manifest(combat_rules="NO BEAMS, NO ENERGY SHIELDS — melee only")
+    data["scenes"][0]["image_prompt"] = "the fighter fires a searing beam from his hands"
+    issues = lint_manifest(ProjectManifest.model_validate(data))
+    codes = [(i.severity, i.code) for i in issues]
+    assert ("error", "combat_rule_violation") in codes
+
+
+def test_beam_without_combat_prohibition_is_clean() -> None:
+    """No prohibition markers in combat_rules -> the beam scan never runs."""
+    data = make_manifest(combat_rules="fast blade exchanges, grounded choreography")
+    data["scenes"][0]["image_prompt"] = "the fighter fires a searing beam from his hands"
+    assert lint_manifest(ProjectManifest.model_validate(data)) == []
+
+
+# ---------------------------------------------------------------------------
+# 5. Subtitle typography
+# ---------------------------------------------------------------------------
+
+
+def test_unclosed_open_sign_is_warning() -> None:
+    data = make_manifest()
+    data["scenes"][0]["subtitle_text"] = "¡Cuidado con la sombra"
+    issues = lint_manifest(ProjectManifest.model_validate(data))
+    codes = [(i.severity, i.code) for i in issues]
+    assert ("warning", "unclosed_sign") in codes
+    issue = next(i for i in issues if i.code == "unclosed_sign")
+    assert issue.scene_id == 1
+
+
+def test_closed_signs_are_clean() -> None:
+    data = make_manifest()
+    data["scenes"][0]["subtitle_text"] = "¡Cuidado con la sombra!"
+    data["hook_text_overlay"] = "¿Lo harías?"
+    assert lint_manifest(ProjectManifest.model_validate(data)) == []
+
+
+def test_manifest_level_unclosed_sign_has_no_scene_id() -> None:
+    data = make_manifest(caption="Un caption ¿sin cerrar")
+    issues = lint_manifest(ProjectManifest.model_validate(data))
+    codes = [(i.severity, i.code, i.scene_id) for i in issues]
+    assert ("warning", "unclosed_sign", None) in codes
+
+
+# ---------------------------------------------------------------------------
+# 6. adult_gon_vs_meruem v3 rules (picture refs, ref order, trailer pacing)
+# ---------------------------------------------------------------------------
+
+
+def test_picture_refs_within_slot_budget_are_clean() -> None:
+    """The canonical contract: picture N maps to character_refs[N-1]; a
+    two-character scene naming picture 1 and picture 2 in canonical order
+    lints clean."""
+    data = make_manifest(
+        characters=["Levi Ackerman", "Meruem"],
+        character_profiles={
+            "levi_ackerman": "pale slim man, black undercut, stern red eyes",
+            "meruem": "pale child-like beast king, long golden hair",
+        },
+    )
+    data["scenes"][0]["character_refs"] = ["levi_ackerman", "meruem"]
+    data["scenes"][0]["image_prompt"] = (
+        "picture 1 framed on the left in a fighting stance, picture 2 on the "
+        "right, gritty 35mm film still"
+    )
+    assert lint_manifest(ProjectManifest.model_validate(data)) == []
+
+
+def test_out_of_range_picture_ref_is_error() -> None:
+    """A one-character scene writing 'picture 2' points at a slot the
+    classic Qwen Edit route never uploads (the audit trailer did it in every
+    two-character prompt)."""
+    data = make_manifest()
+    data["scenes"][0]["image_prompt"] = (
+        "levi alone in the rain while picture 2 looms behind him"
+    )
+    issues = lint_manifest(ProjectManifest.model_validate(data))
+    codes = [(i.severity, i.code) for i in issues]
+    assert ("error", "out_of_range_picture_ref") in codes
+    issue = next(i for i in issues if i.code == "out_of_range_picture_ref")
+    assert issue.scene_id == 1
+    assert "picture 2" in issue.message
+
+
+def test_out_of_range_picture_ref_scans_every_prompt_surface() -> None:
+    """image_prompt, motion_prompt AND end_image_prompt are all scanned."""
+    for field in ("image_prompt", "motion_prompt", "end_image_prompt"):
+        data = make_manifest()
+        data["scenes"][0][field] = "the fighter turns toward picture 3"
+        codes = [
+            (i.severity, i.code)
+            for i in lint_manifest(ProjectManifest.model_validate(data))
+        ]
+        assert ("error", "out_of_range_picture_ref") in codes, field
+
+
+def test_environment_scene_picture_ref_is_error() -> None:
+    """An empty (no character_refs) scene referencing picture 1 hallucinates
+    a reference the environment route never uploads."""
+    data = make_manifest()
+    data["scenes"][1]["image_prompt"] = (
+        "empty rain-soaked alley, picture 1 abandoned under the neon"
+    )
+    codes = [
+        (i.severity, i.code) for i in lint_manifest(ProjectManifest.model_validate(data))
+    ]
+    assert ("error", "out_of_range_picture_ref") in codes
+
+
+def test_v2v_picture_ref_limit_gains_the_source_frame_slot() -> None:
+    """In v2v the source frame occupies picture 1, so a one-character scene
+    may legitimately reference picture 2 (its cast portrait) — picture 3 is
+    still out of range."""
+    data = make_manifest(v2v_mode=True)
+    data["scenes"][0]["image_prompt"] = (
+        "picture 1's exact composition preserved, picture 2's exact face re-lit"
+    )
+    assert lint_manifest(ProjectManifest.model_validate(data)) == []
+    data["scenes"][0]["image_prompt"] = "picture 1, picture 2 and picture 3 all clash"
+    codes = [
+        (i.severity, i.code)
+        for i in lint_manifest(ProjectManifest.model_validate(data))
+    ]
+    assert ("error", "out_of_range_picture_ref") in codes
+
+
+def _two_fighter_manifest(*, style_mode: str = "story") -> dict:
+    """Manifest with two canonical characters (levi_ackerman first)."""
+    return make_manifest(
+        characters=["Levi Ackerman", "Meruem"],
+        character_profiles={
+            "levi_ackerman": "pale slim man, black undercut, stern red eyes",
+            "meruem": "pale child-like beast king, long golden hair",
+        },
+        style_mode=style_mode,
+    )
+
+
+def test_reversed_character_refs_is_error() -> None:
+    """character_refs must follow the canonical manifest.characters order:
+    a reversed list swaps the fighters between shots (picture 1 left,
+    picture 2 right) and breaks the exchange continuity."""
+    data = _two_fighter_manifest()
+    data["scenes"][0]["character_refs"] = ["meruem", "levi_ackerman"]
+    issues = lint_manifest(ProjectManifest.model_validate(data))
+    codes = [(i.severity, i.code) for i in issues]
+    assert ("error", "reversed_character_refs") in codes
+    issue = next(i for i in issues if i.code == "reversed_character_refs")
+    assert issue.scene_id == 1
+
+
+def test_single_character_manifest_never_fires_ref_order() -> None:
+    """With one declared character there is no order to violate — the rule
+    stays silent even if the scene lists its only ref."""
+    data = make_manifest()
+    data["scenes"][0]["character_refs"] = ["levi_ackerman"]
+    codes = [
+        (i.severity, i.code) for i in lint_manifest(ProjectManifest.model_validate(data))
+    ]
+    assert ("error", "reversed_character_refs") not in codes
+
+
+def _flooded_trailer_manifest(two_char_count: int, *, style_mode: str = "trailer") -> dict:
+    """12 trailer scenes where the first ``two_char_count`` carry both
+    fighters in canonical order and the rest carry only fighter 1."""
+    data = _two_fighter_manifest(style_mode=style_mode)
+    scenes = []
+    for index in range(12):
+        refs = ["levi_ackerman", "meruem"] if index < two_char_count else ["levi_ackerman"]
+        scenes.append(
+            make_scene(scene_id=index + 1, duration_sec=2.5, character_refs=refs)
+        )
+    data["scenes"] = scenes
+    return data
+
+
+def test_trailer_pacing_rule_fires_on_two_char_flood() -> None:
+    """6/12 (50%) two-character scenes blow the trailer 80/20 rule."""
+    data = _flooded_trailer_manifest(6)
+    issues = lint_manifest(ProjectManifest.model_validate(data))
+    codes = [(i.severity, i.code) for i in issues]
+    assert ("error", "too_many_two_char_scenes") in codes
+    issue = next(i for i in issues if i.code == "too_many_two_char_scenes")
+    assert issue.scene_id is None  # the defect is the reel, not one scene
+
+
+def test_trailer_pacing_rule_allows_compliant_ratio() -> None:
+    """4/12 (33%) two-character scenes sit under the 35% ceiling: clean."""
+    data = _flooded_trailer_manifest(4)
+    assert lint_manifest(ProjectManifest.model_validate(data)) == []
+
+
+def test_trailer_pacing_rule_ignores_short_and_story_reels() -> None:
+    """The pacing rule judges trailer reels of 12+ scenes only: a story-mode
+    flood and a short trailer never fire it."""
+    story = _flooded_trailer_manifest(6, style_mode="story")
+    assert (
+        "too_many_two_char_scenes"
+        not in [i.code for i in lint_manifest(ProjectManifest.model_validate(story))]
+    )
+    data = _two_fighter_manifest()
+    scenes = [
+        make_scene(scene_id=index + 1, duration_sec=2.5, character_refs=["levi_ackerman", "meruem"])
+        for index in range(8)
+    ]
+    data["scenes"] = scenes
+    assert (
+        "too_many_two_char_scenes"
+        not in [i.code for i in lint_manifest(ProjectManifest.model_validate(data))]
+    )
+
+
+# ---------------------------------------------------------------------------
+# 7. Determinism
+# ---------------------------------------------------------------------------
+
+
+def test_lint_is_deterministic() -> None:
+    data = make_manifest(combat_rules="melee only, no beams")
+    data["scenes"][0]["motion_prompt"] = "his eyes dart around, mouth closed, no talking"
+    manifest = ProjectManifest.model_validate(data)
+    first = lint_manifest(manifest)
+    second = lint_manifest(manifest)
+    assert [i.model_dump() for i in first] == [i.model_dump() for i in second]
+
+
+# ---------------------------------------------------------------------------
+# 8. Director self-correction integration
+# ---------------------------------------------------------------------------
+
+
+class _FakeCompletions:
+    def __init__(self, responses: list[str]) -> None:
+        self._responses = responses
+        self._index = 0
+        self.calls: list[dict[str, Any]] = []
+
+    def create(self, **kwargs: Any) -> SimpleNamespace:
+        self.calls.append(kwargs)
+        content = self._responses[min(self._index, len(self._responses) - 1)]
+        self._index += 1
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=content))]
+        )
+
+
+class _FakeOpenAIClient:
+    def __init__(self, responses: list[str]) -> None:
+        self.chat = SimpleNamespace(completions=_FakeCompletions(responses))
+
+
+def _hallucinated_manifest_dict() -> dict:
+    """Schema-valid but lint-erroneous: bald profile + a mane in the prompt."""
+    data = make_manifest(
+        character_profiles={"levi_ackerman": "bald shell-headed creature, no head hair"},
+    )
+    data["scenes"][0]["image_prompt"] = (
+        "the bald shell-headed creature whips a long golden mane through the dust"
+    )
+    return data
+
+
+def test_director_feeds_lint_errors_into_correction_loop() -> None:
+    """A schema-valid manifest with lint ERRORS is never accepted: the errors
+    ride the self-correction loop exactly like a Pydantic ValidationError and
+    the second (clean) reply wins."""
+    bad = json.dumps(_hallucinated_manifest_dict())
+    good = json.dumps(make_manifest())
+    client = _FakeOpenAIClient([bad, good])
+    manifest = director.generate_manifest(
+        "idea", settings=make_settings(), client=client
+    )
+    assert manifest.project_id == "lint_test"
+    calls = client.chat.completions.calls
+    assert len(calls) == 2
+    # The correction message names the anti-hallucination contract + the error.
+    correction = calls[1]["messages"][-1]["content"]
+    assert "anti-hallucination" in correction
+    assert "profile_hair_contradiction" in correction or "mane" in correction
+
+
+def test_director_lint_warnings_do_not_block() -> None:
+    """Warnings are pacing/stylistic guidance: a manifest carrying one is
+    accepted on the first attempt."""
+    data = make_manifest()
+    data["scenes"][0]["motion_prompt"] = (
+        "Timed beats: 0.0-1.2s dash, 1.2-2.4s slash, 2.4-3.0s crouch"
+    )
+    client = _FakeOpenAIClient([json.dumps(data)])
+    manifest = director.generate_manifest(
+        "idea", settings=make_settings(), client=client
+    )
+    assert len(client.chat.completions.calls) == 1
+    assert manifest.project_id == "lint_test"
+
+
+def test_director_exhausts_attempts_on_persistent_lint_errors() -> None:
+    """Lint errors that never get fixed exhaust MAX_ATTEMPTS and raise
+    DirectorError (the manifest is never persisted)."""
+    bad = json.dumps(_hallucinated_manifest_dict())
+    client = _FakeOpenAIClient([bad])
+    with pytest.raises(director.DirectorError) as exc_info:
+        director.generate_manifest("idea", settings=make_settings(), client=client)
+    assert len(client.chat.completions.calls) == director.MAX_ATTEMPTS
+    last_error = str(exc_info.value)
+    assert "failed after" in last_error
+    assert "mane" in last_error  # the persistent lint error is reported
+
+
+def test_director_revise_rejects_lint_errors(tmp_path: Path) -> None:
+    """The revision loop applies the same contract: a revision reintroducing
+    an I2V poison is retried; the clean second reply is persisted."""
+    project_dir = tmp_path / "revise_lint"
+    project_dir.mkdir()
+    (project_dir / "manifest.json").write_text(
+        json.dumps(make_manifest(), indent=2), encoding="utf-8"
+    )
+    poisoned = json.dumps(
+        {
+            "scenes": [
+                {
+                    "scene_id": 2,
+                    "motion_prompt": "mouth closed, no talking — then he screams",
+                }
+            ]
+        }
+    )
+    cleaned = json.dumps({"scenes": [{"scene_id": 2, "sfx_cue": "wind howling"}]})
+    client = _FakeOpenAIClient([poisoned, cleaned])
+    manifest = director.revise_scenes(
+        project_dir,
+        "ajusta la escena 2",
+        scene_ids=[2],
+        client=client,
+        settings=make_settings(),
+    )
+    calls = client.chat.completions.calls
+    assert len(calls) == 2
+    assert "anti-hallucination" in calls[1]["messages"][-1]["content"]
+    assert manifest.scenes[1].sfx_cue == "wind howling"
+
+
+def test_director_normalizes_single_ref_picture_mentions() -> None:
+    """A one-character scene writing 'picture 2/3' (the audit trailer did it
+    in every two-character prompt) is remapped to picture 1 BEFORE the lint
+    contract runs: the hallucinating first reply is accepted, repaired."""
+    data = make_manifest()
+    data["scenes"][0]["image_prompt"] = (
+        "levi alone in the rain, picture 2 out of frame, picture 3 too"
+    )
+    data["scenes"][0]["motion_prompt"] = "the camera orbits picture 2 slowly"
+    client = _FakeOpenAIClient([json.dumps(data)])
+    manifest = director.generate_manifest(
+        "idea", settings=make_settings(), client=client
+    )
+    assert len(client.chat.completions.calls) == 1
+    assert "picture 1 out of frame" in manifest.scenes[0].image_prompt
+    assert "picture 2" not in manifest.scenes[0].image_prompt
+    assert "picture 1" in manifest.scenes[0].motion_prompt
+
+
+def test_director_normalizer_leaves_v2v_picture_slots_alone() -> None:
+    """v2v scenes are untouched: the source frame occupies picture 1 there,
+    so 'picture 2' is a legitimate cast-portrait reference (the linter's v2v
+    limit agrees)."""
+    data = make_manifest(v2v_mode=True)
+    data["scenes"][0]["image_prompt"] = "picture 2's exact face re-lit over picture 1"
+    client = _FakeOpenAIClient([json.dumps(data)])
+    manifest = director.generate_manifest(
+        "idea", settings=make_settings(), client=client
+    )
+    assert len(client.chat.completions.calls) == 1
+    assert "picture 2's exact face" in manifest.scenes[0].image_prompt
+
+
+def test_director_revise_normalizes_picture_refs(tmp_path: Path) -> None:
+    """The revision loop runs the same deterministic repair: a patch writing
+    'picture 2' into the one-character scene is remapped to picture 1 and
+    accepted on the first attempt."""
+    project_dir = tmp_path / "revise_pics"
+    project_dir.mkdir()
+    (project_dir / "manifest.json").write_text(
+        json.dumps(make_manifest(), indent=2), encoding="utf-8"
+    )
+    patch = json.dumps(
+        {
+            "scenes": [
+                {
+                    "scene_id": 1,
+                    "image_prompt": "levi alone in the rain, picture 2 out of frame",
+                }
+            ]
+        }
+    )
+    client = _FakeOpenAIClient([patch])
+    manifest = director.revise_scenes(
+        project_dir,
+        "reencuadre",
+        scene_ids=[1],
+        client=client,
+        settings=make_settings(),
+    )
+    assert len(client.chat.completions.calls) == 1
+    assert "picture 1" in manifest.scenes[0].image_prompt
+    assert "picture 2" not in manifest.scenes[0].image_prompt
+
+
+# ---------------------------------------------------------------------------
+# 9. studio validate CLI surface
+# ---------------------------------------------------------------------------
+
+
+def _validate_project(tmp_path: Path, data: dict) -> Path:
+    project_dir = tmp_path / "lint_cli"
+    project_dir.mkdir()
+    (project_dir / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+    return project_dir
+
+
+def test_validate_reports_lint_clean_manifest(tmp_path: Path) -> None:
+    project_dir = _validate_project(tmp_path, make_manifest())
+    result = CliRunner().invoke(cli.app, ["validate", str(project_dir)])
+    assert result.exit_code == 0, result.output
+    assert "no anti-hallucination issues" in result.output
+
+
+def test_validate_prints_lint_table_and_strict_fails(tmp_path: Path) -> None:
+    project_dir = _validate_project(tmp_path, _hallucinated_manifest_dict())
+    runner = CliRunner()
+    # Without --strict: report-only, exit 0.
+    result = runner.invoke(cli.app, ["validate", str(project_dir)])
+    assert result.exit_code == 0, result.output
+    assert "profile_hair_contradiction" in result.output
+    assert "1 error(s)" in result.output
+    # With --strict: error-severity findings exit 1 (CI gate).
+    strict = runner.invoke(cli.app, ["validate", str(project_dir), "--strict"])
+    assert strict.exit_code == 1

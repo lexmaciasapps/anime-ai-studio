@@ -36,6 +36,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -941,15 +942,44 @@ def _build_previs_user_prompt(manifest: ProjectManifest) -> str:
     return "\n".join(lines)
 
 
+def _default_camera_z(image_prompt: str) -> float:
+    """Deterministic camera distance (world metres) from the framing words.
+
+    ``close-up`` -> 2.6 m, ``wide``/``long shot``/``establishing`` -> 8.0 m,
+    anything else -> 4.5 m (medium). "widescreen" is a FORMAT clause
+    (16:9 reels), never a wide-shot framing cue, so it is stripped first.
+    """
+    text = image_prompt.lower()
+    if "close-up" in text or "close up" in text or "extreme close" in text:
+        return 2.6
+    framing = text.replace("widescreen", "")
+    if "wide" in framing or "long shot" in framing or "establishing" in framing:
+        return 8.0
+    return 4.5
+
+
 def _default_shot(scene: Scene) -> PrevisShot:
-    """Deterministic fallback shot: characters in a line, default eye-level rig."""
+    """Deterministic fallback shot with the sacred 180-degree fight blocking.
+
+    Two characters ALWAYS face each other across the axis: the FIRST ref
+    attacks from screen LEFT (x=-2.2, facing_deg=90 toward +X), the second
+    defends/counters from screen RIGHT (x=+2.2, facing_deg=-90 toward -X).
+    The camera sits at the framing distance the image_prompt asks for
+    (:func:`_default_camera_z`). One character or none keeps the centered
+    eye-level line-up.
+    """
     refs = scene.character_refs
-    actors: list[PrevisActor] = []
     count = len(refs)
+    actors: list[PrevisActor] = []
+    if count == 2:
+        layout = [(-2.2, 90.0), (2.2, -90.0)]
+    else:
+        layout = [((index - (count - 1) / 2.0) * 1.6, 0.0) for index in range(count)]
     for index, slug in enumerate(refs):
-        x = (index - (count - 1) / 2.0) * 1.6
-        actors.append(PrevisActor(name=slug, position=[x, 0.0, 0.0]))
-    return PrevisShot(scene_id=scene.scene_id, actors=actors, camera=PrevisCamera())
+        x, facing = layout[index]
+        actors.append(PrevisActor(name=slug, position=[x, 0.0, 0.0], facing_deg=facing))
+    camera = PrevisCamera(position=[0.0, 1.6, _default_camera_z(scene.image_prompt)])
+    return PrevisShot(scene_id=scene.scene_id, actors=actors, camera=camera)
 
 
 def _align_raw_scenes(raw: Any, manifest: ProjectManifest) -> list[PrevisShot]:
@@ -1013,8 +1043,10 @@ def generate_previs_plan(
             # Qwen4 on Strata: thinking OFF for pre-vis. The plan is rigid
             # JSON staging — a <think> block only burns tokens (and with
             # max_tokens=4096 it truncated 12-18 scene plans into the
-            # deterministic fallback). 8192 leaves room for the full episode.
-            max_tokens=8192,
+            # deterministic fallback). 16384 leaves room for the FULL
+            # episode: trailer fight reels plan 24-32 scenes and 8192
+            # truncated those too.
+            max_tokens=16384,
             extra_body={"top_k": 20, "reasoning_effort": "none"},
         )
         raw = response.choices[0].message.content or ""
@@ -1046,7 +1078,7 @@ def generate_previs_plan(
 
 
 # ---------------------------------------------------------------------------
-# build_previs: orchestration + idempotent prompt stamping
+# build_previs: orchestration + render-time Framing injection (no manifest stamping)
 # ---------------------------------------------------------------------------
 
 
@@ -1107,12 +1139,16 @@ def build_previs(
 
     Generates (or repairs) the 3D plan, rasterizes depth + blocking PNGs into
     ``00_previs/`` (skipping existing assets unless ``force``), writes
-    ``00_previs/viewer.html``, persists the asset paths on the manifest and —
-    when ``apply_prompts`` — injects the numeric ``Framing:`` clause into
-    every scene's ``image_prompt``. The LLM plan is cached to
-    ``00_previs/previs.json`` and reused on later runs; ``force`` regenerates
-    it. An unrepairable LLM plan falls back to deterministic default shots:
-    the pre-vis never blocks the pipeline.
+    ``00_previs/viewer.html`` and persists the asset paths on the manifest.
+    The LLM plan is cached to ``00_previs/previs.json`` and reused on later
+    runs; ``force`` regenerates it. An unrepairable LLM plan falls back to
+    deterministic default shots: the pre-vis never blocks the pipeline.
+
+    Framing injection is IN-MEMORY at render time: the cached plan feeds
+    :func:`studio.comfy._framed_scene_prompt`, which derives the numeric
+    ``Framing:`` clause per scene when its keyframe renders. The manifest's
+    ``image_prompt`` is never stamped or persisted anymore; ``apply_prompts``
+    remains for backward compatibility as a vestigial no-op.
     """
     project_dir = Path(project_dir)
     manifest = load_manifest(project_dir)
@@ -1135,9 +1171,18 @@ def build_previs(
     if plan is None:
         try:
             plan = generate_previs_plan(manifest, client=client, settings=settings)
-        except PrevisError:
+        except PrevisError as exc:
             # Deterministic fallback. Deliberately NOT cached: a transient
-            # LLM failure must not pin the degraded plan until --force.
+            # LLM failure must not pin the degraded plan until --force. The
+            # degradation is NEVER silent: blocking/camera are generic, so
+            # the operator must SEE that the plan fell back.
+            warnings.warn(
+                f"previs LLM plan failed ({exc}); using deterministic default "
+                "shots — blocking and camera are generic until a rerun with "
+                "--force succeeds",
+                RuntimeWarning,
+                stacklevel=2,
+            )
             plan = PrevisPlan(
                 project_id=manifest.project_id,
                 aspect_ratio=manifest.aspect_ratio,
@@ -1157,11 +1202,13 @@ def build_previs(
             render_shot_previs(shot, manifest.aspect_ratio, depth_path, block_path)
         scene.previs_depth_path = depth_rel
         scene.previs_blocking_path = block_rel
-        if apply_prompts:
-            directive = derive_camera_directive(shot, manifest.aspect_ratio)
-            scene.image_prompt = _stamp_camera_rig(
-                scene.image_prompt, directive, manifest.color_atmosphere
-            )
+        # Framing injection moved to render time (in-memory): the cached
+        # previs.json plan feeds comfy._framed_scene_prompt, which derives
+        # the numeric 'Framing:' clause per scene when its keyframe renders.
+        # The manifest's image_prompt is NEVER stamped/persisted anymore
+        # (the old build-time stamp polluted the manifest and needed
+        # idempotent stripping on every re-stamp). ``apply_prompts`` stays
+        # in the signature for backward compatibility as a no-op.
     write_threejs_viewer(plan, previs_dir / "viewer.html")
     persist_manifest(project_dir, manifest)
     return plan

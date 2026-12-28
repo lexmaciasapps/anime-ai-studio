@@ -45,3 +45,8 @@ assets/*
 *.jpg
 *.jpeg
 *.webp
+
+# Proyectos locales y notas de prompts
+projects/
+bloque*.txt
+Bloque*.txt

@@ -83,6 +83,19 @@ def test_supervisor_prompts_pin_ref_portrait_priority_rule() -> None:
     assert normalized_rule in " ".join(supervisor.SUPERVISOR_LOCAL_INSTRUCTIONS.split())
 
 
+def test_supervisor_prompts_name_the_v3_absurd_artifacts() -> None:
+    """adult_gon_vs_meruem v3 audit: split collages, floating disembodied
+    heads and frozen mid-air poses slipped past the supervisor — BOTH prompt
+    routes now name them under absurd_artifact."""
+    for prompt in (
+        supervisor.SUPERVISOR_SYSTEM_PROMPT,
+        supervisor.SUPERVISOR_LOCAL_INSTRUCTIONS,
+    ):
+        assert "split collage" in prompt
+        assert "floating disembodied head" in prompt
+        assert "frozen mid-air" in prompt
+
+
 def _png_bytes(color: tuple[int, int, int] = (140, 20, 20)) -> bytes:
     buffer = io.BytesIO()
     PILImage.new("RGB", (8, 8), color).save(buffer, format="PNG")
@@ -488,6 +501,248 @@ def test_supervise_gemini_clean_report_renders_nothing(
     assert rendered == []
     assert manifest.scenes[0].image_status == "rendered"
     assert manifest.scenes[0].seed is not None
+
+
+# ---------------------------------------------------------------------------
+# 3b. fixed_motion_prompt: clip-direction fixes ride the same issue flow
+# ---------------------------------------------------------------------------
+
+
+def test_supervisor_prompts_carry_fixed_motion_prompt() -> None:
+    """``fixed_motion_prompt`` is pinned in BOTH prompt routes and the Gemini
+    structured-output schema: whichever backend judges the clip, it can emit
+    a replacement motion_prompt (ghost cut, wrong screen direction,
+    aggressive eye/mouth motion)."""
+    assert "fixed_motion_prompt" in supervisor.SUPERVISOR_SYSTEM_PROMPT
+    assert "fixed_motion_prompt" in supervisor.SUPERVISOR_LOCAL_INSTRUCTIONS
+    schema = supervisor._gemini_issue_schema()
+    props = schema["properties"]["issues"]["items"]["properties"]
+    assert "fixed_motion_prompt" in props
+    # Optional field: issues without it stay valid (backward compatibility).
+    assert "fixed_motion_prompt" not in schema["properties"]["issues"]["items"]["required"]
+
+
+def test_supervise_motion_only_fix_rewrites_motion_without_rerendering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An issue carrying ONLY ``fixed_motion_prompt`` (the keyframe itself is
+    fine, the clip direction is defective) rewrites ``motion_prompt`` and
+    flips ``clip_status`` to ``needs_redo`` — NO keyframe re-render, but the
+    manifest IS persisted (a motion-only fix must survive the process)."""
+    manifest = _manifest([_scene().model_dump()])
+    project = _project(tmp_path, manifest, keyframes=(1,), refs=("levi_ackerman",))
+    settings = make_settings(
+        gemini_api_key="test-key", gemini_model="gemini-test", vision_device="cpu"
+    )
+    fixed_motion = (
+        "single continuous slow push-in, the soldier holds his ground while "
+        "the titan's hand descends; no cut, no camera reversal"
+    )
+    client = _FakeGeminiClient(
+        [
+            _gemini_response(
+                [
+                    {
+                        "scene_id": 1,
+                        "defect": "absurd_artifact",
+                        "reason": "ghost cut into the ending frame",
+                        "fixed_image_prompt": "",
+                        "fixed_motion_prompt": fixed_motion,
+                    }
+                ]
+            )
+        ]
+    )
+    rendered = _record_render(monkeypatch)
+
+    result = supervise_keyframes(
+        project,
+        manifest,
+        settings=settings,
+        gemini_client=client,
+    )
+
+    assert result["backend"] == "gemini"
+    assert result["fixed_scenes"] == []  # no image rewrite -> no image re-render
+    assert rendered == []
+    scene = manifest.scenes[0]
+    assert scene.motion_prompt == fixed_motion
+    assert scene.clip_status == "needs_redo"
+    # The image side stays untouched (the keyframe was fine).
+    assert scene.image_status == "rendered"
+    assert scene.seed == 4242
+    # ... and the motion fix survived on disk.
+    on_disk = json.loads((project / "manifest.json").read_text(encoding="utf-8"))
+    assert on_disk["scenes"][0]["motion_prompt"] == fixed_motion
+    assert on_disk["scenes"][0]["clip_status"] == "needs_redo"
+
+
+def test_supervise_combined_fix_applies_image_and_motion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An issue carrying BOTH corrected prompts rewrites the image prompt
+    (atmosphere re-stamped, needs_redo, re-rendered) AND the motion prompt
+    (clip_status needs_redo) in one pass."""
+    manifest = _manifest([_scene().model_dump()])
+    project = _project(tmp_path, manifest, keyframes=(1,), refs=("levi_ackerman",))
+    settings = make_settings(
+        gemini_api_key="test-key", gemini_model="gemini-test", vision_device="cpu"
+    )
+    fixed_prompt = "Photorealistic 35mm medium shot, exact face from the REF: levi_ackerman"
+    fixed_motion = "one continuous defensive block, no ghost cut"
+    client = _FakeGeminiClient(
+        [
+            _gemini_response(
+                [
+                    {
+                        "scene_id": 1,
+                        "defect": "identity_mismatch",
+                        "reason": "the face does not match the REF portrait",
+                        "fixed_image_prompt": fixed_prompt,
+                        "fixed_motion_prompt": fixed_motion,
+                    }
+                ]
+            )
+        ]
+    )
+    rendered = _record_render(monkeypatch)
+
+    result = supervise_keyframes(
+        project,
+        manifest,
+        settings=settings,
+        gemini_client=client,
+    )
+
+    assert result["fixed_scenes"] == [1]
+    assert rendered == [1]
+    scene = manifest.scenes[0]
+    assert scene.image_prompt == f"{fixed_prompt} Color atmosphere: {ATMOSPHERE}."
+    assert scene.motion_prompt == fixed_motion
+    assert scene.image_status == "needs_redo"
+    assert scene.clip_status == "needs_redo"
+
+
+def test_local_vlm_verdict_carries_fixed_motion_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The local VLM route parses ``fixed_motion_prompt`` from the verdict
+    JSON exactly like ``fixed_image_prompt`` and applies it through the same
+    ``_apply_fixes`` path (motion-only: no keyframe re-render)."""
+    manifest = _manifest([_scene().model_dump()])
+    project = _project(tmp_path, manifest, keyframes=(1,))
+    settings = make_settings(vision_device="cpu", vision_model="test/vlm")
+    fixed_motion = "continuous lateral tracking shot, no direction reversal"
+    processor = _QueueVLMProcessor(
+        [
+            json.dumps(
+                {
+                    "pass": False,
+                    "defect": "absurd_artifact",
+                    "reason": "ghost cut mid-clip",
+                    "fixed_image_prompt": "",
+                    "fixed_motion_prompt": fixed_motion,
+                }
+            )
+        ]
+    )
+    rendered = _record_render(monkeypatch)
+
+    result = supervise_keyframes(
+        project,
+        manifest,
+        settings=settings,
+        use_gemini=False,
+        vlm_model=_FakeVLMModel(),
+        vlm_processor=processor,
+    )
+
+    assert result["backend"] == "local_vlm"
+    assert result["fixed_scenes"] == []
+    assert rendered == []
+    scene = manifest.scenes[0]
+    assert scene.motion_prompt == fixed_motion
+    assert scene.clip_status == "needs_redo"
+
+
+def _fake_sheet_recorder(
+    built: list[tuple[int, str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Replace ``build_contact_sheet`` with a recorder: (n_cells, dest name)
+    per call, writing a tiny real JPEG so ``Part.from_bytes`` stays happy."""
+
+    def _fake_sheet(entries: Any, dest: Path, **kwargs: Any) -> Path:
+        built.append((len(entries), Path(dest).name))
+        dest = Path(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        PILImage.new("RGB", (8, 8), (10, 10, 10)).save(dest, format="JPEG")
+        return dest
+
+    monkeypatch.setattr(supervisor, "build_contact_sheet", _fake_sheet)
+
+
+def test_gemini_keyframe_sheets_split_at_sixteen_cells(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Episodes with more than 16 keyframes split the keyframe contact sheet
+    into several sheets (keyframes_sheet_1.jpg, keyframes_sheet_2.jpg, ...)
+    of at most 16 cells each — beyond that density Gemini stops reading the
+    faces at sheet scale. Sheet order, image-part count and the sheet_note
+    numbering follow the split."""
+    scenes = [_scene(scene_id=i, duration_sec=2.5).model_dump() for i in range(1, 25)]
+    manifest = _manifest(scenes)
+    project = _project(tmp_path, manifest, keyframes=tuple(range(1, 25)))
+    settings = make_settings(gemini_api_key="k", gemini_model="gemini-test")
+
+    built: list[tuple[int, str]] = []
+    _fake_sheet_recorder(built, monkeypatch)
+    client = _FakeGeminiClient([_gemini_response([], summary="all keyframes match")])
+
+    result = supervise_keyframes(
+        project, manifest, settings=settings, gemini_client=client
+    )
+
+    assert result["backend"] == "gemini"
+    # 24 keyframes -> 2 keyframe sheets (16 + 8) + 1 cast sheet.
+    assert built == [
+        (16, "keyframes_sheet_1.jpg"),
+        (8, "keyframes_sheet_2.jpg"),
+        (1, "refs_sheet.jpg"),
+    ]
+    contents = client.models.calls[0]["contents"]
+    image_parts = [p for p in contents if getattr(p, "inline_data", None) is not None]
+    text_parts = [p for p in contents if getattr(p, "text", None)]
+    assert len(image_parts) == 3  # 2 keyframe sheets + 1 cast sheet
+    note = text_parts[0].text
+    assert "Images 1-2: KEYFRAME contact sheets" in note
+    assert "at most 16 cells each" in note
+    assert "Image 3: CAST IDENTITY contact sheet" in note
+
+
+def test_gemini_keyframe_sheet_boundary_16_stays_single(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exactly 16 keyframes is still ONE sheet (the historical name
+    keyframes_sheet.jpg): the split only fires BEYOND the 16-cell cap."""
+    scenes = [_scene(scene_id=i, duration_sec=2.5).model_dump() for i in range(1, 17)]
+    manifest = _manifest(scenes)
+    project = _project(tmp_path, manifest, keyframes=tuple(range(1, 17)))
+    settings = make_settings(gemini_api_key="k", gemini_model="gemini-test")
+
+    built: list[tuple[int, str]] = []
+    _fake_sheet_recorder(built, monkeypatch)
+    client = _FakeGeminiClient([_gemini_response([], summary="all keyframes match")])
+
+    result = supervise_keyframes(
+        project, manifest, settings=settings, gemini_client=client
+    )
+
+    assert result["backend"] == "gemini"
+    assert built == [(16, "keyframes_sheet.jpg"), (1, "refs_sheet.jpg")]
+    contents = client.models.calls[0]["contents"]
+    text_parts = [p for p in contents if getattr(p, "text", None)]
+    assert "Image 1: KEYFRAME contact sheet" in text_parts[0].text
+    assert "Image 2: CAST IDENTITY contact sheet" in text_parts[0].text
 
 
 # ---------------------------------------------------------------------------

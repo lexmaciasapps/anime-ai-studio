@@ -57,9 +57,15 @@ def test_duration_1_2_accepted() -> None:
     assert scene.duration_sec == 1.2
 
 
+def test_duration_0_8_accepted() -> None:
+    """Buzzy pacing floor lowered to 0.8 s (snap-cut scenes)."""
+    scene = Scene(**_scene_kwargs(duration_sec=0.8))
+    assert scene.duration_sec == 0.8
+
+
 def test_duration_below_floor_rejected() -> None:
     with pytest.raises(ValidationError):
-        Scene(**_scene_kwargs(duration_sec=1.1))
+        Scene(**_scene_kwargs(duration_sec=0.7))
 
 
 def test_duration_ceiling_kept() -> None:

@@ -34,6 +34,7 @@ from studio.gemini_director import (
     save_fallback_plan_prompt,
     timestamp_to_sec,
 )
+from studio.linter import lint_manifest
 from studio.previs import build_previs
 from studio.refs import ensure_character_refs
 from studio.schemas import AssetStatus, ProjectManifest, slug_from_idea, slugify_name
@@ -830,14 +831,60 @@ def validate(
         Path,
         typer.Argument(exists=True, file_okay=False, help="Project directory (with manifest.json)."),
     ],
+    strict: Annotated[
+        bool,
+        typer.Option(
+            "--strict",
+            help=(
+                "Exit 1 when the anti-hallucination linter reports any "
+                "error-severity issue (warnings never fail the run)."
+            ),
+        ),
+    ] = False,
 ) -> None:
-    """Validate a project's manifest.json against the ProjectManifest schema."""
+    """Validate a project's manifest.json against the ProjectManifest schema.
+
+    Also runs the deterministic anti-hallucination linter
+    (:func:`studio.linter.lint_manifest`): profile contradictions, I2V
+    motion poisons, off-canon combat attacks and unclosed subtitle signs are
+    printed in a Rich table. ``--strict`` turns error-severity findings into
+    exit code 1 (CI gate); without it the run still exits 0 and only reports.
+    """
     manifest = _load_manifest(project_dir)
     total = sum(scene.duration_sec for scene in manifest.scenes)
     console.print(f"[green]OK[/green] {escape(manifest.project_id)}: manifest is valid")
     console.print(f"  title: {escape(manifest.title)}")
     console.print(f"  scenes: {len(manifest.scenes)}")
     console.print(f"  total duration: {total:.1f}s (target {manifest.target_duration_sec}s)")
+    issues = lint_manifest(manifest)
+    if not issues:
+        console.print("[green]Lint: no anti-hallucination issues.[/green]")
+        return
+    table = Table(title="Anti-hallucination lint")
+    table.add_column("scene")
+    table.add_column("severity")
+    table.add_column("code")
+    table.add_column("message", max_width=80)
+    errors = 0
+    for issue in issues:
+        if issue.severity == "error":
+            errors += 1
+            style = "red"
+        else:
+            style = "yellow"
+        table.add_row(
+            f"scene {issue.scene_id:02d}" if issue.scene_id is not None else "(manifest)",
+            f"[{style}]{issue.severity}[/{style}]",
+            issue.code,
+            escape(issue.message),
+        )
+    console.print(table)
+    console.print(
+        f"[yellow]{errors} error(s), {len(issues) - errors} warning(s).[/yellow]"
+        + (" [red]--strict: failing.[/red]" if strict and errors else "")
+    )
+    if strict and errors:
+        raise typer.Exit(code=1)
 
 
 @app.command()
@@ -961,7 +1008,11 @@ def previs(
         bool,
         typer.Option(
             "--apply-prompts/--no-apply-prompts",
-            help="Stamp the numeric Framing clause into every scene image_prompt.",
+            help=(
+                "Vestigial no-op kept for backward compatibility: the Framing "
+                "clause is now injected in-memory at render time, never "
+                "stamped into the manifest."
+            ),
         ),
     ] = True,
     force: Annotated[
@@ -969,7 +1020,7 @@ def previs(
         typer.Option("--force", help="Re-render pre-vis assets even when they already exist."),
     ] = False,
 ) -> None:
-    """FASE B: build the 3D spatial pre-vis (depth + blocking PNGs, Three.js viewer, Framing prompts)."""
+    """FASE B: build the 3D spatial pre-vis (depth + blocking PNGs, Three.js viewer)."""
     plan = build_previs(project_dir, apply_prompts=apply_prompts, force=force)
     console.print(
         f"[green]Pre-vis built:[/green] {len(plan.scenes)} shot(s) blocked in "
@@ -1007,6 +1058,17 @@ def cast(
     no_unload: Annotated[
         bool,
         typer.Option("--no-unload", help="Skip the Strata VRAM unload handshake."),
+    ] = False,
+    body_sheets: Annotated[
+        bool,
+        typer.Option(
+            "--body-sheets",
+            help=(
+                "Also render a headless full-body costume sheet "
+                "(00_refs/<slug>_body.png) per cast portrait for Ref2VA "
+                "wardrobe/silhouette reference."
+            ),
+        ),
     ] = False,
 ) -> None:
     """Stage A: turn anime references into live-action portraits (00_refs/<slug>_real.png)."""
@@ -1060,6 +1122,7 @@ def cast(
             force=force,
             character_profiles=manifest.character_profiles,
             note=note,
+            with_body_sheets=body_sheets,
         )
     finally:
         client.close()
@@ -1162,6 +1225,17 @@ def render(
                 "Skip the auto-QA keyframe audit (VLM defect check + one "
                 "smart retry per failed keyframe) that normally runs after "
                 "the images stage."
+            ),
+        ),
+    ] = False,
+    no_clip_qa: Annotated[
+        bool,
+        typer.Option(
+            "--no-clip-qa",
+            help=(
+                "Skip the clip-level auto-QA (three-frame VLM defect check "
+                "+ one smart retry per failed clip) that normally runs after "
+                "the clips stage."
             ),
         ),
     ] = False,
@@ -1452,6 +1526,16 @@ def render(
                         f"[green]Supervisor ({sup_backend}): all keyframes "
                         "match.[/green]"
                     )
+            # Storyboard review gallery: point the operator at the one-file
+            # approval page (refreshed by render_images at the end of the
+            # stage) so the whole storyboard gets a human eyeball BEFORE any
+            # clip spends GPU time on it.
+            review_page = project_dir / "01_images" / "review.html"
+            if review_page.is_file():
+                console.print(
+                    f"[green]Storyboard review: {review_page}[/green] — "
+                    "xdg-open it and approve every keyframe before clips."
+                )
         # FASE A Continuity Engine: on the clips stage, top up ONLY the plates
         # genuinely missing (force=False — approved anchors are never
         # re-rendered). An "all" run already rendered them in the images
@@ -1495,6 +1579,55 @@ def render(
             failures += _print_results(
                 "clips", _result_rows(clip_results, lambda r: f"scene {r.scene_id:02d}")
             )
+            # Clip-level auto-QA: audit every rendered clip with the local VLM
+            # (three frames per clip at 20%/55%/85% of the real duration) and
+            # smart-retry the failures ONCE (fresh seed; aggressive eye/mouth
+            # motion clauses stripped for eye/physics defects) BEFORE the clip
+            # feeds the assembly. Single --scene runs skip it: a targeted
+            # re-render is already deliberate. Runs that rendered nothing new
+            # skip it too: clips already approved on disk are never
+            # re-audited, so no VLM is loaded.
+            if not no_clip_qa and scene is None and settings.vision_enabled:
+                if any(r.status == "rendered" for r in clip_results):
+                    console.print("Clip auto-QA: auditing clips (one VLM load) ...")
+                    verdicts, retries = comfy.run_clip_qa(
+                        project_dir,
+                        manifest,
+                        settings=settings,
+                        no_unload=no_unload,
+                        client=client,
+                        width=width,
+                        height=height,
+                        hq=hq,
+                        use_vace=vace,
+                        video_backend=backend,
+                    )
+                    failed = [verdict for verdict in verdicts if not verdict["pass"]]
+                    if not verdicts:
+                        console.print(
+                            "[yellow]Clip auto-QA: no clips on disk to audit.[/yellow]"
+                        )
+                    elif not failed:
+                        console.print(
+                            f"[green]Clip auto-QA: {len(verdicts)} clip(s) "
+                            "passed.[/green]"
+                        )
+                    else:
+                        console.print(
+                            f"[yellow]Clip auto-QA: {len(failed)} clip(s) failed "
+                            "— smart-retrying once ...[/yellow]"
+                        )
+                        for verdict in failed:
+                            console.print(
+                                f"  scene {verdict['scene_id']:02d}: "
+                                f"[red]{verdict['defect']}[/red] — {verdict['reason']}"
+                            )
+                        failures += _print_results(
+                            "clip qa retry",
+                            _result_rows(retries, lambda r: f"scene {r.scene_id:02d}"),
+                        )
+                else:
+                    console.print("Clip auto-QA: skipped (no new clips rendered).")
     finally:
         client.close()
     console.print("Freeing ComfyUI memory ...")
@@ -1573,6 +1706,79 @@ def audit(
         )
     else:
         console.print(f"[green]All {len(verdicts)} keyframe(s) passed.[/green]")
+
+
+@app.command("audit-clips")
+def audit_clips_cmd(
+    project_dir: Annotated[
+        Path,
+        typer.Argument(exists=True, file_okay=False, help="Project directory (with manifest.json)."),
+    ],
+    no_unload: Annotated[
+        bool,
+        typer.Option("--no-unload", help="Skip the Strata VRAM unload handshake."),
+    ] = False,
+) -> None:
+    """Clip auto-QA: audit every rendered clip with the local VLM, mark failures needs_redo.
+
+    One VLM load reviews every clip on disk through three extracted frames
+    (20% / 55% / 85% of the clip's real duration) against the cast reference
+    portraits, checking five mid-clip defects (identity_drift, eye_artifact,
+    wardrobe_morph, ghost_cut, physics_or_mouth_glitch). Failed clips are
+    marked ``needs_redo`` and the manifest is persisted; ``studio build``
+    (or ``studio render --stage clips``) then re-animates exactly those
+    clips once with a fresh seed (aggressive eye/mouth motion clauses
+    stripped for eye/physics defects). Verdicts are reported one line per
+    clip. This command is a pure audit: it never re-renders anything itself.
+    """
+    from studio.vision import audit_clips
+
+    manifest = _load_manifest(project_dir)
+    settings = get_settings()
+    if not settings.vision_enabled:
+        console.print(
+            "[yellow]Vision is disabled (VISION_ENABLED=false): "
+            "nothing to audit.[/yellow]"
+        )
+        return
+    console.print("Clip auto-QA: auditing clips (one VLM load) ...")
+    try:
+        verdicts = audit_clips(
+            project_dir, manifest, settings=settings, no_unload=no_unload
+        )
+    except Exception as exc:  # CLI boundary: report, don't traceback
+        console.print(f"[red]Clip auto-QA failed: {escape(str(exc))}[/red]")
+        raise typer.Exit(code=1) from exc
+    if not verdicts:
+        console.print("[yellow]No clips on disk to audit.[/yellow]")
+        return
+    table = Table(title="Clip audit")
+    table.add_column("scene")
+    table.add_column("verdict")
+    table.add_column("defect")
+    table.add_column("reason", max_width=72)
+    failed = 0
+    for verdict in verdicts:
+        if verdict["pass"]:
+            style, label = "green", "pass"
+        else:
+            failed += 1
+            style, label = "red", "FAIL"
+        table.add_row(
+            f"scene {verdict['scene_id']:02d}",
+            f"[{style}]{label}[/{style}]",
+            verdict["defect"],
+            escape(verdict["reason"]),
+        )
+    console.print(table)
+    if failed:
+        console.print(
+            f"[yellow]{failed} clip(s) failed and were marked "
+            "[bold]needs_redo[/bold]. Run [bold]studio build[/bold] to "
+            "smart-retry them once.[/yellow]"
+        )
+    else:
+        console.print(f"[green]All {len(verdicts)} clip(s) passed.[/green]")
 
 
 @app.command()
@@ -2059,6 +2265,20 @@ def build(
             ),
         ),
     ] = "auto",
+    foley_source: Annotated[
+        Literal["auto", "mmaudio", "h3"],
+        typer.Option(
+            "--foley-source",
+            help=(
+                "Which sound-design source owns the foley bed: 'auto' "
+                "(default) runs the MMAudio foley pass when its workflow is "
+                "installed and no H3 native audio replaces it, otherwise "
+                "keeps H3 native audio; 'mmaudio' always runs the MMAudio "
+                "pass; 'h3' never runs it (H3 native audio is the foley "
+                "source)."
+            ),
+        ),
+    ] = "auto",
     stop_after_images: Annotated[
         bool,
         typer.Option(
@@ -2085,6 +2305,16 @@ def build(
             help=(
                 "Skip the auto-QA keyframe audit (VLM defect check + one "
                 "smart retry per failed keyframe)."
+            ),
+        ),
+    ] = False,
+    no_clip_qa: Annotated[
+        bool,
+        typer.Option(
+            "--no-clip-qa",
+            help=(
+                "Skip the clip-level auto-QA (three-frame VLM defect check "
+                "+ one smart retry per failed clip) after the clips stage."
             ),
         ),
     ] = False,
@@ -2180,9 +2410,43 @@ def build(
         hq=hq,
         vace=vace,
         backend=backend,
+        no_clip_qa=no_clip_qa,
     )
-    if comfy.mmaudio_workflow_path() is not None and not h3_active:
-        foley(project_dir, scene=None, force=stage_all, no_unload=no_unload)
+    # Foley source selection (--foley-source). 'auto' keeps the historical
+    # behaviour: the MMAudio foley pass runs when its workflow is installed
+    # AND no H3 backend is active (H3 clips carry native stereo audio that
+    # replaces the foley pass on both H3 routes; the explicit --vace opt-in
+    # keeps the Wan VACE source-segment route on v2v projects, whose clips
+    # carry no native audio, so the foley pass must still run there).
+    # 'mmaudio' always runs the MMAudio pass; 'h3' never does.
+    run_foley = False
+    if foley_source == "auto":
+        run_foley = comfy.mmaudio_workflow_path() is not None and not h3_active
+    elif foley_source == "mmaudio":
+        run_foley = comfy.mmaudio_workflow_path() is not None
+        if not run_foley:
+            console.print(
+                "[yellow]--foley-source mmaudio requested but "
+                "workflows/mmaudio_api.json is not installed - skipping the "
+                "foley pass.[/yellow]"
+            )
+    else:  # h3
+        if not h3_active:
+            console.print(
+                "[yellow]--foley-source h3 requested but no H3 backend is "
+                "active - clips carry no native audio and no foley pass "
+                "runs.[/yellow]"
+            )
+    if run_foley:
+        # --foley-source mmaudio over an H3-active build must OVERWRITE the
+        # foley bed even without --stage-all: the operator explicitly asked
+        # for the MMAudio pass on a run that would otherwise skip it.
+        foley(
+            project_dir,
+            scene=None,
+            force=stage_all or (foley_source == "mmaudio" and h3_active),
+            no_unload=no_unload,
+        )
     if _music_pending(project_dir, stage_all=stage_all):
         music(project_dir, tags=None, lyrics=None, force=stage_all, no_unload=no_unload)
     subtitles(project_dir)

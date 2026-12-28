@@ -903,6 +903,61 @@ def test_render_cli_no_web_refs_skips_fetch_but_still_reconciles(
     assert calls == [("reconcile",), ("cast",), ("images",)]
 
 
+def test_render_cli_points_at_storyboard_review_gallery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """adult_gon_vs_meruem v3 armor: after the images stage the CLI prints
+    the path of the review.html gallery render_images just refreshed, so the
+    operator approves every keyframe with xdg-open BEFORE clips spend GPU
+    time. The print is guarded on the file existing (a failed/empty stage
+    never points at a missing page)."""
+    project_dir = _write_project(
+        tmp_path,
+        _manifest_dict(characters=["Levi Ackerman"]),
+        name="cli_gallery",
+    )
+    calls: list[tuple] = []
+    _patch_render_mocks(monkeypatch, calls)
+
+    def fake_render_images(project: Any, manifest: Any, **kwargs: Any) -> list:
+        # The real render_images refreshes this page at the end of the
+        # stage; the fake mirrors the observable effect only.
+        gallery = project / "01_images" / "review.html"
+        gallery.parent.mkdir(parents=True, exist_ok=True)
+        gallery.write_text("<html><body>gallery</body></html>", encoding="utf-8")
+        calls.append(("images",))
+        return []
+
+    monkeypatch.setattr(comfy, "render_images", fake_render_images)
+    # Keep Rich from wrapping the printed path across lines.
+    monkeypatch.setenv("COLUMNS", "300")
+    result = CliRunner().invoke(
+        cli.app,
+        ["render", str(project_dir), "--stage", "images", "--no-unload", "--no-qa"],
+    )
+    assert result.exit_code == 0, result.output
+    assert "Storyboard review:" in result.output
+    assert str(project_dir / "01_images" / "review.html") in result.output
+
+
+def test_render_cli_silent_when_gallery_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No review.html on disk (mocked empty stage) -> no gallery line."""
+    project_dir = _write_project(
+        tmp_path,
+        _manifest_dict(characters=["Levi Ackerman"]),
+        name="cli_no_gallery",
+    )
+    _patch_render_mocks(monkeypatch, [])
+    result = CliRunner().invoke(
+        cli.app,
+        ["render", str(project_dir), "--stage", "images", "--no-unload", "--no-qa"],
+    )
+    assert result.exit_code == 0, result.output
+    assert "Storyboard review:" not in result.output
+
+
 def test_cast_cli_reconciles_before_casting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

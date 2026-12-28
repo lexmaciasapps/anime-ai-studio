@@ -15,11 +15,13 @@ installed in this environment); and the model, the processor and the CUDA
 cache are released in a ``finally`` block so the next GPU stage never
 inherits VRAM.
 
-The module also owns the auto-QA pass (:func:`audit_keyframes`): one VLM
-load audits every generated keyframe for five objective defects (stray
-person, extra person, doll/laser eyes, burned-in text, broken colossal
-scale) and marks failures ``needs_redo`` so ``studio build`` /
-``render_episode`` smart-retry them.
+The module also owns the auto-QA passes: :func:`audit_keyframes` (one VLM
+load audits every generated keyframe for objective still-frame defects) and
+:func:`audit_clips` (one VLM load audits every rendered clip through three
+extracted frames for mid-clip motion defects: identity drift, eye
+artifacts, wardrobe morphs, ghost cuts, physics/mouth glitches). Failures
+are marked ``needs_redo`` so ``studio build`` / ``render_episode``
+smart-retry them.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import subprocess
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
@@ -492,9 +495,62 @@ AUDIT_PROMPT = (
     "black holes or perforations in the cheeks/face, a sword stabbed into "
     "the subject's own chin or face, rockets or flamethrowers instead of "
     "swords, knives sprouting from the hips, unrequested reptilian or scaly "
-    "anatomy, or blurry black stains covering the face. "
+    "anatomy, blurry black stains covering the face, a split collage showing "
+    "the same character twice, a floating disembodied head, or a fighter "
+    "frozen mid-air in an impossible pose. "
     "Judge ONLY what is literally visible; never invent defects. If none of "
     "the defects is visible, answer pass=true with defect 'none'."
+)
+
+#: The defect vocabulary for the CLIP-level video audit — and nothing else.
+#: Unlike the still-frame :data:`AUDIT_DEFECTS`, these are MID-CLIP defects:
+#: they only exist when comparing the three extracted frames against each
+#: other and against the cast reference portraits.
+CLIP_AUDIT_DEFECTS = (
+    "none",
+    "identity_drift",
+    "eye_artifact",
+    "wardrobe_morph",
+    "ghost_cut",
+    "physics_or_mouth_glitch",
+)
+
+#: Moments of the clip's OWN timeline the three audit frames are extracted
+#: at (20% / 55% / 85% of the real duration): early, middle and late enough
+#: to catch a face/wardrobe mutation or a ghost cut without clustering on
+#: the (usually clean) opening frame.
+CLIP_AUDIT_FRAME_RATIOS = (0.20, 0.55, 0.85)
+
+#: Strict QC prompt for the clip audit: five OBJECTIVE mid-clip defects only,
+#: one short JSON verdict per clip. The images ride in a fixed order — the
+#: cast reference portraits first (ground-truth identity), then the three
+#: frames in playback order — and the prompt spells that order out so the
+#: inspector maps every image to its role.
+CLIP_AUDIT_PROMPT = (
+    "You are a strict quality-control inspector for ONE generated video "
+    "clip. The images are, in order: the character reference portraits "
+    "(the cast's real live-action faces — ground-truth identity), then "
+    "THREE frames extracted from the SAME clip in playback order: FRAME "
+    "20%, FRAME 55%, FRAME 85%. Reply with ONE single JSON object and "
+    "nothing else, matching exactly this structure: "
+    '{"pass": true, "defect": "none", "reason": "short sentence"} or '
+    '{"pass": false, "defect": "<defect name>", "reason": "short sentence"}. '
+    "The defect field must be exactly one of: none, identity_drift, "
+    "eye_artifact, wardrobe_morph, ghost_cut, physics_or_mouth_glitch. "
+    "Check these five objective defects ACROSS the three frames: "
+    "identity_drift — the face or species mutates mid-clip (a bald "
+    "character grows hair or a mane, the face becomes unrecognizable or "
+    "switches to another person when compared to the reference portraits); "
+    "eye_artifact — eyes roll back into the head, severe strabismus, or "
+    "rays/lasers shoot from or cross the eyes; "
+    "wardrobe_morph — clothing changes mid-clip or contradicts the "
+    "reference portraits; "
+    "ghost_cut — an unrequested hard cut inserts another shot or someone "
+    "else's face between the frames; "
+    "physics_or_mouth_glitch — the mouth spits fire or objects, broken "
+    "anatomy, or extra limbs. "
+    "Judge ONLY what is literally visible; never invent defects. If none "
+    "of the defects is visible, answer pass=true with defect 'none'."
 )
 
 #: Shot framings that by definition show NO clear human face: auto-QA must
@@ -652,13 +708,18 @@ def _audit_scene_context(
     return "\n".join(lines)
 
 
-def _parse_audit_response(text: str) -> dict[str, Any]:
+def _parse_audit_response(
+    text: str, defects: tuple[str, ...] = AUDIT_DEFECTS
+) -> dict[str, Any]:
     """Lenient extraction of the inspector's JSON verdict.
 
     The VLM occasionally wraps the JSON in prose, so the first ``{...}``
     block is extracted and parsed. Anything unparseable FAILS OPEN
     (``pass=True``): auto-QA must never trigger re-render loops over parser
-    hiccups, and a false negative costs at most one keyframe.
+    hiccups, and a false negative costs at most one keyframe. ``defects``
+    is the vocabulary the verdict's ``defect`` field is validated against
+    (:data:`AUDIT_DEFECTS` for keyframes, :data:`CLIP_AUDIT_DEFECTS` for
+    clips); an unknown defect degrades to ``"none"``.
     """
     match = re.search(r"\{.*\}", text, re.DOTALL)
     if match is not None:
@@ -669,7 +730,7 @@ def _parse_audit_response(text: str) -> dict[str, Any]:
         if isinstance(data, dict):
             passed = bool(data.get("pass", True))
             defect = str(data.get("defect", "none"))
-            if defect not in AUDIT_DEFECTS:
+            if defect not in defects:
                 defect = "none"
             if passed:
                 defect = "none"
@@ -892,6 +953,230 @@ def audit_keyframes(
                 results.append(end_verdict)
         if any(not verdict["pass"] for verdict in results):
             persist_manifest(project_dir, manifest)
+    finally:
+        # Drop our references (injected objects survive for the caller) and
+        # hand the VRAM back before the next GPU stage allocates.
+        del model, processor
+        if uses_cuda:
+            import torch
+
+            torch.cuda.empty_cache()
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Clip-level auto-QA: three-frame video defect audit
+# ---------------------------------------------------------------------------
+
+
+def _clip_duration(path: Path) -> float:
+    """Real duration in seconds via ffprobe (format container duration)."""
+    command = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "json",
+        str(path),
+    ]
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(f"ffprobe failed: {result.stderr.strip()[-2000:]}")
+    try:
+        return float(json.loads(result.stdout)["format"]["duration"])
+    except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError(f"ffprobe returned no duration for {path}") from exc
+
+
+def _extract_clip_frames(clip_path: Path, temp_dir: Path) -> list[Path]:
+    """One frame at each :data:`CLIP_AUDIT_FRAME_RATIOS` moment of the clip.
+
+    The seek runs on the clip's OWN timeline (:func:`_clip_duration`), never
+    at source time, and lands in ``temp_dir`` (the caller's TemporaryDirectory
+    cleans every frame up). Fails loudly: the caller treats an extraction
+    failure as a fail-open pass, never as a defect.
+    """
+    duration = _clip_duration(clip_path)
+    frames: list[Path] = []
+    for index, ratio in enumerate(CLIP_AUDIT_FRAME_RATIOS):
+        frame = temp_dir / f"frame_{index}.png"
+        command = [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            f"{ratio * duration:.3f}",
+            "-i",
+            str(clip_path),
+            "-frames:v",
+            "1",
+            str(frame),
+        ]
+        result = subprocess.run(command, capture_output=True, text=True, check=False)
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"ffmpeg frame export failed: {result.stderr.strip()[-2000:]}"
+            )
+        if not frame.is_file():
+            raise RuntimeError(
+                f"ffmpeg frame export produced no file for {clip_path}"
+            )
+        frames.append(frame)
+    return frames
+
+
+def _clip_cast_portraits(project_dir: Path, scene: Scene) -> list[Path]:
+    """The scene's cast portraits (``00_refs/<slug>_real.png``) that exist.
+
+    Missing portraits are skipped silently: an uncast scene is audited on
+    its three frames alone (the mid-clip defects are still judgeable), and
+    a absent REF never blocks the audit.
+    """
+    portraits: list[Path] = []
+    for slug in scene.character_refs:
+        portrait = project_dir / "00_refs" / f"{slug}_real.png"
+        if portrait.is_file():
+            portraits.append(portrait)
+    return portraits
+
+
+def _clip_audit_context(scene: Scene, n_portraits: int) -> str:
+    """Mechanical image-order map so the inspector never guesses roles."""
+    lines = [
+        "Clip audit (ground truth from the manifest):",
+        (
+            f"- The clip casts {len(scene.character_refs)} character(s): "
+            f"{', '.join(scene.character_refs) if scene.character_refs else '(none)'}."
+        ),
+    ]
+    if n_portraits:
+        lines.append(
+            f"- The first {n_portraits} image(s) are the cast reference "
+            "portrait(s), in character_refs order — ground-truth identity "
+            "and wardrobe."
+        )
+    lines.append(
+        f"- The remaining {len(CLIP_AUDIT_FRAME_RATIOS)} images are frames "
+        "of the SAME clip in playback order: "
+        + ", ".join(f"{ratio:.0%}" for ratio in CLIP_AUDIT_FRAME_RATIOS)
+        + "."
+    )
+    return "\n".join(lines)
+
+
+def _audit_one_clip(
+    model: Any,
+    processor: Any,
+    project_dir: Path,
+    scene: Scene,
+    frames: list[Path],
+) -> dict[str, Any]:
+    """One clip's three frames -> one QC verdict dict.
+
+    ONE inference per clip through :func:`_generate_for_images`: the cast
+    portraits (when on disk) ride first, then the three frames, with the
+    strict :data:`CLIP_AUDIT_PROMPT` verdict contract.
+    """
+    portraits = _clip_cast_portraits(project_dir, scene)
+    images = [*portraits, *frames]
+    context = _clip_audit_context(scene, len(portraits))
+    text = _generate_for_images(
+        model, processor, images, f"{context}\n\n{CLIP_AUDIT_PROMPT}"
+    )
+    parsed = _parse_audit_response(text, CLIP_AUDIT_DEFECTS)
+    return {"scene_id": scene.scene_id, **parsed}
+
+
+def audit_clips(
+    project_dir: Path,
+    manifest: ProjectManifest,
+    *,
+    settings: Settings | None = None,
+    model: Any | None = None,
+    processor: Any | None = None,
+    no_unload: bool = False,
+) -> list[dict[str, Any]]:
+    """Audit every existing clip with the local VLM (clip-level auto-QA).
+
+    One VLM load (single VRAM handshake, same discipline as
+    :func:`audit_keyframes`) reviews every scene whose ``clip_path`` exists
+    on disk: ffmpeg extracts three frames at 20% / 55% / 85% of the clip's
+    REAL duration into a TemporaryDirectory, and ONE inference per clip sees
+    ``[cast portraits..., frame_20, frame_55, frame_85]`` against the strict
+    :data:`CLIP_AUDIT_PROMPT` (five mid-clip defects:
+    :data:`CLIP_AUDIT_DEFECTS`). Failed clips are marked ``clip_status =
+    "needs_redo"`` and the manifest is persisted so the next render stage
+    re-animates exactly those clips with a fresh seed.
+
+    The audit FAILS OPEN everywhere: an unparseable JSON verdict passes, and
+    a clip whose frames cannot be extracted (corrupt file, missing ffmpeg)
+    passes with the failure noted in ``reason`` — auto-QA must never block
+    the pipeline or trigger re-render loops over tooling hiccups. Scenes
+    without a clip on disk are skipped; when vision is disabled
+    (``VISION_ENABLED=false``) or no clip exists, the audit is a no-op
+    returning ``[]``. ``model``/``processor`` may be injected as a pair
+    (tests); when either is missing both load from ``settings.vision_model``.
+    The model, the processor and the CUDA cache are always released — even
+    when a clip raises — so the next GPU stage never inherits VRAM.
+
+    Returns one dict per audited clip, in scene order: ``{"scene_id",
+    "pass", "defect", "reason"}``.
+    """
+    from studio.comfy import persist_manifest  # lazy: heavy module, audit-only
+    from studio.config import get_settings
+
+    settings = settings or get_settings()
+    if not settings.vision_enabled:
+        return []
+    targets: list[tuple[Scene, Path]] = []
+    for scene in manifest.scenes:
+        if not scene.clip_path:
+            continue
+        declared = Path(scene.clip_path)
+        candidate = declared if declared.is_absolute() else project_dir / declared
+        if candidate.is_file():
+            targets.append((scene, candidate))
+    if not targets:
+        return []
+
+    uses_cuda = settings.vision_device.startswith("cuda")
+    if uses_cuda:
+        if not no_unload:
+            unload_strata(settings=settings)
+        free_comfyui(settings=settings)
+
+    if model is None or processor is None:
+        model, processor = _load_vlm(settings.vision_model, settings.vision_device)
+
+    results: list[dict[str, Any]] = []
+    try:
+        with tempfile.TemporaryDirectory(prefix="studio_clip_audit_") as temp_dir:
+            for scene, clip_path in targets:
+                try:
+                    frames = _extract_clip_frames(clip_path, Path(temp_dir))
+                except (RuntimeError, OSError) as exc:
+                    results.append(
+                        {
+                            "scene_id": scene.scene_id,
+                            "pass": True,
+                            "defect": "none",
+                            "reason": (
+                                "frame extraction failed; treated as pass "
+                                f"(fail-open): {exc}"
+                            ),
+                        }
+                    )
+                    continue
+                verdict = _audit_one_clip(model, processor, project_dir, scene, frames)
+                results.append(verdict)
+                if not verdict["pass"]:
+                    scene.clip_status = "needs_redo"
+            if any(not verdict["pass"] for verdict in results):
+                persist_manifest(project_dir, manifest)
     finally:
         # Drop our references (injected objects survive for the caller) and
         # hand the VRAM back before the next GPU stage allocates.

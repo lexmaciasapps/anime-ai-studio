@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import html
 import json
 import random
 import re
@@ -122,9 +123,14 @@ VACE_MOTION_PREFIX = (
 
 # MMAudio per-clip foley (Bloque 6): the negative guard keeps any music/voice
 # out of the foley bed; the foley lands next to the narration in 03_audio/.
+# adult_gon_vs_meruem v3: the second clause names the sharp artifacts the bed
+# kept hallucinating (steam hiss, kettle whistle, applause, machine-gun
+# bursts) — every one of them pierces the -14 LUFS mix.
 MMAUDIO_NEGATIVE_PROMPT = (
     "music, voice, speech, talking, singing, bird chirps, chirping, tweeting, "
-    "whistling, screeching, high-pitched tonal artifacts"
+    "whistling, screeching, high-pitched tonal artifacts, steam hiss, "
+    "kettle whistle, sharp screech, applause, clapping, machine gun, "
+    "repetitive clicking, static noise"
 )
 FOLEY_SUBDIR = "03_audio"
 
@@ -1236,6 +1242,11 @@ def patch_minimax_h3_ref2va_workflow(
     return _prune_unreachable_nodes(patched)
 
 
+_ACE_STEP_BPM_RE = re.compile(r"\b(\d{2,3})\s*bpm\b", re.IGNORECASE)
+_ACE_STEP_BPM_MIN = 60
+_ACE_STEP_BPM_MAX = 180
+
+
 def patch_ace_step_workflow(
     workflow: dict[str, Any],
     *,
@@ -1250,12 +1261,23 @@ def patch_ace_step_workflow(
     applied to BOTH the text encoder's ``duration`` and the empty latent's
     ``seconds`` (they must agree or ComfyUI truncates the bed); ``seed`` is set
     on the text encoder AND the KSampler so a run is fully reproducible.
+
+    Dynamic BPM: when ``tags`` carry an explicit ``<n> bpm`` marker (e.g.
+    "driving 140bpm battle theme"), the text encoder's ``bpm`` input is
+    patched to that value clamped to the 60-180 range ACE-Step renders
+    musically. Tags without the marker keep the workflow's fixed default BPM.
     """
     patched = copy.deepcopy(workflow)
     text_node = _require_single(patched, "TextEncodeAceStepAudio1.5")
     latent_node = _require_single(patched, "EmptyAceStep1.5LatentAudio")
     if tags is not None:
         patched[text_node]["inputs"]["tags"] = tags
+        bpm_match = _ACE_STEP_BPM_RE.search(tags)
+        if bpm_match is not None and "bpm" in patched[text_node]["inputs"]:
+            bpm = min(
+                _ACE_STEP_BPM_MAX, max(_ACE_STEP_BPM_MIN, int(bpm_match.group(1)))
+            )
+            patched[text_node]["inputs"]["bpm"] = bpm
     if lyrics is not None:
         patched[text_node]["inputs"]["lyrics"] = lyrics
     if duration_sec is not None:
@@ -1980,6 +2002,72 @@ def _no_clear_face_skip(name: str) -> CastResult:
     )
 
 
+BODY_SHEET_PROMPT = (
+    "Using the exact live-action actor shown in picture 1, generate a "
+    "HEADLESS full-body costume reference sheet of the same character: "
+    "canonical wardrobe, materials, armor, clothing details, footwear and "
+    "silhouette, framed full body head-to-toe on a plain neutral gray "
+    "studio background. The head and face must be completely absent — the "
+    "neck is the topmost element (never draw a head, a face, hair on top "
+    "or a mannequin head): this sheet is copied for wardrobe and silhouette "
+    "ONLY, the cast portraits own the faces. Ultra-photorealistic 35mm "
+    "film photograph, identical lighting to picture 1, no text, no labels, "
+    "no watermark."
+)
+
+
+def _render_body_sheet(
+    project_dir: Path,
+    slug: str,
+    client: httpx.Client,
+    base_url: str,
+    client_id: str,
+    *,
+    force: bool,
+) -> Path | None:
+    """Render ``00_refs/<slug>_body.png`` from the cast portrait; None on skip.
+
+    The headless full-body costume sheet lets Ref2VA copy wardrobe,
+    materials and silhouette while the cast portraits keep the faces
+    (:func:`_ref2va_body_sheet` consumes it as the extra ``<Picture N>``
+    slot). Gated on the portrait existing — no portrait, no sheet. An
+    existing sheet is kept unless ``force`` (same idempotency discipline as
+    the portraits). Body sheets are an optional extra: any render failure
+    warns and returns None instead of failing the cast.
+    """
+    real_path = project_dir / "00_refs" / f"{slug}_real.png"
+    if not real_path.is_file():
+        return None
+    body_path = project_dir / "00_refs" / f"{slug}_body.png"
+    if body_path.is_file() and not force:
+        return None
+    try:
+        workflow = patch_qwen_edit_workflow(
+            load_workflow(QWEN_WORKFLOW),
+            uploaded_images=[upload_image(client, base_url, real_path)],
+            prompt=BODY_SHEET_PROMPT,
+            # Portrait-only sheet: no negative tokens (same discipline as
+            # classic casting — a negative could erase wardrobe details).
+            negative_prompt="",
+            width=Z_IMAGE_WIDTH,
+            height=Z_IMAGE_HEIGHT,
+            seed=_new_seed(),
+        )
+        prompt_id = queue_prompt(client, base_url, workflow, client_id)
+        entry = wait_for_completion(client, base_url, prompt_id, client_id=client_id)
+        items = extract_output_items(entry)
+        if not items:
+            return None
+        return download_view(client, base_url, items[0], body_path)
+    except _RENDER_ERRORS as exc:
+        warnings.warn(
+            f"body sheet for '{slug}' failed ({exc}); casting continues "
+            "without it",
+            stacklevel=2,
+        )
+        return None
+
+
 def cast_characters(
     project_dir: Path,
     characters: list[str],
@@ -1989,6 +2077,7 @@ def cast_characters(
     force: bool = False,
     character_profiles: dict[str, str] | None = None,
     note: str | None = None,
+    with_body_sheets: bool = False,
 ) -> list[CastResult]:
     """Turn each character's references into a live-action portrait.
 
@@ -2028,6 +2117,12 @@ def cast_characters(
     ``VISION_ENABLED=false``); a rejected frame copy is deleted and the web
     search gets a chance, and when no candidate survives the gate the
     character is SKIPPED with the no-clear-face detail.
+
+    ``with_body_sheets=True`` additionally renders a headless full-body
+    costume sheet ``00_refs/<slug>_body.png`` for every character whose
+    portrait exists (an existing sheet is kept unless ``force``): Ref2VA
+    copies wardrobe/materials/silhouette from it while the cast portraits
+    keep the faces. Body-sheet failures never fail the cast.
     """
     # Bonus --note: a puntual operator casting note ('youthful 19yo face,
     # zero wrinkles') applies to every character of the call (the CLI
@@ -2061,9 +2156,17 @@ def cast_characters(
                 ref.stat().st_mtime > real_path.stat().st_mtime for ref in refs
             )
             if real_path.is_file() and not force and not stale:
+                body_note = ""
+                if with_body_sheets and _render_body_sheet(
+                    project_dir, slug, client, base_url, client_id, force=force
+                ) is not None:
+                    body_note = " + headless body sheet"
                 results.append(
                     CastResult(
-                        name, "skipped", path=real_path, detail="live-action ref exists"
+                        name,
+                        "skipped",
+                        path=real_path,
+                        detail=f"live-action ref exists{body_note}",
                     )
                 )
                 continue
@@ -2105,13 +2208,19 @@ def cast_characters(
                 except _RENDER_ERRORS as exc:
                     results.append(CastResult(name, "failed", detail=str(exc)))
                     continue
+                body_note = ""
+                if with_body_sheets and _render_body_sheet(
+                    project_dir, slug, client, base_url, client_id, force=force
+                ) is not None:
+                    body_note = " + headless body sheet"
                 results.append(
                     CastResult(
                         name,
                         "cast",
                         path=real_path,
                         detail="actor-first portrait generated from the "
-                        "Director character profile (Z-Image-Turbo)",
+                        "Director character profile (Z-Image-Turbo)"
+                        f"{body_note}",
                     )
                 )
                 continue
@@ -2260,8 +2369,18 @@ def cast_characters(
             except _RENDER_ERRORS as exc:
                 results.append(CastResult(name, "failed", detail=str(exc)))
                 continue
+            body_note = ""
+            if with_body_sheets and _render_body_sheet(
+                project_dir, slug, client, base_url, client_id, force=force
+            ) is not None:
+                body_note = " + headless body sheet"
             results.append(
-                CastResult(name, "cast", path=real_path, detail="live-action reference generated")
+                CastResult(
+                    name,
+                    "cast",
+                    path=real_path,
+                    detail=f"live-action reference generated{body_note}",
+                )
             )
     finally:
         if owns_client:
@@ -2365,12 +2484,17 @@ def _scene_uses_portrait_refs(scene: Scene) -> bool:
 # the 2D art style itself (2d/anime/anime face/lineart/cel shading/flat
 # color/cartoon/illustration/drawing — the gon_vs_pitou_v5 keyframes kept 2D
 # faces pasted onto the translation), the split-screen diptych and the
-# doll-face/oversized-eyes artifact (scene_06), and burned-in text.
+# doll-face/oversized-eyes artifact (scene_06), burned-in text, and the
+# adult_gon_vs_meruem v3 collage family: boxing gloves on bare-knuckle
+# cast, split collages, inset faces, floating disembodied heads and the
+# same character duplicated into two bodies.
 V2V_SAFE_NEGATIVE = (
     "2d, anime, anime face, lineart, cel shading, flat color, cartoon, "
     "illustration, drawing, 3d cgi, split screen, diptych, collage, two "
     "panels, oversized eyes, doll face, subtitles, watermark, text, "
-    "camera, cinema camera, tripod, film crew, production equipment"
+    "boxing gloves, split collage, inset face, floating disembodied head, "
+    "duplicate character, camera, cinema camera, tripod, film crew, "
+    "production equipment"
 )
 
 # FASE A Continuity Engine: the empty location plate prompt (zero people,
@@ -2683,6 +2807,443 @@ def _v2v_keyframe_prompt(
     return prompt
 
 
+# ---------------------------------------------------------------------------
+# Depth-staging 2-step route + render-time Framing injection
+# ---------------------------------------------------------------------------
+
+# Close-ups and intimate framings skip the depth route entirely: a depth
+# ControlNet pass flattens them into a generic mid-shot composition, so the
+# direct portrait route (where the cast pictures pin the face) wins.
+_DEPTH_EXEMPT_SHOT_TYPES = frozenset({"face_portrait", "macro_detail"})
+_DEPTH_EXEMPT_PROMPT_MARKERS = ("extreme close-up", "close-up")
+
+# Render-time pre-vis cache: project dir -> (previs.json mtime, plan | None).
+# Repeated scene renders reuse the parsed plan; a rebuilt pre-vis (new mtime)
+# refreshes it. Keyed by resolved path so tmp projects never collide.
+_PREVIS_PLAN_CACHE: dict[str, tuple[float, Any]] = {}
+
+
+def _depth_route_exempt(scene: Scene) -> bool:
+    """True when the depth route must NOT run for this scene.
+
+    ``face_portrait`` / ``macro_detail`` shot types and prompts containing
+    "extreme close-up" / "close-up" keep the direct portrait route: depth
+    ControlNet would flatten the intimate framing into a generic mid-shot.
+    """
+    if scene.shot_type in _DEPTH_EXEMPT_SHOT_TYPES:
+        return True
+    lowered = scene.image_prompt.lower()
+    return any(marker in lowered for marker in _DEPTH_EXEMPT_PROMPT_MARKERS)
+
+
+def _depth_two_step_eligible(
+    project_dir: Path,
+    scene: Scene,
+    *,
+    use_depth: bool,
+    v2v_mode: bool,
+    depth_for_characters: bool = False,
+) -> bool:
+    """True when a character scene can take the depth-staging 2-step route.
+
+    adult_gon_vs_meruem v3 armor: the rigid previs cylinders of
+    ``depth_control_api.json`` deform dynamic character poses (kneeling
+    fighters, rock heads, side-by-side trots), so the character route is
+    OPT-IN via ``depth_for_characters`` (default OFF): character scenes go
+    DIRECTLY to the classic Qwen Edit portrait workflow (cast portraits +
+    env plate). The environment ControlNet route (``not
+    scene.character_refs``) is untouched and stays active by default.
+
+    When opted in, the historical requirements apply: depth enabled,
+    outside v2v, a pre-vis depth map on disk, the workflow JSON installed,
+    the shot not exempt, AND the slot budget fits — picture 1 carries the
+    depth-locked base frame, so base + 3 portraits would overflow
+    ``_MAX_REF_IMAGES``. Three-character scenes fall through to the classic
+    direct-portrait route.
+    """
+    if not use_depth or v2v_mode or not depth_for_characters:
+        return False
+    if not scene.character_refs or not scene.previs_depth_path:
+        return False
+    if depth_control_workflow_path() is None:
+        return False
+    if len(scene.character_refs) + 1 > _MAX_REF_IMAGES:
+        return False
+    if _depth_route_exempt(scene):
+        return False
+    return (project_dir / scene.previs_depth_path).is_file()
+
+
+def _load_previs_plan(project_dir: Path) -> Any:
+    """Cached ``00_previs/previs.json`` plan, or None when absent/corrupt.
+
+    The import is lazy on purpose: previs.py imports comfy.py at module
+    level (``load_manifest`` / ``persist_manifest``), so a top-level import
+    here would be a circular import. Corrupt JSON degrades to None (no
+    framing clause) instead of failing the render.
+    """
+    plan_path = project_dir / "00_previs" / "previs.json"
+    if not plan_path.is_file():
+        return None
+    try:
+        mtime = plan_path.stat().st_mtime
+    except OSError:
+        return None
+    cache_key = str(project_dir.resolve())
+    cached = _PREVIS_PLAN_CACHE.get(cache_key)
+    if cached is not None and cached[0] == mtime:
+        return cached[1]
+    from pydantic import ValidationError
+
+    from studio.previs import PrevisPlan
+
+    try:
+        plan: Any = PrevisPlan.model_validate_json(
+            plan_path.read_text(encoding="utf-8")
+        )
+    except ValidationError:
+        plan = None
+    _PREVIS_PLAN_CACHE[cache_key] = (mtime, plan)
+    return plan
+
+
+def _framed_scene_prompt(
+    project_dir: Path, scene: Scene, manifest: ProjectManifest | None
+) -> str:
+    """``scene.image_prompt`` with the pre-vis Framing clause injected IN MEMORY.
+
+    Cinema v7 used to stamp the numeric ``Framing:`` clause into
+    ``manifest.image_prompt`` at build_previs time; the stamp polluted the
+    manifest and needed idempotent stripping on every re-stamp. The clause
+    is now derived at render time from the cached ``00_previs/previs.json``
+    plan and appended to the prompt in memory only — the manifest never
+    changes. Any legacy stamped ``Framing:``/``Camera rig:`` block (and the
+    ``Color atmosphere:`` suffix) is stripped first, so previously stamped
+    projects re-inject cleanly and repeated renders never duplicate.
+    """
+    plan = _load_previs_plan(project_dir)
+    if plan is None:
+        return scene.image_prompt
+    shot = next((s for s in plan.scenes if s.scene_id == scene.scene_id), None)
+    if shot is None:
+        return scene.image_prompt
+    # Lazy import: previs.py imports comfy.py at module level, so a
+    # top-level import here would be circular.
+    from studio.previs import _stamp_camera_rig, derive_camera_directive
+
+    aspect_ratio = manifest.aspect_ratio if manifest is not None else "9:16"
+    directive = derive_camera_directive(shot, aspect_ratio)
+    atmosphere = manifest.color_atmosphere if manifest is not None else ""
+    return _stamp_camera_rig(scene.image_prompt, directive, atmosphere)
+
+
+#: Any ``picture N`` mention in a prompt (Director prompts name the cast
+#: references as picture 1/2/3 in order, so these tokens are everywhere).
+_PICTURE_REF_RE = re.compile(r"\b(picture)\s+(\d+)\b", re.IGNORECASE)
+
+
+def _shift_picture_refs(prompt: str) -> str:
+    """Shift every ``picture N`` mention up by one, in a SINGLE pass.
+
+    The depth-staging route rides the depth-locked base frame as picture 1,
+    so the cast portraits move from pictures 1..N to pictures 2..N+1 and the
+    identity anchor must name the NEW slots. One ``re.sub`` pass is the only
+    safe shape: cascading ``.replace`` calls would double-shift (picture 2 ->
+    3 -> 4). The matched word keeps its capitalization (``Picture 1`` ->
+    ``Picture 2``).
+    """
+
+    def _shift(match: re.Match[str]) -> str:
+        return f"{match.group(1)} {int(match.group(2)) + 1}"
+
+    return _PICTURE_REF_RE.sub(_shift, prompt)
+
+
+#: adult_gon_vs_meruem v3: the step-1 profile snippet cap — enough texture to
+#: stage the right hair/build/wardrobe, short enough to never fight the depth
+#: map for attention.
+_DEPTH_PROFILE_SNIPPET_MAX = 180
+
+
+def _depth_step1_actor_prompt(
+    prompt: str,
+    n_refs: int,
+    character_refs: list[str] | None = None,
+    character_profiles: dict[str, str] | None = None,
+) -> str:
+    """Replace orphan ``picture N`` tokens for the depth T2I pass.
+
+    Step 1 is pure text-to-image (depth map + text, NO reference images), so
+    every ``picture N`` mention is an orphan token the model resolves by
+    inventing an image. Name the fighters by their screen position instead:
+    picture 1 -> ``the left fighter``, picture 2 -> ``the right fighter``;
+    a single-reference scene uses ``the fighter`` for every token.
+
+    adult_gon_vs_meruem v3 fix: when the cast ``character_refs`` +
+    ``character_profiles`` are supplied, each named fighter also carries its
+    profile snippet (trimmed to ~180 chars) so step 1 already stages the
+    right hair/build/wardrobe instead of a generic faceless fighter that
+    step 2 would have to fight. Without refs/profiles the output is
+    byte-identical to the historical position-only naming.
+    """
+    refs = character_refs or []
+    profiles = character_profiles or {}
+
+    def _snippet_for(index: int) -> str:
+        if index >= len(refs):
+            return ""
+        profile = " ".join(profiles.get(refs[index], "").split())
+        if not profile:
+            return ""
+        if len(profile) > _DEPTH_PROFILE_SNIPPET_MAX:
+            profile = (
+                profile[:_DEPTH_PROFILE_SNIPPET_MAX].rsplit(" ", 1)[0] + "..."
+            )
+        return f" ({profile})"
+
+    def _replace(match: re.Match[str]) -> str:
+        number = int(match.group(2))
+        if n_refs >= 2:
+            if number == 1:
+                return f"the left fighter{_snippet_for(0)}"
+            if number == 2:
+                return f"the right fighter{_snippet_for(1)}"
+            return f"the fighter {number}"
+        return f"the fighter{_snippet_for(0)}"
+
+    return _PICTURE_REF_RE.sub(_replace, prompt)
+
+
+def _depth_step2_identity_prompt(framed_prompt: str, n_portraits: int) -> str:
+    """Step-2 identity prompt for the depth-staging route.
+
+    Picture 1 is the depth-locked base frame (staged composition, NO
+    identity), so the cast fidelity anchor must name pictures 2..N+1 — the
+    portrait slots — and explicitly preserve picture 1's framing/blocking.
+    Mirrors the v2v keyframe route's picture-2/3 identity wording.
+
+    adult_gon_vs_meruem v3 fix: with exactly two portraits the anchor also
+    pins each portrait to its own screen-position fighter — the route kept
+    merging both faces onto one body (double collage) or freezing the staged
+    pose into a duplicated fighter.
+    """
+    if n_portraits <= 0:
+        return framed_prompt
+    slots = [f"picture {i}" for i in range(2, 2 + n_portraits)]
+    if len(slots) == 1:
+        faces = f"{slots[0]}'s exact face"
+        hairstyle = "hairstyle/headgear"
+    else:
+        faces = ", ".join(slots[:-1]) + f" and {slots[-1]}'s exact faces"
+        hairstyle = "hairstyles/headgear"
+    clause = (
+        f"{framed_prompt} Use {faces}, apparent age, skin color, head "
+        f"structure, {hairstyle}, and canonical wardrobe verbatim; never "
+        f"alter species, invent manes/fur/hair, or replace clothing. Keep "
+        f"picture 1's exact framing, blocking, pose scale and environment — "
+        f"it is the staged composition; only swap in the cast identities."
+    )
+    if n_portraits == 2:
+        clause += (
+            f" {slots[0]} is ONLY the left fighter's face and {slots[1]} is "
+            f"ONLY the right fighter's face: each face stays on its own "
+            f"body — never merge two faces onto one fighter, never duplicate "
+            f"a fighter, and keep both posed bodies exactly as staged in "
+            f"picture 1."
+        )
+    return clause
+
+
+def _depth_staged_keyframe(
+    project_dir: Path,
+    scene: Scene,
+    client: httpx.Client,
+    base_url: str,
+    *,
+    landscape: bool,
+    qa_note: str,
+    seed: int,
+    depth_mode: str,
+    framed_prompt: str,
+    character_profiles: dict[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Depth-staging 2-step route for character scenes; None when unavailable.
+
+    Step 1 renders the depth-locked composition pass: the pre-vis depth map
+    pins camera position, actor placement and scale before a single pixel of
+    identity exists. Step 2 re-injects identity: the depth-locked base frame
+    rides as picture 1 and the cast portraits as pictures 2/3, so Qwen Edit
+    keeps the staged geometry and only swaps in the faces. Every soft
+    failure (missing workflow/depth map, empty ComfyUI output) returns None
+    and the caller falls through to the classic direct-portrait route — the
+    depth staging never blocks a render.
+    """
+    depth_workflow_path = depth_control_workflow_path()
+    depth_map = project_dir / scene.previs_depth_path
+    if depth_workflow_path is None or not depth_map.is_file():
+        return None
+    client_id = uuid.uuid4().hex
+    width = Z_IMAGE_LANDSCAPE_WIDTH if landscape else Z_IMAGE_WIDTH
+    height = Z_IMAGE_LANDSCAPE_HEIGHT if landscape else Z_IMAGE_HEIGHT
+    qa_clean = qa_note.strip().lstrip(",").strip()
+    # Step 1 is pure T2I (depth map + text, NO reference images): orphan
+    # 'picture N' tokens would make the model invent an image — name the
+    # fighters by their screen position, with the cast profile snippet so
+    # step 1 never stages a generic faceless fighter.
+    step1_prompt = _depth_step1_actor_prompt(
+        framed_prompt,
+        len(scene.character_refs),
+        character_refs=scene.character_refs,
+        character_profiles=character_profiles,
+    )
+    if qa_clean:
+        step1_prompt = f"{step1_prompt} {qa_clean}"
+    with TemporaryDirectory(prefix="studio_depth2_") as step_dir:
+        step1_workflow = patch_depth_control_workflow(
+            json.loads(depth_workflow_path.read_text(encoding="utf-8")),
+            depth_image=upload_image(client, base_url, depth_map),
+            prompt=step1_prompt,
+            negative_prompt=scene.negative_prompt,
+            width=width,
+            height=height,
+            seed=seed,
+            model_patch=DEPTH_MODEL_PATCHES[depth_mode],
+        )
+        prompt_id = queue_prompt(client, base_url, step1_workflow, client_id)
+        entry = wait_for_completion(client, base_url, prompt_id, client_id=client_id)
+        items = extract_output_items(entry)
+        if not items:
+            return None
+        base_frame = download_view(
+            client, base_url, items[0], Path(step_dir) / "depth_base.png"
+        )
+        uploaded_images = [upload_image(client, base_url, base_frame)]
+        for ref in scene.character_refs:
+            ref_path = _find_character_image(project_dir, ref)
+            if ref_path is None:
+                raise FileNotFoundError(
+                    f"no reference image for '{ref}' in 00_refs/ "
+                    "(run studio refs and studio cast)"
+                )
+            uploaded_images.append(upload_image(client, base_url, ref_path))
+        # The depth-locked base frame rides as picture 1, so the cast
+        # portraits live at pictures 2..N+1: shift every 'picture N'
+        # mention in the scene prompt BEFORE the identity anchor names
+        # the new slots (single pass — cascading replaces would
+        # double-shift picture 2 -> 3 -> 4).
+        prompt = _depth_step2_identity_prompt(
+            _shift_picture_refs(framed_prompt), len(scene.character_refs)
+        )
+        if qa_clean:
+            prompt = f"{prompt} {qa_clean}"
+        damage = scene.damage_for_refs(scene.character_refs).strip()
+        if damage:
+            prompt = f"{prompt} Visible damage/blood state: {damage}."
+        return patch_qwen_edit_workflow(
+            load_workflow(QWEN_WORKFLOW),
+            uploaded_images=uploaded_images,
+            prompt=prompt,
+            # Same latent pinning as every other Qwen Edit keyframe route:
+            # the base frame's aspect must not dictate the output latent.
+            width=width,
+            height=height,
+            negative_prompt=V2V_SAFE_NEGATIVE,
+            seed=seed,
+        )
+
+
+def _direct_character_keyframe_workflow(
+    project_dir: Path,
+    scene: Scene,
+    client: httpx.Client,
+    base_url: str,
+    *,
+    landscape: bool,
+    qa_note: str,
+    seed: int,
+    framed_prompt: str,
+) -> dict[str, Any]:
+    """Classic direct-portrait keyframe route (the historical character branch).
+
+    Cast portraits are pictures 1..N; the scene's empty environment plate
+    (location anchor) may join as the next slot under the 3-image cap.
+    ``framed_prompt`` is the scene prompt with the render-time Framing
+    clause already injected.
+
+    adult_gon_vs_meruem v3 fix: the previous shot's frame NO LONGER rides as
+    an extra reference here — re-staging the previous composition produced
+    the double-collage / frozen-pose keyframes. ``_resolve_continuity_frame``
+    stays alive for the clip route; the keyframe anchors on the location
+    plate alone.
+    """
+    uploaded_images = []
+    for ref in scene.character_refs:
+        ref_path = _find_character_image(project_dir, ref)
+        if ref_path is None:
+            raise FileNotFoundError(
+                f"no reference image for '{ref}' in 00_refs/ "
+                "(run studio refs and studio cast)"
+            )
+        uploaded_images.append(upload_image(client, base_url, ref_path))
+    # Actor-First QA fix: the classic character route used to inject ONLY
+    # scene.image_prompt, so a qa_retry reinforcement routed through
+    # qa_note (which the v2v pure-translation prompt appends) was
+    # silently lost here — the retry re-rendered with the ORIGINAL prompt
+    # and the defect came back (levi_vs_beast_v4 broken_scale). The
+    # reinforcement now rides on top of the scene prompt; image_prompt
+    # itself is never mutated.
+    # adult_gon_vs_meruem v2 fix 2: the fidelity anchor LEADS the prompt —
+    # the uploaded cast pictures are named as the only identity truth and
+    # the species/mane/wardrobe hallucinations are explicitly forbidden.
+    # The anchor counts ONLY the cast references (picture 1..N), never the
+    # continuity/env plate that may join as a later slot.
+    anchor = _cast_wardrobe_anchor(framed_prompt, len(scene.character_refs))
+    prompt = f"{anchor}{framed_prompt}" if anchor else framed_prompt
+    if qa_note.strip():
+        prompt = f"{prompt}{qa_note}"
+    # adult_gon_vs_meruem v3 fix: ONLY the empty environment plate may join
+    # as an extra reference slot (never beyond the 3-image cap). The
+    # previous shot's frame used to ride here and re-staged its composition
+    # (double collage / frozen pose); visual chaining lives on the clip
+    # route alone.
+    continuity_clause = ""
+    if scene.location_id and len(uploaded_images) < _MAX_REF_IMAGES:
+        env_plate = _find_environment_image(project_dir, scene.location_id)
+        if env_plate is not None:
+            slot = len(uploaded_images) + 1
+            uploaded_images.append(upload_image(client, base_url, env_plate))
+            continuity_clause = (
+                f" Place the subject inside the exact location, "
+                f"sky, lighting and color palette shown in picture "
+                f"{slot}."
+            )
+    if continuity_clause:
+        prompt = f"{prompt}{continuity_clause}"
+    # Per-character damage: a dict damage_state contributes only the
+    # entries whose slug matches this shot's cast; a plain-string
+    # damage_state (old manifests) passes through untouched.
+    damage = scene.damage_for_refs(scene.character_refs).strip()
+    if damage:
+        prompt = f"{prompt} Visible damage/blood state: {damage}."
+    return patch_qwen_edit_workflow(
+        load_workflow(QWEN_WORKFLOW),
+        uploaded_images=uploaded_images,
+        prompt=prompt,
+        # adult_gon_vs_meruem v2 fix 1: pin the output latent to the reel
+        # geometry — a vertical reference frame must never leak its aspect
+        # into a 16:9 (or 9:16) keyframe through the VAEEncode path.
+        width=Z_IMAGE_LANDSCAPE_WIDTH if landscape else Z_IMAGE_WIDTH,
+        height=Z_IMAGE_LANDSCAPE_HEIGHT if landscape else Z_IMAGE_HEIGHT,
+        # Live-Action Actor-First default: the classic character route
+        # shares the v2v safe negative — keyframes must come out
+        # photorealistic 35mm, never 2D/anime/lineart (the old empty
+        # negative let 2D faces leak through onto the live-action cast).
+        # (Z-Image-Turbo environment shots keep scene.negative_prompt.)
+        negative_prompt=V2V_SAFE_NEGATIVE,
+        seed=seed,
+    )
+
+
 def _render_one_image(
     project_dir: Path,
     scene: Scene,
@@ -2695,6 +3256,7 @@ def _render_one_image(
     qa_note: str = "",
     use_depth: bool = True,
     depth_mode: str = "lite",
+    depth_for_characters: bool = False,
     manifest: ProjectManifest | None = None,
 ) -> tuple[Path, int]:
     if depth_mode not in DEPTH_MODEL_PATCHES:
@@ -2711,7 +3273,18 @@ def _render_one_image(
     source_frame = (
         (project_dir / scene.source_frame_path) if scene.source_frame_path else None
     )
-    if v2v_mode and source_frame is not None and source_frame.is_file():
+    # Dynamic Framing injection (in-memory, never persisted): the numeric
+    # 'Framing:' clause used to be stamped into manifest.image_prompt by
+    # build_previs; render time now derives it from the cached pre-vis plan
+    # instead. v2v keeps the raw prompt — its keyframe is a pure translation
+    # of picture 1 and v2v projects never build a pre-vis plan.
+    _v2v_route = v2v_mode and source_frame is not None and source_frame.is_file()
+    framed_prompt = (
+        scene.image_prompt
+        if _v2v_route
+        else _framed_scene_prompt(project_dir, scene, manifest)
+    )
+    if _v2v_route:
         # Bloque 7 v2v: picture 1 is the source segment's representative frame
         # and the ONLY creative input — the keyframe prompt is a pure
         # shot-for-shot translation of it (root-cause fix: the injected T2I
@@ -2778,81 +3351,53 @@ def _render_one_image(
             seed=seed,
         )
     elif scene.character_refs:
-        uploaded_images = []
-        for ref in scene.character_refs:
-            ref_path = _find_character_image(project_dir, ref)
-            if ref_path is None:
-                raise FileNotFoundError(
-                    f"no reference image for '{ref}' in 00_refs/ "
-                    "(run studio refs and studio cast)"
-                )
-            uploaded_images.append(upload_image(client, base_url, ref_path))
-        # Actor-First QA fix: the classic character route used to inject ONLY
-        # scene.image_prompt, so a qa_retry reinforcement routed through
-        # qa_note (which the v2v pure-translation prompt appends) was
-        # silently lost here — the retry re-rendered with the ORIGINAL prompt
-        # and the defect came back (levi_vs_beast_v4 broken_scale). The
-        # reinforcement now rides on top of the scene prompt; image_prompt
-        # itself is never mutated.
-        # adult_gon_vs_meruem v2 fix 2: the fidelity anchor LEADS the prompt —
-        # the uploaded cast pictures are named as the only identity truth and
-        # the species/mane/wardrobe hallucinations are explicitly forbidden.
-        # The anchor counts ONLY the cast references (picture 1..N), never the
-        # continuity/env plate that may join as a later slot.
-        anchor = _cast_wardrobe_anchor(scene.image_prompt, len(scene.character_refs))
-        prompt = f"{anchor}{scene.image_prompt}" if anchor else scene.image_prompt
-        if qa_note.strip():
-            prompt = f"{prompt}{qa_note}"
-        # FASE A Continuity Engine: the previous shot's final frame (visual
-        # chaining) or the scene's empty environment plate (location anchor)
-        # ride as an extra reference picture — never beyond the 3-image cap.
-        continuity_clause = ""
-        if manifest is not None and len(uploaded_images) < _MAX_REF_IMAGES:
-            with TemporaryDirectory(prefix="studio_cont_") as cont_dir:
-                continuity_frame = _resolve_continuity_frame(
-                    project_dir, manifest, scene, temp_dir=Path(cont_dir)
-                )
-                if continuity_frame is not None:
-                    slot = len(uploaded_images) + 1
-                    uploaded_images.append(
-                        upload_image(client, base_url, continuity_frame)
-                    )
-                    continuity_clause = (
-                        f" Preserve exact lighting, sky, background "
-                        f"environment, wardrobe and visible blood/damage "
-                        f"continuity from picture {slot}."
-                    )
-                elif scene.location_id:
-                    env_plate = _find_environment_image(project_dir, scene.location_id)
-                    if env_plate is not None:
-                        slot = len(uploaded_images) + 1
-                        uploaded_images.append(upload_image(client, base_url, env_plate))
-                        continuity_clause = (
-                            f" Place the subject inside the exact location, "
-                            f"sky, lighting and color palette shown in picture "
-                            f"{slot}."
-                        )
-        if continuity_clause:
-            prompt = f"{prompt}{continuity_clause}"
-        damage = scene.damage_state.strip()
-        if damage:
-            prompt = f"{prompt} Visible damage/blood state: {damage}."
-        workflow = patch_qwen_edit_workflow(
-            load_workflow(QWEN_WORKFLOW),
-            uploaded_images=uploaded_images,
-            prompt=prompt,
-            # adult_gon_vs_meruem v2 fix 1: pin the output latent to the reel
-            # geometry — a vertical reference frame must never leak its aspect
-            # into a 16:9 (or 9:16) keyframe through the VAEEncode path.
-            width=Z_IMAGE_LANDSCAPE_WIDTH if landscape else Z_IMAGE_WIDTH,
-            height=Z_IMAGE_LANDSCAPE_HEIGHT if landscape else Z_IMAGE_HEIGHT,
-            # Live-Action Actor-First default: the classic character route
-            # shares the v2v safe negative — keyframes must come out
-            # photorealistic 35mm, never 2D/anime/lineart (the old empty
-            # negative let 2D faces leak through onto the live-action cast).
-            # (Z-Image-Turbo environment shots keep scene.negative_prompt.)
-            negative_prompt=V2V_SAFE_NEGATIVE,
-            seed=seed,
+        # Depth-staging 2-step route (character scenes): step 1 renders the
+        # depth-locked composition from the pre-vis depth map, step 2
+        # re-injects identity (base frame as picture 1, cast portraits as
+        # pictures 2/3). adult_gon_vs_meruem v3 armor: the route is OPT-IN
+        # (``depth_for_characters``) — the rigid previs cylinders deform
+        # dynamic character poses, so by default character scenes go
+        # DIRECTLY to the classic Qwen Edit portrait workflow. When opted
+        # in, eligibility still gates everything: depth enabled, workflow +
+        # depth map on disk, <= 2 characters (the slot budget: base + 3
+        # portraits would overflow _MAX_REF_IMAGES) and no
+        # close-up/face-portrait exemption. Any soft failure falls through
+        # to the classic direct-portrait route — never an error.
+        depth_staged_workflow = (
+            _depth_staged_keyframe(
+                project_dir,
+                scene,
+                client,
+                base_url,
+                landscape=landscape,
+                qa_note=qa_note,
+                seed=seed,
+                depth_mode=depth_mode,
+                framed_prompt=framed_prompt,
+                character_profiles=character_profiles,
+            )
+            if _depth_two_step_eligible(
+                project_dir,
+                scene,
+                use_depth=use_depth,
+                v2v_mode=v2v_mode,
+                depth_for_characters=depth_for_characters,
+            )
+            else None
+        )
+        workflow = (
+            depth_staged_workflow
+            if depth_staged_workflow is not None
+            else _direct_character_keyframe_workflow(
+                project_dir,
+                scene,
+                client,
+                base_url,
+                landscape=landscape,
+                qa_note=qa_note,
+                seed=seed,
+                framed_prompt=framed_prompt,
+            )
         )
     else:
         # FASE B depth-ControlNet route: a pre-vis depth map pins the exact
@@ -2869,6 +3414,7 @@ def _render_one_image(
                 and not v2v_mode
                 and not scene.character_refs
                 and scene.previs_depth_path
+                and not _depth_route_exempt(scene)
             )
             else None
         )
@@ -2888,7 +3434,7 @@ def _render_one_image(
         )
         qa_note_clean = qa_note.strip().lstrip(",").strip()
         if depth_workflow_path is not None and depth_map is not None and depth_map.is_file():
-            depth_prompt = scene.image_prompt
+            depth_prompt = framed_prompt
             if qa_note_clean:
                 depth_prompt = f"{depth_prompt} {qa_note_clean}"
             workflow = patch_depth_control_workflow(
@@ -2905,7 +3451,7 @@ def _render_one_image(
             # The plate IS picture 1: anchor the shot to it explicitly (and
             # skip the clause when the prompt already references picture 1,
             # so it is never stamped twice).
-            prompt = scene.image_prompt
+            prompt = framed_prompt
             if "picture 1" not in prompt.lower():
                 prompt = (
                     f"{prompt} Keep the exact location, sky, lighting and "
@@ -2930,7 +3476,7 @@ def _render_one_image(
             # environment path switches to its landscape resolution for 16:9 reels.
             width = Z_IMAGE_LANDSCAPE_WIDTH if landscape else Z_IMAGE_WIDTH
             height = Z_IMAGE_LANDSCAPE_HEIGHT if landscape else Z_IMAGE_HEIGHT
-            prompt = scene.image_prompt
+            prompt = framed_prompt
             if qa_note_clean:
                 prompt = f"{prompt} {qa_note_clean}"
             workflow = patch_z_image_workflow(
@@ -3137,7 +3683,140 @@ def render_images(
     finally:
         if owns_client:
             client.close()
+    # Storyboard review gallery (v3 armor): refresh 01_images/review.html so
+    # the operator can approve every keyframe with xdg-open BEFORE any clip
+    # spends GPU time. Pure file I/O over the manifest — never touches VRAM.
+    write_storyboard_review(project_dir, manifest)
     return results
+
+
+# ---------------------------------------------------------------------------
+# Storyboard review gallery (01_images/review.html)
+# ---------------------------------------------------------------------------
+
+
+def write_storyboard_review(project_dir: Path, manifest: ProjectManifest) -> Path:
+    """Write the self-contained storyboard gallery to ``01_images/review.html``.
+
+    adult_gon_vs_meruem v3 armor: after the keyframes render, the operator
+    approves the whole storyboard in one second (``xdg-open``) BEFORE any
+    clip spends GPU time. One card per scene: the keyframe (plus the
+    Auto-FLF2V end frame when present), ``#scene_id``, ``duration_sec``,
+    ``shot_type``, ``character_refs``, the narration/subtitle line and the
+    image/motion prompts. Images are referenced relatively (the HTML lives
+    next to the keyframes) and every style is inline: one portable file,
+    no server, no CDN.
+    """
+    images_dir = project_dir / "01_images"
+    images_dir.mkdir(parents=True, exist_ok=True)
+
+    cards: list[str] = []
+    rendered = 0
+    for scene in manifest.scenes:
+        keyframe_name = scene_asset_filename(scene.scene_id, "png")
+        end_name = keyframe_name[: -len(".png")] + "_end.png"
+        has_keyframe = (images_dir / keyframe_name).is_file()
+        has_end = (images_dir / end_name).is_file()
+        rendered += int(has_keyframe)
+        media = ""
+        if has_keyframe:
+            media += (
+                f'<img src="{keyframe_name}" '
+                f'alt="Scene {scene.scene_id:02d} keyframe" loading="lazy">'
+            )
+        else:
+            media += '<div class="missing">keyframe not rendered yet</div>'
+        if has_end:
+            media += (
+                f'<img class="end" src="{end_name}" '
+                f'alt="Scene {scene.scene_id:02d} end frame" loading="lazy">'
+            )
+        speech = (scene.narration_text or "").strip() or (
+            scene.subtitle_text or ""
+        ).strip()
+        refs = ", ".join(scene.character_refs) if scene.character_refs else "—"
+        shot_type = scene.shot_type or "—"
+        speech_html = (
+            f'<div class="speech">&ldquo;{html.escape(speech)}&rdquo;</div>'
+            if speech
+            else ""
+        )
+        cards.append(
+            "\n".join(
+                (
+                    '<figure class="card">',
+                    f'<div class="media">{media}</div>',
+                    "<figcaption>",
+                    (
+                        '<div class="meta">'
+                        f"#{scene.scene_id:02d} &middot; {scene.duration_sec:.1f}s "
+                        f"&middot; {html.escape(shot_type)} &middot; {html.escape(refs)}"
+                        "</div>"
+                    ),
+                    speech_html,
+                    (
+                        '<p class="prompt"><span>Image</span>'
+                        f"{html.escape(scene.image_prompt)}</p>"
+                    ),
+                    (
+                        '<p class="prompt"><span>Motion</span>'
+                        f"{html.escape(scene.motion_prompt)}</p>"
+                    ),
+                    "</figcaption>",
+                    "</figure>",
+                )
+            )
+        )
+
+    page = f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Storyboard review — {html.escape(manifest.title)}</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  * {{ box-sizing: border-box; }}
+  body {{ margin: 0; background: #0d0d10; color: #e8e6e1;
+         font-family: system-ui, -apple-system, sans-serif; }}
+  header {{ padding: 20px 24px 6px; }}
+  h1 {{ margin: 0 0 4px; font-size: 20px; }}
+  header p {{ margin: 0; color: #9a968e; font-size: 13px; }}
+  .grid {{ display: grid; gap: 16px; padding: 16px 24px 32px;
+           grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); }}
+  .card {{ margin: 0; background: #17171c; border: 1px solid #2a2a32;
+           border-radius: 10px; overflow: hidden;
+           display: flex; flex-direction: column; }}
+  .media img {{ width: 100%; display: block; }}
+  .media img.end {{ border-top: 2px solid #3a3a44; }}
+  .missing {{ padding: 48px 12px; text-align: center; color: #6c6860;
+              font-size: 13px;
+              background: repeating-linear-gradient(45deg, #131318, #131318 12px,
+                                                    #17171c 12px, #17171c 24px); }}
+  figcaption {{ padding: 10px 12px 12px; display: flex; flex-direction: column;
+                gap: 6px; }}
+  .meta {{ font-family: ui-monospace, monospace; font-size: 12px; color: #8fd4a0; }}
+  .speech {{ font-style: italic; color: #d8cfa8; font-size: 13px; }}
+  .prompt {{ margin: 0; font-size: 12.5px; color: #b9b5ac; line-height: 1.45; }}
+  .prompt span {{ display: inline-block; font-weight: 700; color: #7fb2e5;
+                  margin-right: 6px; text-transform: uppercase; font-size: 10.5px; }}
+</style>
+</head>
+<body>
+<header>
+  <h1>Storyboard review — {html.escape(manifest.title)}</h1>
+  <p>{len(manifest.scenes)} scenes &middot; {rendered} keyframe(s) on disk
+     &middot; approve every frame before animating clips</p>
+</header>
+<main class="grid">
+{chr(10).join(cards)}
+</main>
+</body>
+</html>
+"""
+    review_path = images_dir / "review.html"
+    review_path.write_text(page, encoding="utf-8")
+    return review_path
 
 
 # ---------------------------------------------------------------------------
@@ -3715,7 +4394,6 @@ def _ref2va_clip_prompt(
     character_profiles: dict[str, str] | None = None,
     *,
     body_sheet_picture: int | None = None,
-    continuity_picture: int | None = None,
     env_picture: int | None = None,
 ) -> str:
     """The MiniMax H3 Ref2VA clip prompt: visual direction + native-audio clause.
@@ -3763,22 +4441,19 @@ def _ref2va_clip_prompt(
         )
     # FASE A Continuity Engine: cumulative damage/wardrobe state and the
     # 180-degree screen-direction axis pin the scene's continuity contract
-    # into the prompt itself (no reference picture required).
-    damage = scene.damage_state.strip()
+    # into the prompt itself (no reference picture required). Ghost-cut fix:
+    # continuity stays TEXT-ONLY — the previous shot's frame never rides as
+    # a <Picture N> slot anymore (it re-staged the previous composition).
+    # The damage text is per-character: only the entries matching this
+    # shot's cast are consumed (dict manifests) or the whole string
+    # (historical plain-string manifests).
+    damage = scene.damage_for_refs(ref_slugs).strip()
     if damage:
         visual = f"{visual} Continuity damage state: {damage.rstrip('.')}."
     if scene.screen_direction:
         visual = (
             f"{visual} Screen direction axis: "
             f"{scene.screen_direction.replace('_', ' ')}."
-        )
-    if continuity_picture is not None:
-        # Visual chaining: the previous shot's final frame rides as an extra
-        # <Picture N> slot so lighting, wardrobe and damage continue exactly.
-        visual = (
-            f"{visual} Match exact lighting, sky, environment, "
-            f"blood/damage continuity and color palette from <Picture "
-            f"{continuity_picture}> (previous shot reference)."
         )
     if env_picture is not None:
         # Location anchor: the empty environment plate pins the sky, ground
@@ -3838,18 +4513,27 @@ def _ref2va_scene_refs(
 
     ``auto`` routing: scenes carrying >= 2 ``character_refs`` earn the
     Ref2VA route (the multi-character combat case the Qwen Edit keyframe
-    path fuses faces on); the explicit ``minimax_h3_ref2va`` backend lowers
-    the bar to >= 1 reference and any other backend never routes here. Every
-    referenced portrait must be on disk (cast ``*_real.png`` first, anime
-    reference as fallback via :func:`_find_character_image`): a single
-    missing one returns None and the scene falls back to the keyframe
-    routes instead of half-casting.
+    path fuses faces on) ONLY when a headless full-body costume sheet
+    (``00_refs/<slug>_body.*``) is on disk — without it, auto falls through
+    to the keyframe route (Three.js Depth Stage -> Qwen Edit keyframe ->
+    Auto-QA -> Supervisor -> H3 FL2VA). The explicit
+    ``minimax_h3_ref2va`` backend lowers the bar to >= 1 reference and
+    bypasses keyframes on portraits alone; any other backend never routes
+    here. Every referenced portrait must be on disk (cast ``*_real.png``
+    first, anime reference as fallback via :func:`_find_character_image`):
+    a single missing one returns None and the scene falls back to the
+    keyframe routes instead of half-casting.
     """
     if video_backend not in ("auto", "minimax_h3_ref2va"):
         return None
     refs = list(scene.character_refs)
     minimum = 1 if video_backend == "minimax_h3_ref2va" else 2
     if len(refs) < minimum:
+        return None
+    # Auto routing gate: Ref2VA copies wardrobe/materials/silhouette from
+    # the headless body sheet; without one, auto must NOT bypass the
+    # keyframe route (only the explicit backend casts portraits alone).
+    if video_backend == "auto" and _ref2va_body_sheet(project_dir, refs) is None:
         return None
     paths: list[Path] = []
     for slug in refs:
@@ -3922,30 +4606,25 @@ def _render_one_clip_h3_ref2va(
                     body_sheet, landscape=landscape, dest_dir=Path(tmp_dir)
                 )
             )
-        # FASE A Continuity Engine: while a picture slot remains under the
-        # 3-image cap, the previous shot's final frame (visual chaining) or
-        # the scene's empty environment plate (location anchor) rides along
-        # as the next <Picture N>. Continuity wins; the two are exclusive.
-        continuity_picture: int | None = None
+        # Ghost-cut fix: the previous shot's final frame used to ride as an
+        # extra <Picture N> slot, but Ref2VA re-animates the cast portraits
+        # from scratch — feeding it the previous frame made the model
+        # reproduce the previous shot's pose and composition (the "ghost
+        # cut"). Continuity now stays TEXT-ONLY (the per-character damage
+        # clause in :func:`_ref2va_clip_prompt`); the remaining slot budget
+        # goes to the environment plate, which anchors location without
+        # re-staging the previous shot.
         env_picture: int | None = None
-        if manifest is not None and len(upload_paths) < 3:
-            continuity_frame = _resolve_continuity_frame(
-                project_dir, manifest, scene, temp_dir=Path(tmp_dir)
-            )
-            if continuity_frame is not None:
-                continuity_picture = len(upload_paths) + 1
-                upload_paths.append(continuity_frame)
-            elif scene.location_id:
-                env_plate = _find_environment_image(project_dir, scene.location_id)
-                if env_plate is not None:
-                    env_picture = len(upload_paths) + 1
-                    upload_paths.append(env_plate)
+        if manifest is not None and scene.location_id and len(upload_paths) < 3:
+            env_plate = _find_environment_image(project_dir, scene.location_id)
+            if env_plate is not None:
+                env_picture = len(upload_paths) + 1
+                upload_paths.append(env_plate)
         prompt = _ref2va_clip_prompt(
             scene,
             ref_slugs,
             character_profiles,
             body_sheet_picture=body_sheet_picture,
-            continuity_picture=continuity_picture,
             env_picture=env_picture,
         )
         uploaded_refs = [upload_image(client, base_url, path) for path in upload_paths]
@@ -4301,6 +4980,199 @@ def render_clips(
         if owns_client:
             client.close()
     return results
+
+
+# ---------------------------------------------------------------------------
+# Stage C (auto-QA): clip-level smart retry
+# ---------------------------------------------------------------------------
+
+#: Defects whose clip retry MUST strip aggressive eye/mouth direction from
+#: ``motion_prompt``: Wan 2.2 amplifies whatever the motion text demands, so
+#: a clip that glitched with rolled-back/laser eyes or a fire-spitting mouth
+#: must never be re-rendered with the same aggressive instructions.
+_CLIP_QA_MOTION_STRIP_DEFECTS = ("eye_artifact", "physics_or_mouth_glitch")
+
+#: Clause markers identifying aggressive eye/mouth/fire direction to strip on
+#: a clip-QA retry (case-insensitive substring match per comma/semicolon
+#: clause). The collateral is deliberate and bounded: this runs ONLY on the
+#: ONE retry of a clip that already failed, where re-demanding the same
+#: eye/mouth motion is worse than losing an incidental "glowing sword"
+#: clause.
+_CLIP_QA_MOTION_STRIP_MARKERS = (
+    "eye",
+    "mouth",
+    "teeth",
+    "scream",
+    "shout",
+    "yell",
+    "roar",
+    "spit",
+    "stare",
+    "glare",
+    "blink",
+    "laser",
+    "beam",
+    "fire",
+    "flame",
+    "glow",
+    "flare",
+    "ray",
+)
+
+#: Safe replacement direction when sanitizing empties the prompt: the Scene
+#: contract requires ``motion_prompt`` >= 10 chars, and a retry must still
+#: ask for SOME motion.
+_CLIP_QA_MOTION_FALLBACK = (
+    "subtle natural motion, slow camera drift, calm steady framing"
+)
+
+
+def _sanitize_motion_prompt_for_clip_retry(motion_prompt: str) -> str:
+    """Strip aggressive eye/mouth/fire clauses from a clip retry's motion text.
+
+    Splits on commas and semicolons, drops every clause containing a
+    :data:`_CLIP_QA_MOTION_STRIP_MARKERS` marker (case-insensitive) and
+    rejoins the survivors. When nothing survives (or the remainder is
+    shorter than the Scene contract's 10-char minimum), the neutral
+    :data:`_CLIP_QA_MOTION_FALLBACK` direction is used instead — the retry
+    always re-renders with a valid, non-aggressive ``motion_prompt``.
+    """
+    clauses = [
+        clause.strip() for clause in re.split(r"[,;]", motion_prompt) if clause.strip()
+    ]
+    kept = [
+        clause
+        for clause in clauses
+        if not any(
+            marker in clause.lower() for marker in _CLIP_QA_MOTION_STRIP_MARKERS
+        )
+    ]
+    sanitized = ", ".join(kept)
+    if len(sanitized) < 10:
+        return _CLIP_QA_MOTION_FALLBACK
+    return sanitized
+
+
+def qa_retry_clips(
+    project_dir: Path,
+    manifest: ProjectManifest,
+    *,
+    audit_results: list[dict[str, Any]],
+    settings: Settings | None = None,
+    client: httpx.Client | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    hq: bool = False,
+    use_vace: bool = False,
+    video_backend: str = "auto",
+) -> list[SceneRenderResult]:
+    """Smart retry: re-render each QA-failed clip ONCE with a fresh seed.
+
+    Per failed scene (verdicts from :func:`studio.vision.audit_clips`):
+    ``seed`` is cleared — the old seed reproduced the defect — and for
+    ``eye_artifact`` / ``physics_or_mouth_glitch`` the ``motion_prompt`` is
+    sanitized (:func:`_sanitize_motion_prompt_for_clip_retry` strips the
+    aggressive eye/mouth/fire clauses so the retry never re-demands the very
+    motion that glitched). The clip is then re-rendered exactly once through
+    the SAME route resolution as the original render (``render_clips`` with
+    ``force=True`` and the caller's width/height/hq/vace/backend, so an HQ
+    or VACE clip retries at its own size and route). ``clip_status`` is set
+    to ``needs_redo`` and the manifest persisted BEFORE the retry;
+    ``render_clips`` persists it again after every re-rendered clip.
+    """
+    settings = settings or get_settings()
+    by_id = {scene.scene_id: scene for scene in manifest.scenes}
+    targets: list[int] = []
+    for result in audit_results:
+        if result.get("pass"):
+            continue
+        scene = by_id.get(int(result["scene_id"]))
+        if scene is None:
+            continue
+        scene.seed = None
+        defect = str(result.get("defect", "none"))
+        if defect in _CLIP_QA_MOTION_STRIP_DEFECTS:
+            scene.motion_prompt = _sanitize_motion_prompt_for_clip_retry(
+                scene.motion_prompt
+            )
+        scene.clip_status = "needs_redo"
+        targets.append(scene.scene_id)
+    if not targets:
+        return []
+    persist_manifest(project_dir, manifest)
+    results: list[SceneRenderResult] = []
+    owns_client = client is None
+    client = client or default_client()
+    try:
+        for scene_id in targets:
+            results.extend(
+                render_clips(
+                    project_dir,
+                    manifest,
+                    settings=settings,
+                    client=client,
+                    scene=scene_id,
+                    force=True,
+                    width=width,
+                    height=height,
+                    hq=hq,
+                    use_vace=use_vace,
+                    video_backend=video_backend,
+                )
+            )
+    finally:
+        if owns_client:
+            client.close()
+    return results
+
+
+def run_clip_qa(
+    project_dir: Path,
+    manifest: ProjectManifest,
+    *,
+    settings: Settings | None = None,
+    no_unload: bool = False,
+    client: httpx.Client | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    hq: bool = False,
+    use_vace: bool = False,
+    video_backend: str = "auto",
+) -> tuple[list[dict[str, Any]], list[SceneRenderResult]]:
+    """Audit every existing clip, then smart-retry the failures once.
+
+    One VLM load audits all clips (:func:`studio.vision.audit_clips`, which
+    marks failures ``needs_redo`` and persists the manifest); each failed
+    clip then gets a fresh seed (plus a sanitized ``motion_prompt`` for eye/
+    physics defects) and is re-rendered exactly once
+    (:func:`qa_retry_clips`). Returns ``(audit_verdicts, retry_results)`` —
+    the verdicts are the PRE-retry verdicts. The render parameters are
+    forwarded to the retry so it runs on the same route and size as the
+    original render.
+    """
+    from studio.vision import audit_clips  # lazy: VLM domain, no import cycle
+
+    settings = settings or get_settings()
+    verdicts = audit_clips(
+        project_dir, manifest, settings=settings, no_unload=no_unload
+    )
+    retries = (
+        qa_retry_clips(
+            project_dir,
+            manifest,
+            audit_results=verdicts,
+            settings=settings,
+            client=client,
+            width=width,
+            height=height,
+            hq=hq,
+            use_vace=use_vace,
+            video_backend=video_backend,
+        )
+        if any(not verdict["pass"] for verdict in verdicts)
+        else []
+    )
+    return verdicts, retries
 
 
 # ---------------------------------------------------------------------------

@@ -658,6 +658,21 @@ def _build_graph(
     if grade_filters:
         filters.append(f"[cv]{grade_filters}[cgrade]")
         video_out = "[cgrade]"
+    # Black-lead guard (Cinema v7 root cause): the cinema grade's
+    # noise=alls=2 grain paints over every tpad black-lead frame, so the
+    # "pure black" lead-in came out as a dark noisy static field instead of
+    # black. Repaint pure black over every black window AFTER the grade and
+    # BEFORE the tiktok pad / subtitle burn — the grain re-appears right
+    # where the graded picture starts. The drawbox rides ON the graded
+    # stream (labeled, never a standalone chain: filter_complex rejects an
+    # unlabeled input pad when every input stream is already consumed).
+    for i, (black_start, black_end) in enumerate(black_windows):
+        out_label = "[cblack]" if i == len(black_windows) - 1 else f"[cblack{i}]"
+        filters.append(
+            f"{video_out}drawbox=x=0:y=0:w=iw:h=ih:color=black@1:t=fill:"
+            f"enable='between(t,{black_start:.3f},{black_end:.3f})'{out_label}"
+        )
+        video_out = out_label
     if tiktok_frame:
         # Cinema v7: the portrait pad rides AFTER the grade so the bars stay
         # pure black (the grade's grain and vignette never touch them).

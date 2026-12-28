@@ -682,6 +682,60 @@ def test_black_lead_extends_timeline_and_mutes_music(
     assert "adelay=15820:all=1" in graph
 
 
+def test_black_lead_repaints_pure_black_after_grade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cinema v7 root cause: the grade's noise=alls=2 grain paints over the
+    tpad black-lead frames. A labeled drawbox repaints pure black over every
+    black window AFTER the grade and BEFORE the subtitle burn — riding ON the
+    graded stream (a standalone unlabeled chain makes real ffmpeg reject the
+    graph: every input stream is already consumed by concat)."""
+    project_dir = _assemble_project(
+        tmp_path, scene_overrides={2: {"black_lead_sec": 1.0}}
+    )
+    env = _assemble_env(monkeypatch)
+    render_final(project_dir)
+    graph = _graph_of(env)
+    # Scene 2 starts at t=5.0: the black window is 5.000-6.000.
+    assert (
+        "[cgrade]drawbox=x=0:y=0:w=iw:h=ih:color=black@1:t=fill:"
+        "enable='between(t,5.000,6.000)'[cblack]" in graph
+    )
+    # Ordering: grade -> drawbox -> subtitle burn (the ass filter reads the
+    # drawbox output; bare "ass="/"pad=" would false-match lowpass=/apad=).
+    assert "[cblack]ass=" in graph
+    assert graph.index("[cgrade]drawbox") > graph.index("[cv]eq=contrast=1.05")
+
+
+def test_no_black_lead_no_drawbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Projects without black leads never pay the drawbox cost: the graph
+    stays exactly as before (no drawbox, no cblack labels)."""
+    project_dir = _assemble_project(tmp_path)
+    env = _assemble_env(monkeypatch)
+    render_final(project_dir)
+    graph = _graph_of(env)
+    assert "drawbox=" not in graph
+    assert "[cblack" not in graph
+
+
+def test_drawbox_rides_before_tiktok_pad(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With tiktok_frame the pad reads the drawbox output ([cblack]), so the
+    portrait bars stay pure black and the grain never touches them."""
+    project_dir = _assemble_project(
+        tmp_path, scene_overrides={2: {"black_lead_sec": 1.0}}
+    )
+    env = _assemble_env(monkeypatch)
+    render_final(project_dir, tiktok_frame=True)
+    graph = _graph_of(env)
+    assert "[cblack]pad=" in graph
+    assert "[vtik]ass=" in graph
+    assert graph.index("[cgrade]drawbox") < graph.index("[cblack]pad=")
+
+
 def test_fade_in_dips_video_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

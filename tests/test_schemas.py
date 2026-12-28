@@ -109,6 +109,95 @@ def test_source_section_window_roundtrips_through_json() -> None:
     assert reloaded.source_section_end == "02:20"
 
 
+# ---------------------------------------------------------------------------
+# Buzzy floor 0.8 s + combat_rules + per-character damage_state (dict)
+# ---------------------------------------------------------------------------
+
+
+def test_duration_floor_0_8_accepted_and_below_rejected() -> None:
+    """Buzzy pacing floor lowered 1.2 -> 0.8 s for snap-cut scenes."""
+    scene = ProjectManifest.model_validate(
+        make_manifest(scenes=[make_scene(scene_id=i, duration_sec=d) for i, d in
+                              enumerate((0.8, 5.0, 5.0, 5.0), start=1)])
+    ).scenes[0]
+    assert scene.duration_sec == 0.8
+    with pytest.raises(ValidationError):
+        ProjectManifest.model_validate(
+            make_manifest(scenes=[make_scene(scene_id=i, duration_sec=d) for i, d in
+                                  enumerate((0.7, 5.0, 5.0, 5.0), start=1)])
+        )
+
+
+def test_combat_rules_defaults_empty_for_old_manifests() -> None:
+    """combat_rules is schema-only: old manifests without the field load
+    with the empty-string default (backward compatible)."""
+    manifest = ProjectManifest.model_validate(make_manifest())
+    assert manifest.combat_rules == ""
+    assert "combat_rules" not in make_manifest()  # not required anywhere
+
+
+def test_combat_rules_roundtrips_through_json() -> None:
+    rules = "No killing blows before the final scene; weapons stay sheathed until scene 3."
+    manifest = ProjectManifest.model_validate(make_manifest(combat_rules=rules))
+    assert manifest.combat_rules == rules
+    reloaded = ProjectManifest.model_validate_json(manifest.model_dump_json())
+    assert reloaded.combat_rules == rules
+
+
+def _scenes_with_damage(**scene1_overrides: object) -> list[dict]:
+    """The standard 4-scene layout with scene 1 carrying extra fields."""
+    scenes = [
+        make_scene(scene_id=i, duration_sec=d)
+        for i, d in enumerate((4.0, 4.0, 4.0, 3.0), start=1)
+    ]
+    scenes[0].update(scene1_overrides)
+    return scenes
+
+
+def test_damage_state_plain_string_passes_through() -> None:
+    """Old manifests carry a plain string: it stays untouched."""
+    scene = ProjectManifest.model_validate(
+        make_manifest(scenes=_scenes_with_damage(damage_state="blood on left cheek"))
+    ).scenes[0]
+    assert scene.damage_state == "blood on left cheek"
+    assert scene.damage_for_refs(["levi"]) == "blood on left cheek"
+
+
+def test_damage_state_dict_slugifies_keys_and_drops_blanks() -> None:
+    scene = ProjectManifest.model_validate(
+        make_manifest(
+            scenes=_scenes_with_damage(
+                damage_state={
+                    "Levi Ackerman": " blood on left cheek ",
+                    "": "dropped-key",
+                    "Zeke Yeager": "   ",
+                }
+            )
+        )
+    ).scenes[0]
+    assert scene.damage_state == {"levi_ackerman": "blood on left cheek"}
+
+
+def test_damage_for_refs_dict_matches_only_the_cast() -> None:
+    scene = ProjectManifest.model_validate(
+        make_manifest(
+            scenes=_scenes_with_damage(
+                damage_state={"levi": "blood on left cheek", "zeke": "burned arm"}
+            )
+        )
+    ).scenes[0]
+    assert scene.damage_for_refs(["levi"]) == "blood on left cheek"
+    assert scene.damage_for_refs(["levi", "zeke"]) == "blood on left cheek; burned arm"
+    assert scene.damage_for_refs(["eren"]) == ""
+
+
+def test_damage_for_refs_defaults_to_empty_untouched() -> None:
+    """Empty damage (default dict) keeps the historical 'untouched' branch."""
+    scene = ProjectManifest.model_validate(make_manifest()).scenes[0]
+    assert scene.damage_state == {}
+    assert scene.damage_for_refs(["levi"]) == ""
+
+
 def test_extract_json_strips_think_block() -> None:
     raw = "<think>Let me plan this reel scene by scene...</think>\n" + json.dumps(make_manifest())
     assert json.loads(_extract_json(raw))["project_id"] == "knight_reel"

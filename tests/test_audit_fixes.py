@@ -417,10 +417,13 @@ def test_render_images_auto_skips_ref2va_eligible_scenes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """In ``auto`` mode with the Ref2VA workflow installed, a 2-ref scene
-    whose portraits are ALL on disk is skipped WITHOUT a keyframe (Ref2VA
-    animates the portraits directly), while a 1-ref scene, a scene with a
-    MISSING portrait and a pure environment scene still render their
-    keyframe. The skipped scene never reaches the keyframe renderer."""
+    whose portraits are ALL on disk AND a headless body sheet is on disk is
+    skipped WITHOUT a keyframe (Ref2VA animates the portraits directly),
+    while a 1-ref scene, a scene with a MISSING portrait and a pure
+    environment scene still render their keyframe. The skipped scene never
+    reaches the keyframe renderer. (Auto routing requires the body sheet —
+    only the explicit ``minimax_h3_ref2va`` backend bypasses keyframes on
+    portraits alone; see test_render_images_auto_without_body_sheet_keeps_keyframe.)"""
     project_dir = _write_project(
         tmp_path,
         _manifest_dict(
@@ -477,6 +480,9 @@ def test_render_images_auto_skips_ref2va_eligible_scenes(
     )
     (project_dir / "00_refs" / "levi_ackerman_real.png").write_bytes(_png_bytes())
     (project_dir / "00_refs" / "beast_titan_real.png").write_bytes(_png_bytes())
+    # Auto Ref2VA routing gate: the headless full-body costume sheet must be
+    # on disk for auto to skip the keyframe route.
+    (project_dir / "00_refs" / "levi_ackerman_body.png").write_bytes(_png_bytes())
     workflow = tmp_path / "minimax_h3_ref2va_api.json"
     workflow.write_text("{}", encoding="utf-8")
     monkeypatch.setattr(comfy, "minimax_h3_ref2va_workflow_path", lambda: workflow)
@@ -506,6 +512,52 @@ def test_render_images_auto_skips_ref2va_eligible_scenes(
     assert by_id[3].status == "rendered"  # missing portrait -> keyframe route
     assert by_id[4].status == "rendered"  # environment shot -> keyframe route
     assert rendered == [2, 3, 4]  # scene 1 never reached the keyframe renderer
+
+
+def test_render_images_auto_without_body_sheet_keeps_keyframe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Auto routing gate: a 2-ref scene with ALL portraits on disk but NO
+    headless body sheet does NOT earn the Ref2VA bypass — it renders its
+    keyframe (Qwen Edit) instead. Only the explicit ``minimax_h3_ref2va``
+    backend bypasses keyframes on portraits alone."""
+    data = _manifest_dict(
+        characters=["Levi Ackerman", "Beast Titan"],
+        character_profiles={
+            "levi_ackerman": "young man, soldier physique",
+            "beast_titan": "colossal 17-meter furred giant titan",
+        },
+    )
+    data["scenes"][0]["character_refs"] = ["levi_ackerman", "beast_titan"]
+    project_dir = _write_project(tmp_path, data, name="auto_no_body_sheet")
+    (project_dir / "00_refs" / "levi_ackerman_real.png").write_bytes(_png_bytes())
+    (project_dir / "00_refs" / "beast_titan_real.png").write_bytes(_png_bytes())
+    # NO levi_ackerman_body.png / beast_titan_body.png on disk.
+    workflow = tmp_path / "minimax_h3_ref2va_api.json"
+    workflow.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(comfy, "minimax_h3_ref2va_workflow_path", lambda: workflow)
+
+    rendered: list[int] = []
+
+    def fake_render_one(project_dir: Any, scene: Any, *args: Any, **kwargs: Any) -> Any:
+        rendered.append(scene.scene_id)
+        dest = project_dir / "01_images" / f"scene_{scene.scene_id:02d}.png"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(_png_bytes())
+        return dest, 1234
+
+    monkeypatch.setattr(comfy, "_render_one_image", fake_render_one)
+    manifest = _load_manifest(project_dir)
+    results = comfy.render_images(
+        project_dir,
+        manifest,
+        settings=make_settings(),
+        client=SimpleNamespace(close=lambda: None),
+        video_backend="auto",
+        scene=1,
+    )
+    assert results[0].status == "rendered"
+    assert rendered == [1]  # the scene reached the keyframe renderer
 
 
 def test_render_cli_passes_backend_to_render_images(
@@ -676,3 +728,162 @@ def test_ref2va_clip_prompt_does_not_duplicate_the_scale_note() -> None:
         scene, ["beast", "levi"], character_profiles=profiles
     )
     assert prompt.lower().count("human-scale") == 1
+
+# ---------------------------------------------------------------------------
+# Depth-staging route prompt helpers (Bug 1: orphan picture tokens)
+# ---------------------------------------------------------------------------
+
+
+def test_shift_picture_refs_is_single_pass() -> None:
+    """The depth base frame rides as picture 1, so portraits shift 1..N ->
+    2..N+1. Cascading .replace calls would double-shift (picture 2 -> 3 ->
+    4); one re.sub pass must shift every token EXACTLY once."""
+    prompt = "use the exact face from picture 1 and picture 2, never picture 3"
+    shifted = comfy._shift_picture_refs(prompt)
+    assert shifted == (
+        "use the exact face from picture 2 and picture 3, never picture 4"
+    )
+
+
+def test_shift_picture_refs_preserves_capitalization_and_word_boundaries() -> None:
+    """``Picture 1`` keeps its capital; ``pictures``/``picture`` without a
+    number are untouched (word-boundary regex, not naive replace)."""
+    assert comfy._shift_picture_refs("Picture 1 is the base frame") == (
+        "Picture 2 is the base frame"
+    )
+    assert comfy._shift_picture_refs("two pictures of the soldier") == (
+        "two pictures of the soldier"
+    )
+    assert comfy._shift_picture_refs("no refs here") == "no refs here"
+
+
+def test_depth_step1_actor_prompt_names_fighters_by_position() -> None:
+    """Step 1 is pure T2I (depth map + text, NO reference images): every
+    orphan ``picture N`` token must become a screen-position name instead of
+    an image the model would invent."""
+    two_refs = comfy._depth_step1_actor_prompt(
+        "picture 1 clashes with picture 2 over the rubble", 2
+    )
+    assert two_refs == (
+        "the left fighter clashes with the right fighter over the rubble"
+    )
+    one_ref = comfy._depth_step1_actor_prompt(
+        "picture 1 sprints through the fog", 1
+    )
+    assert one_ref == "the fighter sprints through the fog"
+    three_refs = comfy._depth_step1_actor_prompt(
+        "picture 1 and picture 3 flank picture 2", 3
+    )
+    assert three_refs == "the left fighter and the fighter 3 flank the right fighter"
+
+
+def test_depth_step2_identity_prompt_names_portrait_slots() -> None:
+    """Step 2's identity anchor points at the portrait slots (2..N+1) because
+    picture 1 is the depth-locked base frame; zero portraits returns the
+    framed prompt verbatim."""
+    one = comfy._depth_step2_identity_prompt("a staged fight, 35mm", 1)
+    assert "picture 2's exact face" in one
+    assert "picture 3" not in one
+    two = comfy._depth_step2_identity_prompt("a staged fight, 35mm", 2)
+    assert "picture 2 and picture 3's exact faces" in two
+    assert "Keep picture 1's exact framing" in two
+    assert comfy._depth_step2_identity_prompt("a staged fight, 35mm", 0) == (
+        "a staged fight, 35mm"
+    )
+
+
+# ---------------------------------------------------------------------------
+# adult_gon_vs_meruem v3 audit fixes: profile-injected step-1 actors and the
+# two-portrait left/right identity pin
+# ---------------------------------------------------------------------------
+
+
+def test_depth_step1_actor_prompt_embeds_profile_snippets() -> None:
+    """v3 fix: step 1 is pure T2I — the position names now carry each
+    fighter's ``character_profiles`` snippet so step 1 never stages a generic
+    faceless body that step 2 would have to fight."""
+    profiles = {
+        "gon": "young boy, spiky black hair, orange vest, bare arms",
+        "meruem": "small beast, white fur ball-like body, deadpan face",
+    }
+    out = comfy._depth_step1_actor_prompt(
+        "picture 1 clashes with picture 2 over the rubble",
+        2,
+        character_refs=["gon", "meruem"],
+        character_profiles=profiles,
+    )
+    assert out == (
+        "the left fighter (young boy, spiky black hair, orange vest, bare "
+        "arms) clashes with the right fighter (small beast, white fur "
+        "ball-like body, deadpan face) over the rubble"
+    )
+    # Single-reference scenes keep the same shape with one snippet.
+    one = comfy._depth_step1_actor_prompt(
+        "picture 1 sprints through the fog",
+        1,
+        character_refs=["gon"],
+        character_profiles=profiles,
+    )
+    assert one == (
+        "the fighter (young boy, spiky black hair, orange vest, bare arms) "
+        "sprints through the fog"
+    )
+    # A ref without a profile entry degrades to the bare position name.
+    bare = comfy._depth_step1_actor_prompt(
+        "picture 1 clashes with picture 2",
+        2,
+        character_refs=["gon", "unknown"],
+        character_profiles=profiles,
+    )
+    assert bare == (
+        "the left fighter (young boy, spiky black hair, orange vest, bare "
+        "arms) clashes with the right fighter"
+    )
+
+
+def test_depth_step1_profile_snippet_trims_at_word_boundary() -> None:
+    """Long profiles are trimmed under the 180-char cap at a word boundary
+    with an ellipsis; short profiles and messy whitespace pass through
+    normalized."""
+    long_profile = "word " * 100  # 499 chars once normalized
+    out = comfy._depth_step1_actor_prompt(
+        "picture 1 attacks picture 2",
+        2,
+        character_refs=["a", "b"],
+        character_profiles={"a": long_profile, "b": "short"},
+    )
+    left = out[len("the left fighter (") : out.index(") attacks")]
+    assert len(left) <= comfy._DEPTH_PROFILE_SNIPPET_MAX + 3  # cap + "..."
+    assert left.endswith("...")
+    assert left.startswith("word word")
+    # Short profile: verbatim inside the parentheses.
+    short = comfy._depth_step1_actor_prompt(
+        "picture 1 moves",
+        1,
+        character_refs=["a"],
+        character_profiles={"a": "pale slim man, black undercut"},
+    )
+    assert short == "the fighter (pale slim man, black undercut) moves"
+    # Whitespace is collapsed (no double spaces / newlines leak in).
+    messy = comfy._depth_step1_actor_prompt(
+        "picture 1 moves",
+        1,
+        character_refs=["a"],
+        character_profiles={"a": "spiky  black\n hair"},
+    )
+    assert messy == "the fighter (spiky black hair) moves"
+
+
+def test_depth_step2_identity_prompt_two_portraits_pin_left_right() -> None:
+    """v3 fix: with exactly two portraits the identity anchor pins each
+    portrait to its own screen-position fighter — the route kept merging both
+    faces onto one body (double collage) or duplicating the fighter. One
+    portrait (or none) keeps the historical anchor untouched."""
+    two = comfy._depth_step2_identity_prompt("a staged fight, 35mm", 2)
+    assert "picture 2 is ONLY the left fighter's face" in two
+    assert "picture 3 is ONLY the right fighter's face" in two
+    assert "never merge two faces onto one fighter" in two
+    assert "never duplicate a fighter" in two
+    one = comfy._depth_step2_identity_prompt("a staged fight, 35mm", 1)
+    assert "left fighter" not in one
+    assert "duplicate" not in one

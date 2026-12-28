@@ -328,7 +328,7 @@ def test_system_prompt_pins_hard_rules_and_section_selection() -> None:
         "completely motionless dead body, zero body movement",
         "NO LASER HUMAN EYES",
         "EXACT HEADCOUNT",
-        "hiragana/katakana ONLY, never kanji",
+        "write NATURAL Japanese (kanji + kana)",
         "SCRIPT LOCK",
         "Never invent characters that do not appear in the source",
         "camera tracks the subject keeping them centered in frame",
@@ -343,6 +343,72 @@ def test_system_prompt_pins_monetization_scene_rules() -> None:
     assert "65 seconds or shorter" in GEMINI_SYSTEM_PROMPT
     assert "between 14 and max_scenes shots" in GEMINI_SYSTEM_PROMPT
     assert "62 seconds" in GEMINI_SYSTEM_PROMPT
+
+
+def test_system_prompt_pins_fast_fight_rhythm_rules() -> None:
+    """60-75 s fight reels ("Minato vs Gojo" viral pacing): 24-32 SHORT shots
+    of ONE continuous action each, zero filler, sacred 180-degree axis,
+    ability canon and locked wardrobe. The old timed-beats mandate
+    ("Fluid combat shots run 4.0-5.5 s ... timed internal beats") is GONE."""
+    prompt = " ".join(GEMINI_SYSTEM_PROMPT.split())
+
+    # Fast rhythm: shot bands and the >= 62 s fight-reel floor.
+    assert "TRAILER FIGHT OVERRIDE" in prompt
+    assert "24-32 SHORT shots of 1.0-2.8 s" in prompt
+    assert "eye reactions 0.8-1.2 s" in prompt
+    assert "summing to at least 62 s" in prompt
+
+    # ONE action per shot; the multi-beat-in-one-clip pattern is forbidden.
+    assert "ONE shot = ONE single continuous physical action" in prompt
+    assert "Timed beats: 0.0-1.2s ... 1.2-2.6s ..." in prompt
+    assert "motion_prompt 15-35 words" in prompt
+    assert "Fluid combat shots run 4.0-5.5 s" not in GEMINI_SYSTEM_PROMPT
+
+    # Causal chain, zero filler, dry cuts on the hit rhythm.
+    assert "FIGHT RHYTHM — ZERO FILLER" in prompt
+    assert (
+        "attack/preparation -> quick reaction 0.8-1.2 s -> impact/block"
+        " -> physical consequence" in prompt
+    )
+    assert "black_lead_sec stays 0 mid-action" in prompt
+
+    # Sacred 180-degree axis + ONE master location for fight reels.
+    assert "FIGHT AXIS" in prompt
+    assert "attacks from screen LEFT" in prompt
+    assert "counters from screen RIGHT" in prompt
+    assert "ONE well-lit master location" in prompt
+
+    # Ability canon + locked wardrobe + forbidden motion tokens.
+    assert "canonical techniques ALLOWED and the attacks FORBIDDEN" in prompt
+    assert "eyes flick" in prompt
+    assert "lightning crosses eyes" in prompt
+    assert '"spits" together with "mouth closed"' in prompt
+
+
+def test_system_prompt_pins_narrative_architecture() -> None:
+    """adult_gon_vs_meruem v3 audit: the Gemini system prompt carries an
+    explicit compact three-act + 80/20 section (on top of the TRAILER_STYLE_RULES
+    the user prompt appends): act budget shares, signature attack saved for
+    Act 3, v2v chronology respected, canonical two-character order, shot_type
+    always filled and the tightened rhythm bands."""
+    prompt = " ".join(GEMINI_SYSTEM_PROMPT.split())
+
+    assert "NARRATIVE ARCHITECTURE" in prompt
+    assert "Structure the reel in THREE acts" in prompt
+    assert "ACT 1 the villain's domain (25-30% of the scenes" in prompt
+    assert "ACT 2 the turn + escalation (40-45%" in prompt
+    assert "ACT 3 the SINGLE climax (25-30%" in prompt
+    assert "signature/ultimate attack is ALWAYS saved for Act 3" in prompt
+    assert "never reorder shots" in prompt
+
+    assert "80/20 SHOT RULE: 75-85% of the scenes are single-character or empty" in prompt
+    assert "at most 3-5 two-character scenes, cleanly separated" in prompt
+    assert "[fighter_1, fighter_2] in manifest order" in prompt
+    assert "picture 1 framed LEFT, picture 2 RIGHT" in prompt
+    assert "Fill shot_type on EVERY scene" in prompt
+
+    assert "impacts 1.5-2.1 s, dialogue 2.2-2.8 s" in prompt
+    assert "never the same duration_sec more than 3 consecutive scenes" in prompt
 
 
 def test_system_prompt_pins_v6_production_rules() -> None:
@@ -395,6 +461,43 @@ def test_user_prompt_no_window_branch_matches_monetization_rule() -> None:
     assert "65-88 second section" in prompt
     assert "62 seconds" in prompt
     assert "65 seconds or shorter" in prompt
+
+
+def test_user_prompt_trailer_fight_rhythm_scene_count() -> None:
+    """Trailer mode asks for the fast fight rhythm: 24-32 scenes of 1.0-2.8 s
+    summing >= 62 s with ONE continuous physical action per scene — the
+    rhythm outranks the default max_scenes=18 ceiling. Story mode keeps the
+    historical 8..max_scenes x 2.5-5.0 s band."""
+    trailer = _build_user_prompt(
+        idea="x",
+        language="ja",
+        subtitle_language="es",
+        style_mode="trailer",
+        aspect_ratio="9:16",
+        max_scenes=18,
+        start=None,
+        end=None,
+        script=None,
+        is_url=True,
+    )
+    assert "between 24 and 32 scenes" in trailer
+    assert "each 1.0-2.8 seconds" in trailer
+    assert "totaling at least 62 seconds" in trailer
+    assert "ONE single continuous physical action per scene" in trailer
+
+    story = _build_user_prompt(
+        idea="x",
+        language="ja",
+        subtitle_language="es",
+        style_mode="story",
+        aspect_ratio="9:16",
+        max_scenes=18,
+        start=None,
+        end=None,
+        script=None,
+        is_url=True,
+    )
+    assert "between 8 and 18 scenes, each 2.5-5.0 seconds" in story
 
 
 # ---------------------------------------------------------------------------
@@ -525,9 +628,36 @@ def test_plan_rejects_more_scenes_than_max() -> None:
     with pytest.raises(GeminiDirectorError, match="planned 10 scenes but max_scenes=9"):
         plan_from_video_gemini(
             "https://youtu.be/x",
+            style_mode="story",
             max_scenes=9,
             settings=make_settings(gemini_api_key="k"),
             client=client,
+        )
+
+
+def test_trailer_fight_rhythm_outranks_default_scene_ceiling() -> None:
+    """Trailer fight reels plan 24-32 SHORT shots: the fast fight rhythm
+    outranks the default max_scenes=18 ceiling (a 10-scene trailer plan with
+    max_scenes=9 is accepted), but a plan beyond the 32-shot rhythm ceiling
+    is still rejected with the EFFECTIVE cap in the message."""
+    plan = _plan(scene_count=10)
+    client = _FakeClient([_response_for(plan)])
+    result = plan_from_video_gemini(
+        "https://youtu.be/x",
+        max_scenes=9,  # default trailer mode: effective cap = max(9, 32) = 32
+        settings=make_settings(gemini_api_key="k"),
+        client=client,
+    )
+    assert len(result.scenes) == 10
+
+    too_many = _plan(scene_count=33)
+    client2 = _FakeClient([_response_for(too_many)])
+    with pytest.raises(GeminiDirectorError, match="planned 33 scenes but max_scenes=32"):
+        plan_from_video_gemini(
+            "https://youtu.be/x",
+            max_scenes=18,
+            settings=make_settings(gemini_api_key="k"),
+            client=client2,
         )
 
 
@@ -815,6 +945,30 @@ def test_plan_to_manifest_stamps_mechanical_fields() -> None:
     assert manifest.characters == ["Gon Freecss", "Pitou"]
     # The schema normalizes hashtags (adds '#' when missing) on stamping.
     assert manifest.hashtags == ["#hxh", "#gon", "#anime"]
+
+
+def test_plan_to_manifest_stamps_combat_rules() -> None:
+    """Ability canon rides the plan: combat_rules (allowed/forbidden techniques
+    per character) is stamped onto the manifest; a plan without it keeps the
+    historical empty-string default (non-action reels)."""
+    rules = (
+        "gojo: allowed Limitless/Blue/Red/Hollow Purple; "
+        "FORBIDDEN any lightning or fire attack"
+    )
+    plan = _plan(combat_rules=rules)
+    manifest = plan_to_manifest(
+        plan,
+        _planned_segments(plan),
+        project_slug="gojo_vs_minato",
+        language="ja",
+        aspect_ratio="9:16",
+        style_mode="trailer",
+        subtitle_language="es",
+        source_video_path="00_source/source.mp4",
+    )
+    assert manifest.combat_rules == rules
+    # Default plan (no combat_rules key): empty string, historical behavior.
+    assert _plan().combat_rules == ""
 
 
 def test_plan_to_manifest_v2v_mode_defaults_off_and_strict_opt_in() -> None:

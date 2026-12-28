@@ -48,6 +48,12 @@ from studio.styles import load_style_bible, style_bible_prompt_block
 _URL_RE = re.compile(r"^https?://", re.IGNORECASE)
 #: Studio pacing floor: a reel needs at least 8 scenes (Buzzy fast pacing).
 _MIN_PLAN_SCENES = 8
+#: Trailer fight rhythm: 24-32 SHORT shots (eye reactions 0.8-1.2 s, dashes/
+#: attacks/impacts 1.5-2.1 s, iconic dialogue 2.2-2.8 s) summing to >= 62 s.
+#: The fight rhythm outranks the default max_scenes=18 ceiling for trailer
+#: reels; an explicit higher --max-scenes still wins.
+_TRAILER_FIGHT_MIN_SHOTS = 24
+_TRAILER_FIGHT_SHOTS = 32
 #: Hard cap on the section window Gemini may select on its own (seconds).
 _MAX_SECTION_SEC = 90.0
 #: Transient Gemini error codes worth retrying (~3-5% flakiness on video calls).
@@ -356,6 +362,15 @@ class GeminiVideoPlan(BaseModel):
             "list = no location anchoring (historical behavior)."
         ),
     )
+    combat_rules: str = Field(
+        default="",
+        description=(
+            "Action/trailer reels: for EACH character, the canonical "
+            "techniques ALLOWED and the attacks FORBIDDEN (off-canon powers, "
+            "weapons, transformations). Empty string on non-action reels "
+            "(historical behavior)."
+        ),
+    )
     grade_preset: Literal["none", "amber_epic", "cold_noir"] = Field(
         default="none",
         description=(
@@ -439,6 +454,12 @@ object.
 - Every shot is a clear, iconic, well-lit moment: NO black flashes, NO blurry
   transitions, NO dead static holds.
 - Each shot lasts 2.5-5.0 seconds: start_sec/end_sec are video-time seconds.
+- TRAILER FIGHT OVERRIDE (style_mode "trailer"): the fast fight rhythm
+  REPLACES the 2.5-5.0 s band — 24-32 SHORT shots of 1.0-2.8 s (eye
+  reactions 0.8-1.2 s, dashes/attacks/impacts 1.5-2.1 s, iconic dialogue
+  2.2-2.8 s) summing to at least 62 s, with ONE single continuous physical
+  action per shot. Never repeat the same duration more than 3 consecutive
+  shots — vary the rhythm so the cut keeps breathing.
 - For a >65 s source with no window: plan between 14 and max_scenes shots so
   the TOTAL section duration exceeds 62 seconds (TikTok only monetizes reels
   longer than 60 s) — never ship a short 8-shot reel for a long source.
@@ -521,8 +542,9 @@ object.
 # AUDIO: LISTEN TO THE REAL DIALOGUE
 - You hear the actual audio track: base every narration line on the REAL
   dialogue/speech you hear, never on guesswork.
-- For ja narration: phonetic hiragana/katakana ONLY, never kanji (the TTS
-  mispronounces ambiguous kanji; e.g. 神羅天征 is written "しんらてんせい！").
+- For ja narration: write NATURAL Japanese (kanji + kana); the pipeline
+  phoneticizes every line for the TTS right before synthesis, so never
+  hand-write hiragana/katakana phonetics.
 - For ja reels: every spoken scene carries `subtitle_text` — the natural
   translation of the narration line in the requested subtitle language.
 - For en/es reels: `subtitle_text` stays null (subtitles follow the reel
@@ -694,6 +716,12 @@ object.
   top_down / static). Consecutive shots of the same action MUST keep the
   axis coherent — never flip a character's screen direction between adjacent
   shots without an intentional camera move.
+- FIGHT AXIS (two-character reels): Fighter 1 ALWAYS attacks from screen
+  LEFT (`screen_direction: left_to_right`); Fighter 2 ALWAYS defends/
+  counters from screen RIGHT (`right_to_left`). Keep this axis across every
+  exchange, and anchor every shot to ONE well-lit master location — zero
+  structures and zero buildings when the idea is a desert plain or rocky
+  canyon.
 - `damage_state` is the CUMULATIVE wardrobe/wound state at that point of the
   reel (e.g. "blood streak on the left cheek, torn cloak"): once damage
   appears it is carried forward and never resets between cuts.
@@ -702,10 +730,17 @@ object.
   1-based index of that shot. It must be a BACKWARD reference (lower than
   the shot's own index); the renderer chains the previous shot's last frame
   as an extra reference so lighting/wardrobe/damage continue exactly.
-- Fluid combat shots run 4.0-5.5 s and may carry timed internal beats in
-  `motion_prompt` (e.g. "0.0-2.0s he draws and steps in; 2.0-4.5s the blade
-  crosses, sparks fly and he rolls back"), so one continuous shot replaces
-  several choppy cuts.
+- FIGHT RHYTHM — ZERO FILLER (trailer/action reels): every exchange is a
+  causal chain: attack/preparation -> quick reaction 0.8-1.2 s ->
+  impact/block -> physical consequence on a body or on the rocks. No
+  mid-fight shot may show something exploding or breaking without a visible
+  cause inside the chain, and black_lead_sec stays 0 mid-action (dry cuts on
+  the hit rhythm; only the final climax reveal keeps its 0.8 s lead).
+- ONE shot = ONE single continuous physical action: multi-beat timed prompts
+  inside one long clip ("Timed beats: 0.0-1.2s ... 1.2-2.6s ...") are
+  FORBIDDEN — split a long exchange into consecutive shots instead, and keep
+  each motion_prompt 15-35 words (the action and the camera move, nothing
+  else).
 
 # MANIFEST FIELDS (STUDIO CONTRACT)
 - image_prompt and motion_prompt are ALWAYS in English.
@@ -733,12 +768,40 @@ object.
 - music_mood: royalty-free instruments/tempo/mood description — NEVER a real
   copyrighted song or artist. music_lyrics: "[Instrumental]" for a pure
   instrumental bed, or structured Latin choral sections for a vocal layer.
+  TRAILER RULE: whenever the reel carries ANY spoken dialogue (voice-over or
+  shouted lines), music_lyrics MUST be "[Instrumental]" and music_mood MUST
+  describe a purely instrumental score — never a sung/vocal bed over the
+  voice.
+- combat_rules: for action/trailer reels, state for EACH character the
+  canonical techniques ALLOWED and the attacks FORBIDDEN (off-canon powers,
+  weapons, transformations); empty string on non-action reels. Wardrobe is
+  locked by character_profiles: never write a trait that contradicts a
+  profile (no `mane` on a bald or shell-headed character, no `jacket` on a
+  tank-top character), and never use the forbidden motion tokens "eyes
+  flick", "eyes dart", "lightning crosses eyes", or "spits" together with
+  "mouth closed".
 - voice_instruct: timbre/pitch/cadence direction — never names a real voice
   actor. EVERY scene-level voice_instruct MUST explicitly state the gender
   ("male" or "female") and keep the SAME register and age for the same
   character across ALL of its scenes: the TTS re-samples the voice per scene
   and adjacent scenes that drift the gender are a contract violation.
 - project_id: lowercase_snake_case slug.
+
+# NARRATIVE ARCHITECTURE (every trailer: three acts, 80/20 shots)
+- Structure the reel in THREE acts: ACT 1 the villain's domain (25-30% of
+  the scenes — threat, stakes, disadvantage); ACT 2 the turn + escalation
+  (40-45% — the counter-attack starts, every exchange costs more); ACT 3
+  the SINGLE climax (25-30% — one decisive payoff). The signature/ultimate
+  attack is ALWAYS saved for Act 3. In v2v the source chronology is sacred:
+  never reorder shots — cast each segment into its act role through pacing,
+  framing and the voice-over lines.
+- 80/20 SHOT RULE: 75-85% of the scenes are single-character or empty; at
+  most 3-5 two-character scenes, cleanly separated (never back-to-back).
+  Two-character scenes list character_refs as [fighter_1, fighter_2] in
+  manifest order: picture 1 framed LEFT, picture 2 RIGHT. Fill shot_type on
+  EVERY scene. Vary durations (eye shots 0.8-1.2 s, impacts 1.5-2.1 s,
+  dialogue 2.2-2.8 s) — never the same duration_sec more than 3
+  consecutive scenes.
 
 # CINEMATIC LOOK SUGGESTIONS (OPTIONAL — NEVER FORCED)
 - grade_preset: suggest 'amber_epic' (warm blockbuster grade) or 'cold_noir'
@@ -756,6 +819,18 @@ object.
 - Reply with the JSON object only: no markdown, no code fences, no
   explanations.
 """
+
+
+def _effective_scene_cap(style_mode: str, max_scenes: int) -> int:
+    """Scene ceiling for one run.
+
+    Trailer fight reels need 24-32 SHORT shots (the fast fight rhythm), so
+    the rhythm outranks the default ``max_scenes=18`` ceiling; an explicit
+    higher ``--max-scenes`` still wins. Story reels keep the caller's cap.
+    """
+    if style_mode == "trailer":
+        return max(max_scenes, _TRAILER_FIGHT_SHOTS)
+    return max_scenes
 
 
 def _build_user_prompt(
@@ -811,7 +886,10 @@ def _build_user_prompt(
         )
     lines.append(f"Narration language: {language}.")
     if language == "ja":
-        lines.append("ja narration: phonetic hiragana/katakana ONLY, never kanji.")
+        lines.append(
+            "ja narration: natural Japanese (kanji + kana); the pipeline "
+            "phoneticizes it for the TTS."
+        )
         if subtitle_language:
             lines.append(
                 f"subtitle_text: for every spoken scene write the natural "
@@ -834,9 +912,18 @@ def _build_user_prompt(
             "language)."
         )
     lines.append(f"Aspect ratio: {aspect_ratio} (plan the framing for this format).")
-    lines.append(
-        f"Scene count: between 8 and {max_scenes} scenes, each 2.5-5.0 seconds."
-    )
+    if style_mode == "trailer":
+        scene_cap = _effective_scene_cap(style_mode, max_scenes)
+        lines.append(
+            f"Scene count: between {_TRAILER_FIGHT_MIN_SHOTS} and {scene_cap} "
+            "scenes, each 1.0-2.8 seconds (eye reactions may drop to 0.8 s), "
+            "totaling at least 62 seconds; ONE single continuous physical "
+            "action per scene."
+        )
+    else:
+        lines.append(
+            f"Scene count: between 8 and {max_scenes} scenes, each 2.5-5.0 seconds."
+        )
     if script and script.strip():
         script_lines = [line.strip() for line in script.splitlines() if line.strip()]
         numbered = "\n".join(
@@ -1338,10 +1425,11 @@ def plan_from_video_gemini(
             # Cleanup never masks the result (or the generation error).
             with contextlib.suppress(Exception):
                 client.files.delete(name=name)
-    if len(plan.scenes) > max_scenes:
+    scene_cap = _effective_scene_cap(style_mode, max_scenes)
+    if len(plan.scenes) > scene_cap:
         raise GeminiDirectorError(
             f"Gemini planned {len(plan.scenes)} scenes but max_scenes="
-            f"{max_scenes}: re-run with a higher --max-scenes"
+            f"{scene_cap}: re-run with a higher --max-scenes"
         )
     return plan
 
@@ -1547,6 +1635,9 @@ def plan_to_manifest(
         "music_lyrics": plan.music_lyrics or "[Instrumental]",
         "cta_comment_question": plan.cta_comment_question,
         "voice_instruct": plan.voice_instruct,
+        # Ability canon: allowed/forbidden techniques per character (empty on
+        # non-action reels — ProjectManifest.combat_rules defaults to "").
+        "combat_rules": plan.combat_rules,
         "characters": plan.characters,
         # comfy.cast_characters looks profiles up BY SLUG: normalize the keys
         # so "Adult Gon" still matches the "adult_gon" scene reference. The

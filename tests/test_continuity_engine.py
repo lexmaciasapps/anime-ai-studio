@@ -200,7 +200,10 @@ def test_scene_continuity_fields_default_empty() -> None:
     scene = ProjectManifest.model_validate(make_manifest()).scenes[0]
     assert scene.location_id is None
     assert scene.screen_direction is None
-    assert scene.damage_state == ""
+    # damage_state now defaults to an empty dict (per-character damage map);
+    # damage_for_refs("") keeps the "empty = untouched" contract.
+    assert scene.damage_state == {}
+    assert scene.damage_for_refs([]) == ""
     assert scene.continue_from_scene is None
 
 
@@ -573,22 +576,33 @@ def _ref2va_scene(**overrides: Any) -> Any:
     )
 
 
-def test_ref2va_prompt_injects_continuity_clauses() -> None:
+def test_ref2va_prompt_injects_text_only_continuity_clauses() -> None:
+    """Ghost-cut fix: continuity rides TEXT-ONLY — damage + screen direction
+    pin the contract into the prompt; no previous-shot frame slot exists."""
     scene = _ref2va_scene(
         damage_state="blood on left cheek",
         screen_direction="left_to_right",
     )
-    prompt = comfy._ref2va_clip_prompt(
-        scene, ["levi"], env_picture=2, continuity_picture=3
-    )
+    prompt = comfy._ref2va_clip_prompt(scene, ["levi"], env_picture=2)
     assert "Continuity damage state: blood on left cheek." in prompt
     assert "Screen direction axis: left to right." in prompt
-    assert "<Picture 3>" in prompt
-    assert "previous shot reference" in prompt
     assert "<Picture 2>" in prompt
     assert "empty environment anchor plate" in prompt
+    # The previous shot's frame never rides as a <Picture N> slot anymore.
+    assert "previous shot reference" not in prompt
+    assert "<Picture 3>" not in prompt
     # The regex must not double-wrap angle-bracketed references.
     assert "<<Picture" not in prompt
+
+
+def test_ref2va_prompt_consumes_per_character_damage_dict() -> None:
+    """Dict damage_state: only the entries matching this shot's cast ride."""
+    scene = _ref2va_scene(
+        damage_state={"levi": "blood on left cheek", "zeke": "burned arm"},
+    )
+    prompt = comfy._ref2va_clip_prompt(scene, ["levi"])
+    assert "Continuity damage state: blood on left cheek." in prompt
+    assert "burned arm" not in prompt
 
 
 def test_ref2va_prompt_identical_without_continuity_fields() -> None:
@@ -678,9 +692,13 @@ def test_render_clips_ref2va_uploads_env_plate_as_third_picture(
     assert "empty environment anchor plate" in sent
 
 
-def test_render_clips_ref2va_continuity_frame_beats_env_plate(
+def test_render_clips_ref2va_env_plate_only_no_continuity_frame(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Ghost-cut fix: even when the previous shot's frame IS resolvable and
+    an env plate exists, Ref2VA uploads ONLY the env plate as the extra
+    slot — the previous shot's frame never rides as a <Picture N> slot
+    (it re-staged the previous composition)."""
     project, _ = _ref2va_project(
         tmp_path,
         name="r2va_cont",
@@ -713,12 +731,12 @@ def test_render_clips_ref2va_continuity_frame_beats_env_plate(
     )
 
     assert results[0].status == "rendered"
-    assert state["uploads"] == 3  # two portraits + the continuity frame
+    assert state["uploads"] == 3  # two portraits + the env plate ONLY
     sent = json.dumps(state["workflows"][0])
     assert "<Picture 3>" in sent
-    assert "previous shot reference" in sent
-    # Continuity wins: the environment plate clause is NOT added.
-    assert "empty environment anchor plate" not in sent
+    assert "empty environment anchor plate" in sent
+    # The previous shot's frame never rides the prompt anymore.
+    assert "previous shot reference" not in sent
 
 
 def test_render_clips_ref2va_never_exceeds_three_uploads(
@@ -790,11 +808,14 @@ def test_render_clips_ref2va_without_continuity_is_unchanged(
 # ---------------------------------------------------------------------------
 
 
-def test_render_images_single_char_uploads_continuity_frame(
+def test_render_images_single_char_ignores_continuity_frame(
     tmp_path: Path,
 ) -> None:
-    """1-character scene continuing scene 1: the previous keyframe rides as
-    picture 2 with the continuity clause + the cumulative damage state."""
+    """adult_gon_vs_meruem v3 fix: the previous shot's frame NEVER rides as a
+    keyframe reference any more — re-staging the previous composition produced
+    the double-collage / frozen-pose keyframes. Even with ``continue_from_scene``
+    and the previous keyframe on disk, ONLY the cast portrait is uploaded; the
+    cumulative damage state still rides in the prompt text."""
     project = tmp_path / "img_cont"
     (project / "00_refs").mkdir(parents=True)
     (project / "01_images").mkdir()
@@ -819,13 +840,49 @@ def test_render_images_single_char_uploads_continuity_frame(
     )
 
     assert results[0].status == "rendered"
-    assert state["uploads"] == 2  # portrait + previous keyframe
+    assert state["uploads"] == 1  # portrait ONLY — the previous keyframe is ignored
+    prompt = json.dumps(state["workflows"][0])
+    assert "Preserve exact lighting" not in prompt
+    assert "Visible damage/blood state: blood streak on the jaw." in prompt
+
+
+def test_render_images_env_plate_wins_over_continuity_frame(
+    tmp_path: Path,
+) -> None:
+    """v3 fix: with ``continue_from_scene`` AND an environment plate on disk,
+    the plate is the extra slot — the previous keyframe still never rides."""
+    project = tmp_path / "img_cont_env"
+    (project / "00_refs").mkdir(parents=True)
+    (project / "01_images").mkdir()
+    (project / "00_refs" / "levi_real.png").write_bytes(png_bytes())
+    (project / "00_refs" / "env_dojo_hall.png").write_bytes(png_bytes())
+    (project / "01_images" / "scene_01.png").write_bytes(png_bytes())
+    data = make_manifest(characters=["Levi"], locations={"Dojo Hall": "dojo"})
+    data["scenes"][0]["character_refs"] = ["levi"]
+    data["scenes"][0]["image_path"] = "01_images/scene_01.png"
+    data["scenes"][1].update(
+        {
+            "character_refs": ["levi"],
+            "continue_from_scene": 1,
+            "location_id": "dojo_hall",
+        }
+    )
+    (project / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+    manifest = ProjectManifest.model_validate(data)
+    client, state = make_comfy_mock(view_content=png_bytes(), save_node="195")
+
+    results = comfy.render_images(
+        project, manifest, settings=make_settings(), client=client, scene=2
+    )
+
+    assert results[0].status == "rendered"
+    assert state["uploads"] == 2  # portrait + environment plate
     prompt = json.dumps(state["workflows"][0])
     assert (
-        "Preserve exact lighting, sky, background environment, wardrobe and "
-        "visible blood/damage continuity from picture 2." in prompt
+        "Place the subject inside the exact location, sky, lighting and "
+        "color palette shown in picture 2." in prompt
     )
-    assert "Visible damage/blood state: blood streak on the jaw." in prompt
+    assert "Preserve exact lighting" not in prompt
 
 
 def test_render_images_single_char_uploads_env_plate(
@@ -1550,9 +1607,14 @@ class TestRealDepthControlWorkflow:
 
 
 class TestRenderOneImageDepthRoute:
-    """Depth ControlNet activates ONLY for non-v2v, character-less scenes
-    with the workflow JSON installed, a depth map on disk and ``use_depth``;
-    every missing piece degrades cleanly to env-plate Qwen Edit / Z-Image."""
+    """Environment depth ControlNet activates for non-v2v, character-less
+    scenes with the workflow JSON installed, a depth map on disk and
+    ``use_depth``; every missing piece degrades cleanly to env-plate Qwen
+    Edit / Z-Image. The CHARACTER 2-step depth route is OPT-IN
+    (``depth_for_characters``, default OFF — adult_gon_vs_meruem v3: the
+    rigid previs cylinders deform dynamic character poses): character
+    scenes go directly to the classic Qwen Edit portrait workflow unless
+    the caller opts in."""
 
     def _scene_with_depth_map(self, tmp_path: Path, *, name: str) -> tuple[Path, ProjectManifest]:
         project = _write_project(tmp_path, make_manifest(), name=name)
@@ -1609,11 +1671,14 @@ class TestRenderOneImageDepthRoute:
         sent = state["workflows"][0]
         assert comfy.find_nodes_by_class(sent, "ControlNetApplyAdvanced") == []
 
-    def test_character_scene_keeps_qwen_edit(
+    def test_character_scene_takes_depth_two_step_route(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Scenes WITH character_refs never take the depth route: Qwen Edit +
-        cast portraits keep priority even with a depth map on disk."""
+        """OPT-IN route: with ``depth_for_characters=True`` a character
+        scene with a depth map takes the 2-step route: step 1 renders the
+        depth-locked composition (depth map upload), step 2 re-injects
+        identity (base frame as picture 1 + cast portrait as picture 2).
+        The final workflow is still Qwen Edit."""
         project = _write_project(
             tmp_path,
             make_manifest(characters=["Levi"]),
@@ -1632,10 +1697,103 @@ class TestRenderOneImageDepthRoute:
         client, state = make_comfy_mock(view_content=png_bytes(), save_node="195")
 
         comfy._render_one_image(
+            project,
+            manifest.scenes[0],
+            make_settings(),
+            client,
+            manifest=manifest,
+            depth_for_characters=True,
+        )
+
+        # Step 1 uploads the depth map; step 2 uploads the base frame + the
+        # cast portrait.
+        assert state["uploads"] == 3
+        assert state["prompts"] == 2
+        # Step 1: depth ControlNet composition pass.
+        step1 = state["workflows"][0]
+        assert comfy.find_nodes_by_class(step1, "ControlNetApplyAdvanced")
+        # Step 2: Qwen Edit identity pass with base frame + portrait.
+        step2 = state["workflows"][1]
+        assert comfy.find_nodes_by_class(step2, "TextEncodeQwenImageEditPlus")
+        assert len(comfy.find_nodes_by_class(step2, "LoadImage")) == 2
+        sent = json.dumps(step2)
+        # The offset fidelity anchor names picture 2 (the portrait slot);
+        # picture 1 is the depth-locked base frame.
+        assert "picture 2's exact face" in sent
+        assert "picture 1's exact framing" in sent
+
+    def test_character_scene_default_flag_takes_direct_route(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """adult_gon_vs_meruem v3 armor: WITHOUT ``depth_for_characters``
+        (the default) a character scene with a staged depth map NEVER runs
+        the 2-step depth route — the rigid previs cylinders deform dynamic
+        character poses, so the scene goes directly to the classic Qwen
+        Edit portrait workflow (one upload, one prompt, no ControlNet)."""
+        project = _write_project(
+            tmp_path,
+            make_manifest(characters=["Levi"]),
+            name="depth_chars_default_off",
+        )
+        (project / "00_refs" / "levi_real.png").write_bytes(png_bytes())
+        data = json.loads((project / "manifest.json").read_text(encoding="utf-8"))
+        data["scenes"][0]["character_refs"] = ["levi"]
+        data["scenes"][0]["previs_depth_path"] = "00_previs/scene_01_depth.png"
+        (project / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+        depth_file = project / "00_previs" / "scene_01_depth.png"
+        depth_file.parent.mkdir(parents=True, exist_ok=True)
+        depth_file.write_bytes(png_bytes())
+        manifest = ProjectManifest.model_validate(data)
+        _stage_depth_workflow(tmp_path, monkeypatch, _depth_control_workflow())
+        client, state = make_comfy_mock(view_content=png_bytes(), save_node="195")
+
+        comfy._render_one_image(
             project, manifest.scenes[0], make_settings(), client, manifest=manifest
         )
 
-        assert state["uploads"] == 1  # the cast portrait only
+        # Classic direct-portrait route: the cast portrait is the only
+        # upload, one Qwen Edit prompt, and the depth map never rides.
+        assert state["uploads"] == 1
+        assert state["prompts"] == 1
+        sent = state["workflows"][0]
+        assert comfy.find_nodes_by_class(sent, "ControlNetApplyAdvanced") == []
+        assert comfy.find_nodes_by_class(sent, "TextEncodeQwenImageEditPlus")
+
+    def test_three_character_scene_skips_depth_two_step_route(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Slot budget: base frame + 3 portraits would overflow
+        _MAX_REF_IMAGES, so three-character scenes fall through to the
+        classic direct-portrait route (Qwen Edit, no depth pass)."""
+        project = _write_project(
+            tmp_path,
+            make_manifest(characters=["Levi", "Beast", "Zeus"]),
+            name="depth_chars3",
+        )
+        for slug in ("levi", "beast", "zeus"):
+            (project / "00_refs" / f"{slug}_real.png").write_bytes(png_bytes())
+        data = json.loads((project / "manifest.json").read_text(encoding="utf-8"))
+        data["scenes"][0]["character_refs"] = ["levi", "beast", "zeus"]
+        data["scenes"][0]["previs_depth_path"] = "00_previs/scene_01_depth.png"
+        (project / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+        depth_file = project / "00_previs" / "scene_01_depth.png"
+        depth_file.parent.mkdir(parents=True, exist_ok=True)
+        depth_file.write_bytes(png_bytes())
+        manifest = ProjectManifest.model_validate(data)
+        _stage_depth_workflow(tmp_path, monkeypatch, _depth_control_workflow())
+        client, state = make_comfy_mock(view_content=png_bytes(), save_node="195")
+
+        comfy._render_one_image(
+            project,
+            manifest.scenes[0],
+            make_settings(),
+            client,
+            manifest=manifest,
+            depth_for_characters=True,
+        )
+
+        assert state["uploads"] == 3  # the three cast portraits, direct route
+        assert state["prompts"] == 1
         sent = state["workflows"][0]
         assert comfy.find_nodes_by_class(sent, "ControlNetApplyAdvanced") == []
         assert comfy.find_nodes_by_class(sent, "TextEncodeQwenImageEditPlus")
@@ -1654,6 +1812,106 @@ class TestRenderOneImageDepthRoute:
         assert state["uploads"] == 0
         sent = state["workflows"][0]
         assert comfy.find_nodes_by_class(sent, "ControlNetApplyAdvanced") == []
+
+    def _character_scene_with_depth_map(
+        self, tmp_path: Path, *, name: str, scene_overrides: dict[str, Any]
+    ) -> tuple[Path, ProjectManifest]:
+        """Character scene (cast portrait on disk) with a staged depth map;
+        ``scene_overrides`` patches the scene before validation."""
+        project = _write_project(
+            tmp_path, make_manifest(characters=["Levi"]), name=name
+        )
+        (project / "00_refs" / "levi_real.png").write_bytes(png_bytes())
+        data = json.loads((project / "manifest.json").read_text(encoding="utf-8"))
+        data["scenes"][0]["character_refs"] = ["levi"]
+        data["scenes"][0]["previs_depth_path"] = "00_previs/scene_01_depth.png"
+        data["scenes"][0].update(scene_overrides)
+        (project / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+        depth_file = project / "00_previs" / "scene_01_depth.png"
+        depth_file.parent.mkdir(parents=True, exist_ok=True)
+        depth_file.write_bytes(png_bytes())
+        return project, ProjectManifest.model_validate(data)
+
+    def test_face_portrait_shot_type_skips_depth_route(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Close-up exemptions: face_portrait / macro_detail shots are
+        identity frames — the depth pass would fight the face framing, so
+        they take the direct portrait route even opted in
+        (``depth_for_characters=True``) with a depth map staged."""
+        project, manifest = self._character_scene_with_depth_map(
+            tmp_path,
+            name="depth_exempt_face",
+            scene_overrides={"shot_type": "face_portrait"},
+        )
+        _stage_depth_workflow(tmp_path, monkeypatch, _depth_control_workflow())
+        client, state = make_comfy_mock(view_content=png_bytes(), save_node="195")
+
+        comfy._render_one_image(
+            project,
+            manifest.scenes[0],
+            make_settings(),
+            client,
+            manifest=manifest,
+            depth_for_characters=True,
+        )
+
+        assert state["uploads"] == 1  # the cast portrait only, direct route
+        assert state["prompts"] == 1
+        assert comfy.find_nodes_by_class(state["workflows"][0], "ControlNetApplyAdvanced") == []
+
+    def test_macro_detail_shot_type_skips_depth_route(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        project, manifest = self._character_scene_with_depth_map(
+            tmp_path,
+            name="depth_exempt_macro",
+            scene_overrides={"shot_type": "macro_detail"},
+        )
+        _stage_depth_workflow(tmp_path, monkeypatch, _depth_control_workflow())
+        client, state = make_comfy_mock(view_content=png_bytes(), save_node="195")
+
+        comfy._render_one_image(
+            project,
+            manifest.scenes[0],
+            make_settings(),
+            client,
+            manifest=manifest,
+            depth_for_characters=True,
+        )
+
+        assert state["uploads"] == 1
+        assert state["prompts"] == 1
+        assert comfy.find_nodes_by_class(state["workflows"][0], "ControlNetApplyAdvanced") == []
+
+    def test_close_up_image_prompt_skips_depth_route(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The exemption also reads the prompt: 'extreme close-up' / 'close-up'
+        anywhere in image_prompt (case-insensitive) keeps the shot off the
+        depth route."""
+        project, manifest = self._character_scene_with_depth_map(
+            tmp_path,
+            name="depth_exempt_closeup",
+            scene_overrides={
+                "image_prompt": "Extreme Close-Up of Levi's determined eyes"
+            },
+        )
+        _stage_depth_workflow(tmp_path, monkeypatch, _depth_control_workflow())
+        client, state = make_comfy_mock(view_content=png_bytes(), save_node="195")
+
+        comfy._render_one_image(
+            project,
+            manifest.scenes[0],
+            make_settings(),
+            client,
+            manifest=manifest,
+            depth_for_characters=True,
+        )
+
+        assert state["uploads"] == 1
+        assert state["prompts"] == 1
+        assert comfy.find_nodes_by_class(state["workflows"][0], "ControlNetApplyAdvanced") == []
 
 
 class TestDepthModeSelection:

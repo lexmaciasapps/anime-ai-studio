@@ -449,6 +449,46 @@ def test_fetch_source_video_yt_dlp_failure_raises(
         v2v.fetch_source_video(tmp_path / "proj", "https://example.com/v.mp4")
 
 
+def test_fetch_source_video_recovers_complete_file_after_yt_dlp_cleanup_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Real-world failure: yt-dlp finishes the merge, writes the full file,
+    # then exits non-zero on ENOENT while cleaning its own .part file. The
+    # artifact is complete and container-valid, so the fetch must succeed
+    # instead of discarding the download.
+    def fake_run(command: list[str], **kwargs: Any) -> Any:
+        dest = Path(command[command.index("-o") + 1])
+        dest.write_bytes(b"\x00\x00\x00\x18ftypisom" + b"\x00" * 128)
+        return SimpleNamespace(
+            returncode=1,
+            stderr=(
+                "ERROR: Unable to download video: [Errno 2] No such file or "
+                "directory: 'projects/p/00_source/source.mp4.part'"
+            ),
+        )
+
+    monkeypatch.setattr(v2v, "shutil", _fake_tools_shutil("/usr/bin/yt-dlp"))
+    monkeypatch.setattr(v2v, "subprocess", SimpleNamespace(run=fake_run))
+    dest = v2v.fetch_source_video(tmp_path / "proj", "https://example.com/v.mp4")
+    assert dest.is_file()
+
+
+def test_fetch_source_video_yt_dlp_failure_with_truncated_file_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Non-zero exit WITHOUT a complete container must still fail loudly:
+    # a partial or non-mp4 file would poison every later stage.
+    def fake_run(command: list[str], **kwargs: Any) -> Any:
+        dest = Path(command[command.index("-o") + 1])
+        dest.write_bytes(b"not-a-video-at-all")
+        return SimpleNamespace(returncode=1, stderr="ERROR: boom")
+
+    monkeypatch.setattr(v2v, "shutil", _fake_tools_shutil("/usr/bin/yt-dlp"))
+    monkeypatch.setattr(v2v, "subprocess", SimpleNamespace(run=fake_run))
+    with pytest.raises(RuntimeError, match="yt-dlp failed"):
+        v2v.fetch_source_video(tmp_path / "proj", "https://example.com/v.mp4")
+
+
 # ---------------------------------------------------------------------------
 # Bloque 7: segmentation (boundary cleaning, exports, whisper temp wav)
 # ---------------------------------------------------------------------------
@@ -1387,16 +1427,20 @@ def test_v2v_safe_negative_blocks_2d_artifacts_and_text() -> None:
     negative the v2v route uses — the classic routes stay empty): the 2D->real
     translation itself (2d/anime/lineart/cel shading/flat color), the
     split-screen diptych, the doll-face/oversized-eyes artifact, burned-in
-    text and the physical-camera artifacts (Cinema v7: the stamped previs
+    text, the physical-camera artifacts (Cinema v7: the stamped previs
     clause leaked 'camera' wording and the models rendered film crews into
-    the keyframes). scene_06 came out a split-screen diptych with Pixar
-    eyes; the gon_vs_pitou_v5 keyframes kept 2D faces pasted onto the
-    translation."""
+    the keyframes) and the adult_gon_vs_meruem v3 collage family (boxing
+    gloves on a bare-knuckle cast, split collages, inset faces, floating
+    disembodied heads, duplicate characters). scene_06 came out a
+    split-screen diptych with Pixar eyes; the gon_vs_pitou_v5 keyframes kept
+    2D faces pasted onto the translation."""
     assert comfy.V2V_SAFE_NEGATIVE == (
         "2d, anime, anime face, lineart, cel shading, flat color, cartoon, "
         "illustration, drawing, 3d cgi, split screen, diptych, collage, two "
         "panels, oversized eyes, doll face, subtitles, watermark, text, "
-        "camera, cinema camera, tripod, film crew, production equipment"
+        "boxing gloves, split collage, inset face, floating disembodied head, "
+        "duplicate character, camera, cinema camera, tripod, film crew, "
+        "production equipment"
     )
 
 
@@ -4147,8 +4191,9 @@ def test_build_stop_after_images_only_renders_keyframes(
 def test_generate_v2v_manifest_script_lock_in_prompt() -> None:
     """A user-supplied ``script`` becomes a SCRIPT LOCK block: the exact lines
     distributed chronologically where they land dramatically best; ja reels
-    keep the user lines verbatim in subtitle_text and phoneticize the dramatic
-    equivalent (never kanji) in narration_text."""
+    keep the user lines verbatim in subtitle_text and write the dramatic
+    equivalent in NATURAL Japanese (the pipeline phoneticizes narration_text
+    for the TTS)."""
     segments = _segments(6)
     script = (
         "el dolor nunca muere\n"
@@ -4179,11 +4224,11 @@ def test_generate_v2v_manifest_script_lock_in_prompt() -> None:
     assert 'narration_text: ""' in up
     assert "NEVER take dialogue from the whisper" in up
     # ja + subtitle_language: user lines verbatim in subtitle_text, dramatic
-    # phoneticized equivalent (never kanji) in narration_text.
+    # equivalent in NATURAL Japanese (the pipeline phoneticizes narration).
     assert "VERBATIM" in up
-    assert "hiragana/katakana ONLY (never kanji)" in up
+    assert "NATURAL Japanese (kanji + kana)" in up
 
-    # ja WITHOUT subtitle_language keeps the phoneticized-narration rule.
+    # ja WITHOUT subtitle_language keeps the natural-narration rule.
     no_sub_client = _FakeOpenAIClient([json.dumps(_v2v_llm_payload(6))])
     director.generate_v2v_manifest(
         "Pain returns",

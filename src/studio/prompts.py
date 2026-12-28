@@ -61,13 +61,13 @@ image_prompt instead asks for "widescreen 16:9 anamorphic cinema" framing.
 
 # JAPANESE NARRATION & FOREIGN-LANGUAGE SUBTITLES (language: "ja")
 - When the reel language is "ja", write narration_text in natural, short,
-  dramatic Japanese — the punchy way a Japanese trailer narrator speaks — and
-  ALWAYS in HIRAGANA/KATAKANA phonetic script, NEVER in kanji: Qwen3-TTS can
-  mispronounce ambiguous kanji (it may read 神羅天征 with Chinese tones). Write
-  the phonetic reading of every line instead: "しんらてんせい！",
-  "いたみを かんじろ。", "このせかいに いたみを。" (7-10 words max, same
-  Buzzy pacing). Proper nouns and technique names follow the same phonetic
-  rule (katakana for loanwords, hiragana for native words).
+  dramatic Japanese — the punchy way a Japanese trailer narrator speaks —
+  in NATURAL script: kanji + kana mixed exactly as a Japanese writer would
+  write it (e.g. "神羅天征！", "この世界に痛みを。"). The pipeline converts
+  every line to its phonetic hiragana reading right before Qwen3-TTS
+  synthesis, so you NEVER hand-write hiragana/katakana phonetics and
+  ambiguous kanji can never be mispronounced (7-10 words max, same Buzzy
+  pacing).
 - Every narrated "ja" scene MUST also carry "subtitle_text": the exact, punchy
   translation of that narration into the subtitle language (see
   "subtitle_language" below), written the way viral reels subtitle foreign
@@ -80,13 +80,13 @@ image_prompt instead asks for "widescreen 16:9 anamorphic cinema" framing.
 - When language is "ja" with subtitle_language "en", ALL audience-facing text
   is ENGLISH — never Japanese, never kanji: subtitle_text, hook_text_overlay,
   caption, cta_comment_question and hashtags. Japanese appears ONLY inside
-  narration_text (hiragana/katakana phonetics).
+  narration_text (natural Japanese; the pipeline phoneticizes it for TTS).
 - When language is "ja" with subtitle_language "es", ALL audience-facing text
   is NATURAL SPANISH (neutral Latin-American reel register) — never Japanese,
   never kanji, never English: subtitle_text (the punchy Spanish translation of
   each Japanese narration line), hook_text_overlay, caption,
   cta_comment_question and hashtags. Japanese appears ONLY inside
-  narration_text (hiragana/katakana phonetics).
+  narration_text (natural Japanese; the pipeline phoneticizes it for TTS).
 - Japanese voice-over scenes keep the NO LIP MOVEMENT rule: off-screen narrator
   scenes must include "mouth closed, no talking, subtle natural breathing and
   eye movement only" in motion_prompt. Direct-dialogue scenes (a character
@@ -244,6 +244,13 @@ TRAILER_STYLE_RULES = """\
   scenes breathe: no voice-over at all.
 - Voice-over is reserved for only 2-5 SHORT iconic phrases (7-10 words max each)
   placed at the key dramatic moments (hook, mid-point turn, final beat).
+- SPOKEN DIALOGUE MEANS PURELY INSTRUMENTAL SCORE: whenever the trailer carries
+  ANY spoken line (voice-over OR a character visibly shouting dialogue),
+  `music_lyrics` MUST be exactly "[Instrumental]" and `music_mood` MUST
+  describe a purely instrumental score (instruments, tempo, mood only). Never
+  a sung J-Rock, choral or vocal bed over the voice — vocals and dialogue
+  muddy each other and kill the delivery. A vocal bed is only acceptable on a
+  trailer with ZERO spoken lines.
 - Every sfx_cue is a CONCRETE, physical, MMAudio-compatible sound description —
   the kind you could record with a boom mic — e.g. "clashing steel katana
   blades, heavy boots skidding in dry dirt, roaring battlefield wind" or "deep
@@ -260,6 +267,85 @@ TRAILER_STYLE_RULES = """\
 - Fill `end_image_prompt` on 3-5 key shots: the Auto-FLF2V clip route animates
   toward that end frame, so it must describe a real destination composition,
   never an empty string on the payoff shots.
+
+# HIGH-SPEED FIGHT RHYTHM (60-75 s fight reels)
+- A fight trailer is 24-32 SHORT shots: eye-reaction close-ups 0.8-1.2 s,
+  dashes / attacks / impacts 1.5-2.1 s, iconic dialogue beats 2.2-2.8 s.
+  Shots stay within 1.0-2.8 s (eye reactions may drop to 0.8 s) and the
+  scene durations MUST sum to at least 62 s.
+- VARIED RHYTHM, NEVER A METRONOME: never repeat the same duration_sec for
+  more than 3 consecutive scenes — alternate quick eye shots, medium
+  impacts and longer dialogue beats so the cut keeps breathing.
+- FORBIDDEN: multi-beat timed prompts inside one long clip ("Timed beats:
+  0.0-1.2s ... 1.2-2.6s ..."). ONE shot = ONE single continuous physical
+  action — split a long exchange into consecutive shots instead. Each
+  motion_prompt stays 15-35 words: the action and the camera move, nothing
+  else.
+- ZERO FILLER — every exchange is a causal chain: attack/preparation ->
+  quick reaction 0.8-1.2 s -> impact/block -> physical consequence on a body
+  or on the rocks. No mid-fight scene may show something exploding or
+  breaking without a visible cause inside the chain.
+- Dry cuts on the hit rhythm: keep black_lead_sec at 0 mid-action (only the
+  final climax reveal keeps its 0.8 s lead).
+
+# THREE-ACT NARRATIVE ARCHITECTURE (every trailer)
+- Structure the reel as THREE acts with deliberate budget shares:
+  ACT 1 — THE VILLAIN'S DOMAIN (25-30% of the scenes): establish the
+  threat, the stakes and the fighter's disadvantage. ACT 2 — THE TURN +
+  ESCALATION (40-45%): the counter-attack starts and every exchange costs
+  more than the last. ACT 3 — THE SINGLE CLIMAX (25-30%): ONE decisive
+  payoff only. The signature/ultimate attack is ALWAYS saved for Act 3 —
+  never spent in Act 1 or mid-Act 2.
+- In v2v_mode the source chronology is sacred: never reorder shots to fit
+  the acts — instead cast each source segment into its act role (threat /
+  escalation / payoff) through pacing, framing and the voice-over lines.
+
+# 80/20 SHOT RULE (single-character dominance)
+- 75-85% of the scenes are SINGLE-character or EMPTY (no character_refs):
+  one fighter alone, a reaction close-up, an environment beat. At most
+  3-5 TWO-character scenes for the whole reel, cleanly separated — never
+  back-to-back: an empty or single-character shot always divides two
+  two-character scenes.
+- Every two-character scene lists character_refs in the canonical
+  [fighter_1, fighter_2] order (the manifest.characters order): picture 1
+  is framed on screen LEFT, picture 2 on screen RIGHT — the same axis as
+  the sacred 180-degree rule below.
+- shot_type is ALWAYS filled on EVERY scene (face_portrait / medium / wide
+  / back_view / silhouette / macro_detail / environment): the auto-QA and
+  casting gates key off it, and a scene with shot_type: null is a defect.
+
+# ONE MASTER LOCATION + SACRED 180-DEGREE AXIS
+- Declare ONE well-lit, readable master location in `locations` and anchor
+  EVERY scene to it with location_id. The location follows the idea exactly:
+  a desert plain or rocky canyon idea gets ZERO structures and ZERO
+  buildings — only the ground, sky and terrain the idea names.
+- Fighter 1 ALWAYS attacks from screen LEFT (screen_direction:
+  left_to_right); Fighter 2 ALWAYS defends/counters from screen RIGHT
+  (right_to_left). Keep this axis across every exchange — never flip it.
+
+# ABILITY CANON + IMMUTABLE WARDROBE
+- Write `combat_rules` explicitly: for EACH character, the canonical
+  techniques that ARE allowed and the attacks that are FORBIDDEN (off-canon
+  powers, weapons or transformations). Every image_prompt and motion_prompt
+  obeys it.
+- Wardrobe is locked by character_profiles: never write a trait that
+  contradicts a profile (no `mane` on a bald or shell-headed character, no
+  `jacket` on a tank-top character).
+- FORBIDDEN motion_prompt tokens: "eyes flick", "eyes dart", "lightning
+  crosses eyes", and "spits" together with "mouth closed" (a contradiction
+  the model resolves by spitting or flicking the eyes anyway).
+- FORBIDDEN choreography: "upside-down flips" (Wan 2.2 renders them as frozen
+  ragdoll poses) and two fighters "running side by side" (it collapses the
+  sacred 180-degree axis into one merged blob) — split such exchanges into
+  consecutive shots along the axis instead.
+
+# CLEAN AUDIO (max 2-4 iconic lines)
+- At most 2-4 SHORT iconic spoken lines for the whole fight, in natural
+  Japanese for ja reels (kanji + kana — the pipeline phoneticizes them
+  automatically); every other scene keeps narration_text: "".
+- music_lyrics is exactly "[Instrumental]" and music_mood describes a purely
+  instrumental fast-battle score (e.g. "135-145 BPM driving taiko and
+  electric-guitar battle score, zero vocals").
 """
 
 V2V_AURA_EYE_RULES = """\
@@ -365,6 +451,7 @@ DIRECTOR_SYSTEM_PROMPT = DIRECTOR_SYSTEM_PROMPT + CINEMATIC_CONTINUITY_RULES + "
   "character_series": {
     "snake_case_slug": "canonical anime series title this character belongs to (e.g. 'Jujutsu Kaisen'); MANDATORY for EVERY character slug - single-series reels repeat the same series for all characters, never omit a character (the reference/casting chain queries this for every slug)"
   },
+  "combat_rules": "for action/trailer reels: for EACH character slug, the canonical techniques ALLOWED and the attacks FORBIDDEN (off-canon powers, weapons, transformations) — e.g. 'gojo: allowed Limitless/Blue/Red/Hollow Purple; FORBIDDEN any lightning or fire attack'; empty string on non-action reels",
   "locations": {
     "snake_case_location_id": "ENGLISH empty-environment description (setting, sky, lighting, ground, atmosphere) with ZERO people; 1-3 master locations the scenes anchor on via location_id"
   },
@@ -373,7 +460,7 @@ DIRECTOR_SYSTEM_PROMPT = DIRECTOR_SYSTEM_PROMPT + CINEMATIC_CONTINUITY_RULES + "
     {
       "scene_id": 1,
       "duration_sec": 2.5,
-      "narration_text": "7-10 words max, punchy voice-over in the reel language (hiragana/katakana phonetics only for ja), or empty for pure visual/SFX scenes",
+      "narration_text": "7-10 words max, punchy voice-over in the reel language (natural Japanese — kanji + kana — for ja; the pipeline phoneticizes it for TTS), or empty for pure visual/SFX scenes",
       "subtitle_text": "null for en/es reels; for ja reels the exact punchy translation of narration_text into subtitle_language (English for 'en', Spanish for 'es')",
       "voice_instruct": "optional per-scene voice design (timbre/cadence/delivery) giving this scene's narration its own distinct voice; omit to reuse the manifest narrator voice",
       "character_refs": ["snake_case_slug_of_each_character_in_this_scene_max_3_or_empty"],
@@ -385,7 +472,7 @@ DIRECTOR_SYSTEM_PROMPT = DIRECTOR_SYSTEM_PROMPT + CINEMATIC_CONTINUITY_RULES + "
       "end_image_prompt": "optional: the ending pose/action/energy moment this scene evolves into for the First-Last-Frame-to-Video route (actor identity, wardrobe and environment stay pinned from the keyframe); empty string or omitted for scenes without a clear ending state",
       "location_id": "optional continuity field: snake_case id of the master location this scene lives in (a key of the manifest 'locations' registry); omit for scenes with no fixed location",
       "screen_direction": "optional continuity field: the 180-degree axis this scene crosses (left_to_right|right_to_left|toward_camera|away_from_camera|top_down|static); keep consecutive shots of the same action on a coherent axis; omit when direction-free",
-      "damage_state": "optional continuity field: cumulative wardrobe/wound state at this point of the reel (e.g. 'blood streak on the left cheek'); carried forward so damage never resets between cuts; empty string when pristine",
+      "damage_state": "optional continuity field: PER-CHARACTER cumulative wardrobe/wound state at this point of the reel, as an object keyed by character slug (e.g. {\"gojo\": \"torn sleeve, blood streak on left cheek\", \"saitama\": \"pristine\"}); carried forward so damage never resets between cuts; {} when pristine",
       "continue_from_scene": "optional continuity field: scene_id of the shot this scene directly continues (a BACKWARD reference, lower than this scene_id); the renderer chains that shot's last frame for exact lighting/wardrobe/damage continuity; omit for non-continuous cuts"
     }
   ]
@@ -394,7 +481,8 @@ DIRECTOR_SYSTEM_PROMPT = DIRECTOR_SYSTEM_PROMPT + CINEMATIC_CONTINUITY_RULES + "
 - CONTINUITY ENGINE (optional fields): declare the reel's 1-3 master locations in a
   top-level "locations" object (snake_case id -> ENGLISH empty-environment description
   with zero people). Each scene anchors its location with "location_id", keeps the
-  180-degree axis with "screen_direction", carries wounds forward with "damage_state",
+  180-degree axis with "screen_direction", carries wounds forward with the
+  per-character "damage_state" object ({"character_slug": "state", ...}),
   and marks direct continuations with "continue_from_scene" (backward references only).
   All four are optional and default to empty/None, so omitting them keeps the historical
   behavior.
@@ -414,8 +502,9 @@ DIRECTOR_SYSTEM_PROMPT = DIRECTOR_SYSTEM_PROMPT + CINEMATIC_CONTINUITY_RULES + "
   declared for it — never omit a character from the field.
 - character_refs slugs must come from "characters" (snake_case of the display name);
   when present, image_prompt refers to them as picture 1/picture 2/picture 3 in order.
-- narration_text is written in the requested reel language; for "ja" reels it is
-  hiragana/katakana phonetic script ONLY (never kanji). image_prompt, motion_prompt
+- narration_text is written in the requested reel language; for "ja" reels it
+  is NATURAL Japanese (kanji + kana; the pipeline phoneticizes it for TTS).
+  image_prompt, motion_prompt
   and negative_prompt are ALWAYS English. For "ja" reels, subtitle_text,
   hook_text_overlay, caption, cta_comment_question and hashtags follow
   subtitle_language: ALL English when it is "en", ALL natural Spanish when it is

@@ -189,16 +189,20 @@ def _cast_project(
     *,
     refs: tuple[str, ...] = ("levi", "beast"),
     portraits: tuple[str, ...] | None = None,
+    body_sheets: tuple[str, ...] = (),
     keyframe: bool = False,
     character_refs: list[str] | None = None,
     character_profiles: dict[str, str] | None = None,
 ) -> tuple[Path, ProjectManifest]:
-    """Project with 00_refs portraits (optionally partial) and an optional
-    scene-01 keyframe; scene 1 carries ``character_refs``."""
+    """Project with 00_refs portraits (optionally partial), optional
+    headless ``<slug>_body.png`` costume sheets and an optional scene-01
+    keyframe; scene 1 carries ``character_refs``."""
     project = tmp_path / name
     (project / "00_refs").mkdir(parents=True)
     for slug in portraits if portraits is not None else refs:
         (project / "00_refs" / f"{slug}_real.png").write_bytes(png_bytes())
+    for slug in body_sheets:
+        (project / "00_refs" / f"{slug}_body.png").write_bytes(png_bytes())
     if keyframe:
         (project / "01_images").mkdir(parents=True)
         (project / "01_images" / "scene_01.png").write_bytes(png_bytes())
@@ -516,9 +520,12 @@ def test_ref2va_prompt_never_duplicates_the_audio_clause() -> None:
 def test_render_clips_auto_routes_two_ref_scene_to_ref2va_without_keyframe(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Auto backend: a 2-character scene with cast portraits renders through
-    Ref2VA directly — NO keyframe required (zero Qwen Edit face-fusion)."""
-    project, manifest = _cast_project(tmp_path, "auto2")
+    """Auto backend: a 2-character scene with cast portraits AND a headless
+    body sheet renders through Ref2VA directly — NO keyframe required
+    (zero Qwen Edit face-fusion). The body sheet is the auto-routing gate:
+    without one, auto keeps the keyframe route (see
+    test_render_clips_auto_two_ref_without_body_sheet_requires_keyframe)."""
+    project, manifest = _cast_project(tmp_path, "auto2", body_sheets=("levi",))
     monkeypatch.setattr(comfy.subprocess, "run", fake_ffmpeg_success)
     client, state = make_comfy_mock(view_content=b"mp4-bytes")
     results = comfy.render_clips(
@@ -533,13 +540,36 @@ def test_render_clips_auto_routes_two_ref_scene_to_ref2va_without_keyframe(
     workflow = state["workflows"][0]
     assert len(comfy.find_nodes_by_class(workflow, "MiniMaxH3ReferenceToVideo")) == 1
     assert comfy.find_nodes_by_class(workflow, "MiniMaxH3ImageToVideo") == []
-    assert state["uploads"] == 2  # one portrait per reference
+    assert state["uploads"] == 3  # two portraits + the headless body sheet
     assert (project / "02_clips" / "scene_01.mp4").is_file()
     persisted = json.loads((project / "manifest.json").read_text(encoding="utf-8"))
     assert persisted["scenes"][0]["clip_status"] == "rendered"
     assert persisted["scenes"][0]["foley_status"] == "rendered"
     assert persisted["scenes"][0]["foley_path"] == "03_audio/scene_01_foley.wav"
     assert (project / "03_audio" / "scene_01_foley.wav").is_file()
+
+
+def test_render_clips_auto_two_ref_without_body_sheet_requires_keyframe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Auto routing gate on the clip route: a 2-character scene with the full
+    cast portraits but NO headless body sheet does NOT earn the Ref2VA
+    bypass — with no keyframe on disk the scene is skipped as 'render images
+    first' instead of animating the portraits directly. Only the explicit
+    ``minimax_h3_ref2va`` backend bypasses keyframes on portraits alone."""
+    project, manifest = _cast_project(tmp_path, "auto2_nobody")
+    monkeypatch.setattr(comfy.subprocess, "run", fake_ffmpeg_success)
+    client, state = make_comfy_mock(view_content=b"mp4-bytes")
+    results = comfy.render_clips(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+    )
+    assert results[0].status == "skipped"
+    assert "render images first" in results[0].detail
+    assert state["workflows"] == []  # no Ref2VA workflow was ever submitted
 
 
 def test_render_clips_auto_one_ref_with_keyframe_keeps_fl2va(
@@ -637,6 +667,100 @@ def test_render_clips_auto_two_refs_but_missing_portrait_skips(
     assert results[0].status == "skipped"
     assert "no keyframe" in results[0].detail
     assert state["workflows"] == []
+
+
+# ---------------------------------------------------------------------------
+# Cinema v5: headless body sheets ride the extra Ref2VA slot
+# ---------------------------------------------------------------------------
+
+
+def test_ref2va_body_sheet_discovery(tmp_path: Path) -> None:
+    """``_ref2va_body_sheet`` finds ``00_refs/<slug>_body.*`` with an allowed
+    suffix, never treats a ``*_real`` stem as a sheet, and stays None when no
+    sheet exists."""
+    project = tmp_path / "proj"
+    (project / "00_refs").mkdir(parents=True)
+    assert comfy._ref2va_body_sheet(project, ["levi"]) is None
+    (project / "00_refs" / "levi_body.png").write_bytes(png_bytes())
+    assert (
+        comfy._ref2va_body_sheet(project, ["levi"])
+        == project / "00_refs" / "levi_body.png"
+    )
+    # A *_real stem is never a body sheet (the stem guard).
+    other = tmp_path / "other"
+    (other / "00_refs").mkdir(parents=True)
+    (other / "00_refs" / "levi_body_real.png").write_bytes(png_bytes())
+    assert comfy._ref2va_body_sheet(other, ["levi"]) is None
+    # Suffixes outside the allow-list never match.
+    weird = tmp_path / "weird"
+    (weird / "00_refs").mkdir(parents=True)
+    (weird / "00_refs" / "levi_body.gif").write_bytes(b"GIF89a")
+    assert comfy._ref2va_body_sheet(weird, ["levi"]) is None
+
+
+def test_find_character_image_never_picks_body_sheets(tmp_path: Path) -> None:
+    """Casting safety: ``_find_character_image`` probes exact filenames only,
+    so a body sheet on disk never contaminates the cast portrait resolution."""
+    project = tmp_path / "proj"
+    (project / "00_refs").mkdir(parents=True)
+    (project / "00_refs" / "levi_body.png").write_bytes(png_bytes())
+    assert comfy._find_character_image(project, "levi") is None
+    (project / "00_refs" / "levi_real.png").write_bytes(png_bytes())
+    assert (
+        comfy._find_character_image(project, "levi")
+        == project / "00_refs" / "levi_real.png"
+    )
+
+
+def test_render_clips_ref2va_body_sheet_rides_extra_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A headless body sheet on disk rides the LAST <Picture N> slot (under
+    the 3-portrait budget): the prompt copies its wardrobe/materials/silhouette
+    and forbids its head — the cast portraits keep owning the faces."""
+    project, manifest = _cast_project(tmp_path, "body1", refs=("levi", "beast"))
+    (project / "00_refs" / "levi_body.png").write_bytes(png_bytes())
+    monkeypatch.setattr(comfy.subprocess, "run", fake_ffmpeg_success)
+    client, state = make_comfy_mock(view_content=b"mp4-bytes")
+    results = comfy.render_clips(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+        video_backend="minimax_h3_ref2va",
+    )
+    assert results[0].status == "rendered"
+    assert state["uploads"] == 3  # two portraits + the body sheet
+    sent = json.dumps(state["workflows"][0])
+    assert "HEADLESS full-body costume sheet" in sent
+    assert "<Picture 3>" in sent
+    assert "never use the sheet's head or face" in sent
+
+
+def test_render_clips_ref2va_body_sheet_skipped_for_three_portraits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Three portraits fill the reference budget: the body sheet does NOT
+    ride along (no extra upload, no headless clause in the prompt)."""
+    project, manifest = _cast_project(
+        tmp_path, "body3", refs=("levi", "beast", "zeke")
+    )
+    (project / "00_refs" / "levi_body.png").write_bytes(png_bytes())
+    monkeypatch.setattr(comfy.subprocess, "run", fake_ffmpeg_success)
+    client, state = make_comfy_mock(view_content=b"mp4-bytes")
+    results = comfy.render_clips(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+        video_backend="minimax_h3_ref2va",
+    )
+    assert results[0].status == "rendered"
+    assert state["uploads"] == 3  # three portraits, no body sheet
+    sent = json.dumps(state["workflows"][0])
+    assert "HEADLESS" not in sent
 
 
 def test_render_clips_wan_backend_ignores_both_h3_routes(

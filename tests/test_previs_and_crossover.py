@@ -6,7 +6,7 @@ Covers:
 - ``refs.ensure_character_refs(..., character_contexts=...)`` per-character series
 - ``vision.reconcile_character_profiles`` per-character series resolution
 - ``studio.previs``: contracts, pinhole camera directive math, depth/blocking
-  rasterizer, Three.js viewer, plan generation, idempotent prompt stamping
+  rasterizer, Three.js viewer, plan generation, render-time Framing injection
 - ``comfy.depth_control_workflow_path`` (optional, non-blocking)
 - ``studio previs`` CLI command and ``previs_episode`` MCP tool
 - ``DIRECTOR_SYSTEM_PROMPT`` documents ``character_series``
@@ -660,7 +660,7 @@ class TestGeneratePrevisPlan:
 
 
 # ---------------------------------------------------------------------------
-# 9. build_previs: stamping + idempotency + manifest paths
+# 9. build_previs: asset paths + render-time Framing injection
 # ---------------------------------------------------------------------------
 
 
@@ -689,27 +689,45 @@ class TestBuildPrevis:
         viewer = project / "00_previs" / "viewer.html"
         assert viewer.is_file()
 
-    def test_framing_injected_once(self, tmp_path: Path) -> None:
+    def test_manifest_never_stamped(self, tmp_path: Path) -> None:
+        """Framing injection moved to render time: build_previs leaves the
+        manifest's image_prompt untouched — the numeric clause is derived
+        in-memory from the cached plan at keyframe render time."""
         project, _manifest = self._project(tmp_path)
         client = _FakeOpenAIClient([json.dumps(_plan_payload([1]))])
         build_previs(project, client=client, settings=make_settings())
         first = load_manifest(project).scenes[0].image_prompt
-        assert "Framing:" in first
-        # Idempotent: a second run must not duplicate the block
+        assert "Framing:" not in first
+        assert first == "rooftop showdown at dusk, two warriors facing off"
+        # Idempotent: repeated runs never touch the manifest.
         build_previs(project, client=client, settings=make_settings())
-        second = load_manifest(project).scenes[0].image_prompt
-        assert second.count("Framing:") == 1
-        assert second == first
+        assert load_manifest(project).scenes[0].image_prompt == first
 
-    def test_color_atmosphere_preserved_last(self, tmp_path: Path) -> None:
+    def test_render_time_framing_injected_once(self, tmp_path: Path) -> None:
+        """``comfy._framed_scene_prompt`` derives the Framing clause in
+        memory from the cached plan: Framing first, Color atmosphere last,
+        and re-framing an already stamped prompt is idempotent (legacy
+        stamped manifests strip cleanly instead of duplicating)."""
         project, _manifest = self._project(tmp_path)
         client = _FakeOpenAIClient([json.dumps(_plan_payload([1]))])
         build_previs(project, client=client, settings=make_settings())
-        prompt = load_manifest(project).scenes[0].image_prompt
-        assert prompt.rstrip().endswith("Color atmosphere: teal and orange dusk.")
-        assert prompt.index("Framing:") < prompt.index("Color atmosphere:")
+        manifest = load_manifest(project)
+        scene = manifest.scenes[0]
+        out = comfy._framed_scene_prompt(project, scene, manifest)
+        assert out.count("Framing:") == 1
+        assert out.startswith(
+            "rooftop showdown at dusk, two warriors facing off Framing:"
+        )
+        # Color atmosphere stays last, after the Framing clause.
+        assert out.rstrip().endswith("Color atmosphere: teal and orange dusk.")
+        assert out.index("Framing:") < out.index("Color atmosphere:")
+        # Idempotency: the framed output re-frames to itself exactly once.
+        stamped = scene.model_copy(update={"image_prompt": out})
+        assert comfy._framed_scene_prompt(project, stamped, manifest) == out
 
     def test_no_apply_prompts_skips_stamp(self, tmp_path: Path) -> None:
+        # apply_prompts is now a vestigial no-op: the manifest stays clean
+        # either way (Framing is injected in-memory at render time).
         project, _manifest = self._project(tmp_path)
         client = _FakeOpenAIClient([json.dumps(_plan_payload([1]))])
         build_previs(project, apply_prompts=False, client=client, settings=make_settings())
@@ -757,6 +775,68 @@ class TestBuildPrevis:
         # force=True regenerates: the LLM is called again and the plan re-persisted.
         build_previs(project, force=True, client=client, settings=make_settings())
         assert len(client.chat.completions.calls) > calls_after_first
+
+    def test_llm_failure_warns_and_falls_back(self, tmp_path: Path) -> None:
+        """The deterministic fallback is NEVER silent: an unrepairable LLM
+        plan raises a RuntimeWarning and the degraded plan is NOT cached, so
+        the next run retries the LLM instead of pinning generic blocking."""
+        project, _manifest = self._project(tmp_path)
+        client = _FakeOpenAIClient(["not json at all"])
+        with pytest.warns(RuntimeWarning, match="deterministic default"):
+            plan = build_previs(project, client=client, settings=make_settings())
+        # Fallback shots carry the sacred 180-degree fight blocking.
+        assert plan.scenes[0].actors[0].position == [-2.2, 0.0, 0.0]
+        assert plan.scenes[0].actors[1].position == [2.2, 0.0, 0.0]
+        # Degraded plan deliberately not cached: a rerun retries the LLM.
+        assert not (project / "00_previs" / "previs.json").is_file()
+
+
+# ---------------------------------------------------------------------------
+# 9b. _default_shot: sacred 180-degree fight blocking + framing camera distance
+# ---------------------------------------------------------------------------
+
+
+def test_default_shot_two_character_blocking() -> None:
+    """Two characters ALWAYS face each other across the sacred 180-degree
+    axis: the FIRST ref attacks from screen LEFT (x=-2.2, facing_deg=90
+    toward +X), the second defends/counters from screen RIGHT (x=+2.2,
+    facing_deg=-90 toward -X)."""
+    from studio.previs import _default_shot
+
+    scene = Scene.model_validate({**make_scenes()[0], "character_refs": ["minato", "gojo"]})
+    shot = _default_shot(scene)
+    assert shot.actors[0].name == "minato"
+    assert shot.actors[0].position == [-2.2, 0.0, 0.0]
+    assert shot.actors[0].facing_deg == 90.0
+    assert shot.actors[1].name == "gojo"
+    assert shot.actors[1].position == [2.2, 0.0, 0.0]
+    assert shot.actors[1].facing_deg == -90.0
+
+
+def test_default_shot_single_character_stays_centered() -> None:
+    """One character (or none) keeps the centered eye-level line-up: the
+    fight axis only applies to two-character blocking."""
+    from studio.previs import _default_shot
+
+    scene = Scene.model_validate({**make_scenes()[0], "character_refs": ["gojo"]})
+    shot = _default_shot(scene)
+    assert shot.actors[0].position == [0.0, 0.0, 0.0]
+    assert shot.actors[0].facing_deg == 0.0
+
+
+def test_default_camera_z_follows_framing_words() -> None:
+    """Camera distance from the framing words: close-up -> 2.6 m,
+    wide/long shot/establishing -> 8.0 m, anything else -> 4.5 m (medium).
+    "widescreen" is a FORMAT clause (16:9 reels), never a wide-shot cue."""
+    from studio.previs import _default_camera_z
+
+    assert _default_camera_z("extreme close-up of Gojo's eyes") == 2.6
+    assert _default_camera_z("close up on the clenched fist") == 2.6
+    assert _default_camera_z("wide dusk shot of the canyon") == 8.0
+    assert _default_camera_z("long shot of the desert plain") == 8.0
+    assert _default_camera_z("establishing shot of the rocky canyon") == 8.0
+    assert _default_camera_z("two warriors facing off at dusk") == 4.5
+    assert _default_camera_z("widescreen 16:9 medium shot") == 4.5
 
 
 # ---------------------------------------------------------------------------
@@ -960,14 +1040,14 @@ class TestLookAtAndCamera360:
 
     def test_generate_previs_plan_disables_thinking(self) -> None:
         """Qwen4 on Strata must not burn tokens in <think>: no reasoning +
-        a generous max_tokens so 12-18 scene plans never truncate into the
-        deterministic fallback."""
+        a generous max_tokens so trailer fight reels (24-32 scenes) never
+        truncate into the deterministic fallback."""
         client = _FakeOpenAIClient([json.dumps(_plan_payload([1]))])
         manifest = ProjectManifest.model_validate(MINIMAL_MANIFEST)
         generate_previs_plan(manifest, client=client, settings=make_settings())
         call = client.chat.completions.calls[0]
         assert call["extra_body"] == {"top_k": 20, "reasoning_effort": "none"}
-        assert call["max_tokens"] >= 8192
+        assert call["max_tokens"] >= 16384
 
     def test_viewer_palette_index_and_look_at(self, tmp_path: Path) -> None:
         """The viewer colors actors by their index WITHIN the scene (the

@@ -149,6 +149,56 @@ def test_trailer_style_rules_carry_the_35mm_aesthetic() -> None:
     assert "sfx_cue" in prompts.TRAILER_STYLE_RULES
 
 
+def test_trailer_style_rules_forbid_ragdoll_choreography() -> None:
+    """adult_gon_vs_meruem v3 audit: upside-down flips render as frozen
+    ragdoll poses and two fighters running side by side collapse the sacred
+    180-degree axis into one merged blob — both are explicitly forbidden."""
+    lowered = prompts.TRAILER_STYLE_RULES.lower()
+    assert "upside-down flip" in lowered
+    assert "running side by side" in lowered
+    assert "frozen" in lowered
+    assert "180-degree axis" in lowered
+
+
+def test_trailer_style_rules_carry_three_act_architecture() -> None:
+    """adult_gon_vs_meruem v3 audit: the trailer stacked threats and burned
+    the signature attack early — the rules now pin the three-act budget
+    (villain's domain 25-30% / turn+escalation 40-45% / single climax
+    25-30%) and reserve the signature attack for Act 3."""
+    rules = " ".join(prompts.TRAILER_STYLE_RULES.split())
+    assert "THREE-ACT NARRATIVE ARCHITECTURE" in rules
+    assert "ACT 1 — THE VILLAIN'S DOMAIN (25-30% of the scenes)" in rules
+    assert "ACT 2 — THE TURN + ESCALATION (40-45%)" in rules
+    assert "ACT 3 — THE SINGLE CLIMAX (25-30%)" in rules
+    assert "signature/ultimate attack is ALWAYS saved for Act 3" in rules
+    # v2v keeps the source chronology: acts are cast, never reordered.
+    assert "never reorder shots" in rules
+
+
+def test_trailer_style_rules_carry_80_20_shot_rule() -> None:
+    """75-85% single-character/empty scenes, at most 3-5 cleanly separated
+    two-character scenes, canonical [fighter_1, fighter_2] order with
+    picture 1 LEFT / picture 2 RIGHT, and shot_type always filled."""
+    rules = " ".join(prompts.TRAILER_STYLE_RULES.split())
+    assert "80/20 SHOT RULE" in rules
+    assert "75-85% of the scenes are SINGLE-character or EMPTY" in rules
+    assert "At most 3-5 TWO-character scenes" in rules
+    assert "never back-to-back" in rules
+    assert "[fighter_1, fighter_2] order" in rules
+    assert "picture 1 is framed on screen LEFT, picture 2 on screen RIGHT" in rules
+    assert "shot_type is ALWAYS filled on EVERY scene" in rules
+
+
+def test_trailer_style_rules_pins_varied_rhythm_bands() -> None:
+    """The audit trailer ran a metronome: bands tighten to 1.5-2.1 s impacts
+    / 2.2-2.8 s dialogue and no duration may repeat more than 3 scenes in a
+    row."""
+    rules = " ".join(prompts.TRAILER_STYLE_RULES.split())
+    assert "dashes / attacks / impacts 1.5-2.1 s" in rules
+    assert "iconic dialogue beats 2.2-2.8 s" in rules
+    assert "never repeat the same duration_sec for more than 3 consecutive scenes" in rules
+
+
 def test_user_prompt_requests_widescreen_and_trailer_mode() -> None:
     text = _build_user_prompt(
         "epic battle", "en", 30, "epic_battle", style_mode="trailer", aspect_ratio="16:9"
@@ -249,6 +299,24 @@ def test_patch_mmaudio_workflow_targets_real_nodes() -> None:
     # The literal clip duration REPLACES the VHS_VideoInfo link.
     assert patched[sampler]["inputs"]["duration"] == 4.25
     assert patched[sampler]["inputs"]["seed"] == 99
+
+
+def test_mmaudio_negative_blocks_the_v3_sharp_artifacts() -> None:
+    """adult_gon_vs_meruem v3 audit: the foley bed kept hallucinating sharp
+    artifacts that pierce the -14 LUFS mix (steam hiss, kettle whistle,
+    applause, machine-gun bursts, static) — every one of them now rides the
+    MMAudio negative prompt."""
+    for token in (
+        "steam hiss",
+        "kettle whistle",
+        "sharp screech",
+        "applause",
+        "clapping",
+        "machine gun",
+        "repetitive clicking",
+        "static noise",
+    ):
+        assert token in comfy.MMAUDIO_NEGATIVE_PROMPT, token
 
 
 class _FakeCompleted:

@@ -73,6 +73,13 @@ LABEL_BAND_PX = 24
 #: catch (black holes in cheeks, blades stabbed into the own chin).
 DEFAULT_THUMB_SIZE = (480, 854)
 
+#: A single keyframe contact sheet carries at most this many cells: beyond
+#: ~16 cells (24-32-scene trailer fight reels) Gemini stops reading the
+#: faces at sheet scale. Long episodes split into ``keyframes_sheet_1.jpg``,
+#: ``keyframes_sheet_2.jpg``, ... in scene order so every face stays sharp
+#: and legible.
+KEYFRAME_SHEET_MAX_CELLS = 16
+
 #: Verbatim fallback warning shared by both CLI and MCP surfaces; the quota
 #: variant and the generic variant differ only in their leading clause.
 FALLBACK_WARNING_TAIL = "falling back to local Qwen3-VL supervisor..."
@@ -86,6 +93,7 @@ class SupervisorIssue(BaseModel):
     reason: str = ""
     fixed_image_prompt: str = ""
     fixed_end_image_prompt: str = ""
+    fixed_motion_prompt: str = ""
 
 
 class SupervisorReport(BaseModel):
@@ -103,9 +111,9 @@ SUPERVISOR_SYSTEM_PROMPT = """VISUAL SUPERVISOR — hybrid autonomous keyframe Q
 
 You receive contact sheets plus a manifest summary for one episode of a
 photorealistic 35mm dark-fantasy reel:
-- Image 1: the KEYFRAME sheet — every generated keyframe, labeled S01..Sn.
-- Image 2: the CAST IDENTITY sheet — every cast portrait (00_refs/*_real.png), labeled REF: <slug>.
-- Optional Image 3: the SOURCE FRAME sheet (v2v projects), labeled S01..Sn.
+- Image 1 (or Images 1-N for long episodes): the KEYFRAME sheet(s) — every generated keyframe, labeled S01..Sn. Episodes with more than 16 keyframes ship several sheets of at most 16 cells each, in scene order.
+- The next image: the CAST IDENTITY sheet — every cast portrait (00_refs/*_real.png), labeled REF: <slug>.
+- Optional following image: the SOURCE FRAME sheet (v2v projects), labeled S01..Sn.
 - The final text block: the MANIFEST SUMMARY (project, character_profiles, per-scene image_prompt and visual_hint ground truth).
 
 Judge EVERY keyframe against three gates:
@@ -118,7 +126,9 @@ Judge EVERY keyframe against three gates:
    silhouettes and non-human traits come from the ACTUAL pixels described
    there and must never be contradicted. A contradiction is story_mismatch.
 3. SANITY — no absurd_artifact (melted anatomy, duplicated limbs, warped
-   faces, nonsense detail), no extra_person beyond the cast plus the
+   faces, nonsense detail, a split collage duplicating a character, a
+   floating disembodied head, or a fighter frozen mid-air in an impossible
+   pose), no extra_person beyond the cast plus the
    manifest's anonymous extras, no burned_text overlay, and broken_scale ONLY
    when the scale is truly broken: a HUMAN cast character (profile without
    titan/giant/colossal markers) rendered 17 meters tall is broken_scale, and
@@ -137,21 +147,27 @@ For EVERY failing keyframe emit one issue:
   language for a human cast character; keep it a single paragraph.
 - fixed_end_image_prompt: the same treatment for the scene's end-image prompt
   when it also fails; empty string when the end image is fine.
+- fixed_motion_prompt: a COMPLETE replacement motion_prompt ONLY when the
+  clip direction itself is defective (wrong screen direction, a ghost cut
+  carried into the ending frame, or aggressive eye/mouth motion that will
+  glitch the clip); empty string when the motion direction is fine.
 Return an EMPTY issues list when every keyframe passes. Reply with JSON only."""
 
 #: Strict local-verdict instructions appended to every per-scene brief.
 SUPERVISOR_LOCAL_INSTRUCTIONS = """Judge the LAST image (the generated keyframe) against the references above.
 
 Report ONE strict JSON object, no prose, no markdown:
-{"pass": true|false, "defect": "<one of identity_mismatch, story_mismatch, absurd_artifact, broken_scale, extra_person, burned_text>", "reason": "<one short sentence>", "fixed_image_prompt": "<complete replacement prompt, empty when pass is true>"}
+{"pass": true|false, "defect": "<one of identity_mismatch, story_mismatch, absurd_artifact, broken_scale, extra_person, burned_text>", "reason": "<one short sentence>", "fixed_image_prompt": "<complete replacement prompt, empty when pass is true>", "fixed_motion_prompt": "<complete replacement motion_prompt when the motion direction is defective, empty otherwise>"}
 
 Rules:
 - pass=true when the keyframe matches the REF portraits and the ground truth; then defect/reason/fixed_image_prompt may be empty.
 - identity_mismatch: the face/identity does not match the REF portraits. The fixed prompt must pin "exact face from the REF: <slug> portrait" for the affected characters.
 PRIORITY RULE: The REF: <slug> cast identity portrait is the ABSOLUTE visual ground truth over Intended prompt whenever they contradict on face, age, skin color, species, headgear, or wardrobe. A keyframe showing a lion mane, different species, wrong skin color, or completely different jacket/outfit than its REF portrait MUST fail with identity_mismatch, even if Intended prompt mentions it.
 - story_mismatch: the keyframe contradicts the source frame, visual_hint or intended prompt.
+- absurd_artifact: melted anatomy, duplicated limbs, a split collage duplicating a character, a floating disembodied head, or a fighter frozen mid-air in an impossible pose; the fixed prompt keeps ONE body per fighter.
 - broken_scale: ONLY a truly broken scale — a human cast character at giant height, or a colossal subject at human height. A normal human shot is NEVER broken_scale.
-- fixed_image_prompt must keep the composition, camera and lighting and fix ONLY the defect; never add giant/colossal language for a human cast character."""
+- fixed_image_prompt must keep the composition, camera and lighting and fix ONLY the defect; never add giant/colossal language for a human cast character.
+- fixed_motion_prompt: fill it ONLY when the clip direction itself is defective (wrong screen direction, ghost cut into the ending frame, aggressive eye/mouth motion); keep it a single continuous action and never re-demand the motion that glitched."""
 
 
 # ---------------------------------------------------------------------------
@@ -252,6 +268,7 @@ def _manifest_summary(manifest: ProjectManifest) -> str:
                 "label": f"S{scene.scene_id:02d}",
                 "character_refs": scene.character_refs,
                 "image_prompt": scene.image_prompt,
+                "motion_prompt": scene.motion_prompt,
                 "visual_hint": scene.visual_hint,
                 "duration_sec": scene.duration_sec,
             }
@@ -359,6 +376,15 @@ def _gemini_issue_schema() -> dict:
                             "type": "string",
                             "description": "Fixed end-image prompt; empty when fine.",
                         },
+                        "fixed_motion_prompt": {
+                            "type": "string",
+                            "description": (
+                                "Complete replacement motion_prompt when the clip "
+                                "direction itself is defective (ghost cut, wrong "
+                                "screen direction, aggressive eye/mouth motion); "
+                                "empty when the motion direction is fine."
+                            ),
+                        },
                     },
                     "required": ["scene_id", "defect", "reason", "fixed_image_prompt"],
                 },
@@ -442,16 +468,27 @@ def _supervise_with_gemini(
 
     sheet_dir = Path(tempfile.mkdtemp(prefix="studio_supervisor_"))
     try:
-        keyframe_sheet = build_contact_sheet(
-            keyframe_entries, sheet_dir / "keyframes_sheet.jpg"
-        )
-        ref_sheet = build_contact_sheet(ref_entries, sheet_dir / "refs_sheet.jpg")
+        # Long episodes (> KEYFRAME_SHEET_MAX_CELLS keyframes) split into
+        # several sheets of <=16 cells each (keyframes_sheet_1.jpg, _2.jpg,
+        # ...): at sheet scale Gemini stops reading faces on denser grids.
+        chunks = [
+            keyframe_entries[start : start + KEYFRAME_SHEET_MAX_CELLS]
+            for start in range(0, len(keyframe_entries), KEYFRAME_SHEET_MAX_CELLS)
+        ] or [[]]
+        keyframe_sheets: list[Path] = []
+        for page, chunk in enumerate(chunks, start=1):
+            dest = (
+                sheet_dir / "keyframes_sheet.jpg"
+                if len(chunks) == 1
+                else sheet_dir / f"keyframes_sheet_{page}.jpg"
+            )
+            keyframe_sheets.append(build_contact_sheet(chunk, dest))
         parts: list[Any] = [
-            types.Part.from_bytes(
-                data=keyframe_sheet.read_bytes(), mime_type="image/jpeg"
-            ),
-            types.Part.from_bytes(data=ref_sheet.read_bytes(), mime_type="image/jpeg"),
+            types.Part.from_bytes(data=sheet.read_bytes(), mime_type="image/jpeg")
+            for sheet in keyframe_sheets
         ]
+        ref_sheet = build_contact_sheet(ref_entries, sheet_dir / "refs_sheet.jpg")
+        parts.append(types.Part.from_bytes(data=ref_sheet.read_bytes(), mime_type="image/jpeg"))
         if source_entries:
             source_sheet = build_contact_sheet(
                 source_entries, sheet_dir / "source_sheet.jpg"
@@ -461,11 +498,29 @@ def _supervise_with_gemini(
                     data=source_sheet.read_bytes(), mime_type="image/jpeg"
                 )
             )
+        n_sheets = len(keyframe_sheets)
+        ref_index = n_sheets + 1
+        if n_sheets == 1:
+            kf_note = (
+                "Image 1: KEYFRAME contact sheet (S01.. labels; S01_END = "
+                "Auto-FLF2V ending frame)."
+            )
+        else:
+            kf_note = (
+                f"Images 1-{n_sheets}: KEYFRAME contact sheets (at most "
+                f"{KEYFRAME_SHEET_MAX_CELLS} cells each, scenes in order; "
+                "S01_END = Auto-FLF2V ending frame)."
+            )
         sheet_note = (
-            "Image 1: KEYFRAME contact sheet (S01.. labels; S01_END = "
-            "Auto-FLF2V ending frame). Image 2: CAST "
-            "IDENTITY contact sheet (REF: <slug> labels)."
-            + (" Image 3: SOURCE FRAME contact sheet (S01.. labels)." if source_entries else "")
+            kf_note
+            + f" Image {ref_index}: CAST IDENTITY contact sheet "
+            "(REF: <slug> labels)."
+            + (
+                f" Image {ref_index + 1}: SOURCE FRAME contact sheet "
+                "(S01.. labels)."
+                if source_entries
+                else ""
+            )
             + " Judge every keyframe per the system rules and answer with the "
             "structured JSON report."
         )
@@ -529,6 +584,7 @@ def _local_verdict_prompt(
     if scene.visual_hint:
         lines.append(f"Source ground truth (visual_hint): {scene.visual_hint}")
     lines.append(f"Intended prompt: {scene.image_prompt}")
+    lines.append(f"Intended motion: {scene.motion_prompt}")
     lines.append(SUPERVISOR_LOCAL_INSTRUCTIONS)
     return "\n".join(lines)
 
@@ -551,6 +607,7 @@ def _parse_supervisor_verdict(text: str) -> dict[str, str] | None:
         "defect": defect,
         "reason": str(data.get("reason", "")).strip() or "no reason given",
         "fixed_image_prompt": str(data.get("fixed_image_prompt", "")).strip(),
+        "fixed_motion_prompt": str(data.get("fixed_motion_prompt", "")).strip(),
     }
 
 
@@ -597,6 +654,7 @@ def _supervise_one_scene(
         defect=verdict["defect"],  # type: ignore[arg-type]
         reason=verdict["reason"],
         fixed_image_prompt=verdict["fixed_image_prompt"],
+        fixed_motion_prompt=verdict["fixed_motion_prompt"],
     )
 
 
@@ -672,7 +730,10 @@ def _apply_fixes(
     prompt (otherwise the next render regenerates the same broken end
     frame), flip ``image_status`` to ``needs_redo``, persist the manifest
     once, then re-render scene by scene so only the flagged scenes spend
-    GPU time.
+    GPU time. An issue carrying ONLY ``fixed_motion_prompt`` (the keyframe
+    itself is fine, the clip direction is defective) skips the image
+    rewrite entirely: it sets ``motion_prompt`` + ``clip_status =
+    "needs_redo"`` so the next clip stage re-animates the scene.
     Returns ``(fixed_scene_ids, retried_results)``.
     """
     fixed_scenes: list[int] = []
@@ -680,6 +741,7 @@ def _apply_fixes(
     if not auto_fix:
         return fixed_scenes, retried
     atmosphere = (manifest.color_atmosphere or "").strip()
+    manifest_dirty = False
     for issue in issues:
         scene = next(
             (s for s in manifest.scenes if s.scene_id == issue.scene_id), None
@@ -687,29 +749,39 @@ def _apply_fixes(
         if scene is None:
             continue
         new_prompt = issue.fixed_image_prompt.strip()
-        if not new_prompt:
+        new_motion = issue.fixed_motion_prompt.strip()
+        if not new_prompt and not new_motion:
             continue  # defect flagged but no corrected prompt: nothing to rewrite
-        scene.image_prompt = _apply_color_atmosphere(new_prompt, atmosphere)
-        if issue.fixed_end_image_prompt.strip():
-            scene.end_image_prompt = _apply_color_atmosphere(
-                issue.fixed_end_image_prompt.strip(), atmosphere
-            )
-        else:
-            # No corrected ending prompt: the stale *_end.png would be
-            # regenerated from the broken prompt on the next render —
-            # discard it so Auto-FLF2V degrades cleanly to the plain I2V
-            # route instead of reproducing the same defect.
-            scene.end_image_prompt = ""
-            if scene.end_image_path:
-                declared = Path(scene.end_image_path)
-                stale = declared if declared.is_absolute() else project_dir / declared
-                if stale.is_file():
-                    stale.unlink(missing_ok=True)
-        scene.seed = None
-        scene.end_image_path = None
-        scene.image_status = "needs_redo"
-        fixed_scenes.append(issue.scene_id)
-    if fixed_scenes:
+        if new_prompt:
+            scene.image_prompt = _apply_color_atmosphere(new_prompt, atmosphere)
+            if issue.fixed_end_image_prompt.strip():
+                scene.end_image_prompt = _apply_color_atmosphere(
+                    issue.fixed_end_image_prompt.strip(), atmosphere
+                )
+            else:
+                # No corrected ending prompt: the stale *_end.png would be
+                # regenerated from the broken prompt on the next render —
+                # discard it so Auto-FLF2V degrades cleanly to the plain I2V
+                # route instead of reproducing the same defect.
+                scene.end_image_prompt = ""
+                if scene.end_image_path:
+                    declared = Path(scene.end_image_path)
+                    stale = declared if declared.is_absolute() else project_dir / declared
+                    if stale.is_file():
+                        stale.unlink(missing_ok=True)
+            scene.seed = None
+            scene.end_image_path = None
+            scene.image_status = "needs_redo"
+            fixed_scenes.append(issue.scene_id)
+        if new_motion:
+            # Clip-direction fix (ghost cut, wrong screen direction,
+            # aggressive eye/mouth motion): the keyframe is fine, so no
+            # image re-render — the clip stage picks the scene up via
+            # clip_status needs_redo on the next build/render.
+            scene.motion_prompt = new_motion
+            scene.clip_status = "needs_redo"
+        manifest_dirty = True
+    if fixed_scenes or manifest_dirty:
         comfy.persist_manifest(project_dir, manifest)
         for scene_id in fixed_scenes:
             results = comfy.render_images(

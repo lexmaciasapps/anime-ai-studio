@@ -8,6 +8,7 @@ render flows against httpx.MockTransport.
 
 from __future__ import annotations
 
+import html
 import io
 import json
 import warnings
@@ -1850,6 +1851,107 @@ def test_cast_characters_end_to_end_with_mocks(tmp_path) -> None:
     assert results3[0].status == "failed"
 
 
+def test_cast_characters_with_body_sheets(tmp_path) -> None:
+    """with_body_sheets=True renders the headless costume sheet right after
+    each portrait: 2 prompts (portrait + body sheet), both files on disk and
+    the detail notes the sheet. A second run keeps both (skipped, no sheet
+    note because nothing new rendered)."""
+    project = tmp_path / "proj"
+    refs.ensure_refs_dir(project)
+    (project / "00_refs" / "ryomen_sukuna.jpg").write_bytes(jpg_bytes())
+    settings = make_settings(comfyui_url=DEAD_COMFYUI_URL)
+
+    client, state = make_comfy_mock(view_content=png_bytes())
+    results = comfy.cast_characters(
+        project, ["Ryomen Sukuna"], settings=settings, client=client,
+        with_body_sheets=True,
+    )
+    assert state["uploads"] == 2  # anime reference + the portrait for the sheet
+    assert state["prompts"] == 2  # portrait + body sheet
+    assert results[0].status == "cast"
+    assert (project / "00_refs" / "ryomen_sukuna_real.png").is_file()
+    assert (project / "00_refs" / "ryomen_sukuna_body.png").is_file()
+    assert "headless body sheet" in results[0].detail
+    # The body sheet prompt is the headless costume contract.
+    sheet_prompt = json.dumps(state["workflows"][1])
+    assert "HEADLESS full-body costume reference sheet" in sheet_prompt
+
+    # Second run: portrait AND body sheet already exist -> both skipped,
+    # zero prompts, no new-sheet note.
+    client2, state2 = make_comfy_mock(view_content=png_bytes())
+    results2 = comfy.cast_characters(
+        project, ["Ryomen Sukuna"], settings=settings, client=client2,
+        with_body_sheets=True,
+    )
+    assert state2["prompts"] == 0
+    assert results2[0].status == "skipped"
+    assert "body sheet" not in results2[0].detail
+
+    # force=True re-casts the portrait AND re-renders the sheet.
+    client3, state3 = make_comfy_mock(view_content=png_bytes())
+    results3 = comfy.cast_characters(
+        project, ["Ryomen Sukuna"], settings=settings, client=client3,
+        force=True, with_body_sheets=True,
+    )
+    assert state3["prompts"] == 2
+    assert "headless body sheet" in results3[0].detail
+
+
+def test_render_body_sheet_gating_and_failure_tolerance(tmp_path, monkeypatch) -> None:
+    """_render_body_sheet: no portrait -> None (no uploads); existing sheet
+    without force -> kept (no uploads); a render failure warns and returns
+    None instead of failing the cast."""
+    project = tmp_path / "proj"
+    refs.ensure_refs_dir(project)
+
+    # No portrait on disk -> skipped, nothing uploaded.
+    client, state = make_comfy_mock(view_content=png_bytes())
+    assert (
+        comfy._render_body_sheet(
+            project, "levi", client, DEAD_COMFYUI_URL, "cid", force=False
+        )
+        is None
+    )
+    assert state["uploads"] == 0
+
+    # Portrait exists, sheet exists, no force -> kept.
+    (project / "00_refs" / "levi_real.png").write_bytes(png_bytes())
+    (project / "00_refs" / "levi_body.png").write_bytes(png_bytes())
+    client2, state2 = make_comfy_mock(view_content=png_bytes())
+    assert (
+        comfy._render_body_sheet(
+            project, "levi", client2, DEAD_COMFYUI_URL, "cid", force=False
+        )
+        is None
+    )
+    assert state2["uploads"] == 0
+
+    # Happy path: portrait on disk, no sheet yet -> sheet rendered.
+    (project / "00_refs" / "levi_body.png").unlink()
+    client3, _state3 = make_comfy_mock(view_content=png_bytes())
+    out = comfy._render_body_sheet(
+        project, "levi", client3, DEAD_COMFYUI_URL, "cid", force=False
+    )
+    assert out == project / "00_refs" / "levi_body.png"
+    assert out.is_file()
+
+    # Failure tolerance: upload blows up -> warning + None, cast continues.
+    (project / "00_refs" / "levi_body.png").unlink()
+
+    def exploding_upload(*args: Any, **kwargs: Any) -> str:
+        raise RuntimeError("comfyui exploded")
+
+    monkeypatch.setattr(comfy, "upload_image", exploding_upload)
+    client4, _ = make_comfy_mock(view_content=png_bytes())
+    with pytest.warns(UserWarning, match="body sheet for 'levi' failed"):
+        assert (
+            comfy._render_body_sheet(
+                project, "levi", client4, DEAD_COMFYUI_URL, "cid", force=False
+            )
+            is None
+        )
+
+
 def test_casting_prompt_is_fully_neutral() -> None:
     """The universal casting prompt is 100% neutral (verbatim contract): no trap
     words the model could paint onto characters that lack them (hair colors,
@@ -2161,6 +2263,54 @@ def test_render_images_without_refs_uses_z_image_end_to_end(tmp_path) -> None:
     _positive, negative = comfy.z_image_text_encode_nodes(sent)
     assert sent[negative]["inputs"]["text"] == manifest.scenes[1].negative_prompt
     assert sent[negative]["inputs"]["text"] != ""
+
+
+def test_render_images_writes_storyboard_review_gallery(tmp_path) -> None:
+    """adult_gon_vs_meruem v3 armor: render_images refreshes
+    01_images/review.html — the self-contained dark gallery the operator
+    approves with a single xdg-open BEFORE any clip spends GPU time."""
+    project = tmp_path / "proj"
+    (project / "01_images").mkdir(parents=True)
+    manifest = ProjectManifest.model_validate(make_manifest())
+    settings = make_settings(comfyui_url=DEAD_COMFYUI_URL)
+
+    client, _state = make_comfy_mock(
+        view_content=png_bytes(), save_node="9", save_key="images"
+    )
+    comfy.render_images(project, manifest, settings=settings, client=client, scene=2)
+
+    review = project / "01_images" / "review.html"
+    assert review.is_file()
+    page = review.read_text(encoding="utf-8")
+    # One card per scene; the rendered keyframe rides by relative name (the
+    # HTML lives next to the keyframes — no server, no absolute paths).
+    assert page.count('class="card"') == len(manifest.scenes)
+    assert 'src="scene_02.png"' in page
+    # Unrendered scenes show the placeholder instead of a broken image.
+    assert page.count("keyframe not rendered yet") == len(manifest.scenes) - 1
+    # Per-scene metadata and both prompt surfaces are present.
+    assert html.escape(manifest.scenes[0].image_prompt) in page
+    assert html.escape(manifest.scenes[0].motion_prompt) in page
+    assert "Storyboard review" in page
+    assert "Test Reel" in page
+
+
+def test_write_storyboard_review_escapes_prompt_html(tmp_path) -> None:
+    """LLM/user prompt text never breaks out of the gallery markup: every
+    interpolated string is html.escape'd."""
+    project = tmp_path / "proj"
+    (project / "01_images").mkdir(parents=True)
+    data = make_manifest()
+    data["scenes"][0]["image_prompt"] = "<script>alert('xss')</script> & rain"
+    manifest = ProjectManifest.model_validate(data)
+
+    path = comfy.write_storyboard_review(project, manifest)
+
+    assert path == project / "01_images" / "review.html"
+    page = path.read_text(encoding="utf-8")
+    assert "<script>alert" not in page
+    assert "&lt;script&gt;" in page
+    assert "&amp;" in page
 
 
 def test_render_clips_end_to_end_with_mocks(tmp_path) -> None:

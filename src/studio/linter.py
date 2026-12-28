@@ -1,0 +1,560 @@
+"""Deterministic anti-hallucination linter for ProjectManifest.
+
+The Director (local Qwen4 and Gemini) keeps hallucinating the same handful
+of defects across episodes: a bald shell-headed character growing a mane, a
+tank-top fighter wearing a jacket, a ``mouth closed`` scene that spits fire,
+doll-eye flicks, multi-beat timed prompts crammed into one 2-second clip and
+off-canon beam attacks the reel's own ``combat_rules`` forbid. Every one of
+these is detectable by pure text inspection — no VLM, no GPU, no network.
+
+:func:`lint_manifest` runs the whole rule set over a validated manifest and
+returns a flat list of :class:`LintIssue`. Three consumers share it:
+
+* ``studio validate`` prints the issues (``--strict`` exits 1 on errors);
+* the Director self-correction loops (``generate_manifest`` /
+  ``revise_scenes``) feed the errors back to the LLM exactly like a Pydantic
+  ``ValidationError``, so a manifest with a profile contradiction is never
+  persisted;
+* tests pin every rule.
+
+Severity contract: ``error`` means a guaranteed visual contradiction or an
+off-canon attack (the render WILL show the wrong thing); ``warning`` means a
+pacing/stylistic violation or a cosmetic text defect. Only errors block the
+Director loop and ``--strict``.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from studio.schemas import ProjectManifest, Scene, slugify_name
+
+
+#: One linter finding. ``scene_id`` is None for manifest-level issues
+#: (hook overlay, caption, CTA, combat rules).
+class LintIssue(BaseModel):
+    """A single anti-hallucination finding."""
+
+    scene_id: int | None = Field(
+        default=None, description="Owning scene, or None for manifest-level issues."
+    )
+    severity: Literal["error", "warning"]
+    code: str = Field(description="Stable snake_case rule identifier.")
+    message: str = Field(description="Human-readable description of the finding.")
+
+
+# ---------------------------------------------------------------------------
+# Rule vocabulary
+# ---------------------------------------------------------------------------
+
+#: Profile markers proving a character has NO head hair. When any of these
+#: appears in a profile (and the profile does not ALSO say ``mane``, which
+#: self-resolves the contradiction), any hair token in a prompt is a
+#: hallucination: the character cannot grow hair that the reference forbids.
+_BALD_PROFILE_MARKERS = ("bald", "carapace", "helmet", "shell")
+
+#: Hair tokens that contradict a bald/carapace/helmet profile.
+_HAIR_CONTRADICTION_TOKENS = ("mane", "ponytail", "long hair", "white hair")
+
+#: Profile markers proving a sleeveless wardrobe (and no outer layer).
+_TANKTOP_PROFILE_MARKERS = ("tank top", "sleeveless")
+
+#: Profile markers that legitimately coexist with a sleeveless wardrobe
+#: (an open jacket over a tank top is not a contradiction).
+_OUTER_LAYER_MARKERS = ("jacket", "coat")
+
+#: Wardrobe tokens that contradict a tank-top/sleeveless profile.
+_JACKET_CONTRADICTION_TOKENS = ("jacket", "collared shirt")
+
+#: Motion tokens that contradict a ``mouth closed`` / ``no talking`` scene.
+_MOUTH_CLOSURE_MARKERS = ("mouth closed", "no talking")
+_MOUTH_POISON_TOKENS = ("spit", "roar", "scream", "shout")
+
+#: Eye-direction poisons: Wan 2.2 amplifies them into doll-eye flicks,
+#: laser beams or strobe artifacts (TRAILER_STYLE_RULES forbids them).
+_EYE_POISON_PATTERNS = (
+    re.compile(r"eyes flick", re.IGNORECASE),
+    re.compile(r"eyes dart", re.IGNORECASE),
+    re.compile(r"lightning.*eyes", re.IGNORECASE | re.DOTALL),
+    re.compile(r"strobe.*eyes", re.IGNORECASE | re.DOTALL),
+    re.compile(r"laser eyes", re.IGNORECASE),
+)
+
+#: Multi-beat timed prompts ("Timed beats: 0.0-1.2s ...") crammed into one
+#: short clip: TRAILER_STYLE_RULES allows ONE continuous action per shot.
+_TIMED_BEATS_MARKER = re.compile(r"timed beats:", re.IGNORECASE)
+_TIMED_RANGE_RE = re.compile(r"\d+\.\d+-\d+\.\d+s")
+
+#: Basic direction desync between the still and the motion direction.
+_DESYNC_IMAGE_TOKEN = "charging forward"
+_DESYNC_MOTION_TOKEN = "skids backwards"
+
+#: Ragdoll-pose tokens (adult_gon_vs_meruem v3 audit): Wan 2.2 renders them
+#: as frozen mid-air bodies or uncontrollable spins — the frozen-pose
+#: keyframes. Deliberately narrow ("upside-down flip", never bare
+#: "upside-down"): an "upside-down kick" is legitimate combat.
+_RAGDOLL_POSE_TOKENS = (
+    "upside-down flip",
+    "flip upside-down",
+    "flips upside-down",
+    "spin upside-down",
+    "spins upside-down",
+    "ragdoll",
+    "frozen mid-air",
+    "frozen in mid-air",
+    "spinning uncontrollably",
+    "tumbling uncontrollably",
+)
+
+#: combat_rules prohibitions that trigger the beam/shield scan.
+_COMBAT_PROHIBITION_MARKERS = (
+    "no beam",
+    "zero beams",
+    "no energy shield",
+    "melee only",
+    "cero rayos",
+)
+
+#: Off-canon attack tokens the combat-rule scan forbids.
+_COMBAT_FORBIDDEN_TOKENS = (
+    "beam",
+    "laser",
+    "kamehameha",
+    "dbz",
+    "energy shield",
+    "violet shield",
+)
+
+#: Maximum timed ranges allowed inside one motion_prompt before the
+#: multi-beat rule fires.
+_MAX_TIMED_RANGES = 2
+
+#: ``picture N`` references inside scene prompts. The Director contract
+#: (DIRECTOR_SYSTEM_PROMPT): picture 1 is character_refs[0], picture 2 the
+#: second, picture 3 the third — in v2v the source frame occupies picture 1,
+#: so the cast portraits shift to picture 2..N+1. A reference beyond the
+#: uploaded slots points at nothing (the adult_gon_vs_meruem v3 audit found
+#: "picture 2" written into one-character scenes). Local regex on purpose:
+#: the linter must never import comfy (import cycle).
+_PICTURE_REF_RE = re.compile(r"\bpicture\s+(\d+)\b", re.IGNORECASE)
+
+#: Trailer 80/20 pacing rule: at most ~35% of the scenes may carry 2+
+#: character_refs (75-85% single-character/empty scenes), and the rule only
+#: judges reels long enough for the ratio to mean something (>= 12 scenes).
+_MAX_TWO_CHAR_RATIO = 0.35
+_TRAILER_PACING_MIN_SCENES = 12
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _profile_of(manifest: ProjectManifest, slug: str) -> str:
+    return manifest.character_profiles.get(slug, "")
+
+
+def _scene_texts(scene: Scene) -> list[str]:
+    """Every prompt surface of a scene that can carry a hallucinated token."""
+    return [
+        scene.image_prompt,
+        scene.motion_prompt,
+        scene.end_image_prompt,
+        scene.damage_for_refs(scene.character_refs),
+    ]
+
+
+def _contains_token(text: str, token: str) -> bool:
+    return token in text.lower()
+
+
+def _any_token(text: str, tokens: tuple[str, ...]) -> str | None:
+    lowered = text.lower()
+    for token in tokens:
+        if token in lowered:
+            return token
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Rules
+# ---------------------------------------------------------------------------
+
+
+def _lint_profile_contradictions(manifest: ProjectManifest) -> list[LintIssue]:
+    """Profile-vs-prompt contradictions (the mane-on-a-bald-head class)."""
+    issues: list[LintIssue] = []
+    for scene in manifest.scenes:
+        for slug in scene.character_refs:
+            profile = _profile_of(manifest, slug)
+            if not profile:
+                continue
+            lowered_profile = profile.lower()
+            texts = _scene_texts(scene)
+            # Hair contradiction: bald/carapace/helmet profile (without a
+            # self-resolving 'mane') vs a hair token in any prompt.
+            bald = _any_token(lowered_profile, _BALD_PROFILE_MARKERS)
+            if bald and "mane" not in lowered_profile:
+                for text in texts:
+                    hit = _any_token(text, _HAIR_CONTRADICTION_TOKENS)
+                    if hit:
+                        issues.append(
+                            LintIssue(
+                                scene_id=scene.scene_id,
+                                severity="error",
+                                code="profile_hair_contradiction",
+                                message=(
+                                    f"scene {scene.scene_id:02d}: character '{slug}' "
+                                    f"profile says '{bald}' (no head hair) but a "
+                                    f"prompt asks for '{hit}'"
+                                ),
+                            )
+                        )
+                        break
+            # Wardrobe contradiction: tank-top/sleeveless profile (without
+            # an outer layer) vs a jacket/collared-shirt token.
+            tanktop = _any_token(lowered_profile, _TANKTOP_PROFILE_MARKERS)
+            if (
+                tanktop
+                and not any(
+                    marker in lowered_profile for marker in _OUTER_LAYER_MARKERS
+                )
+            ):
+                for text in texts:
+                    hit = _any_token(text, _JACKET_CONTRADICTION_TOKENS)
+                    if hit:
+                        issues.append(
+                            LintIssue(
+                                scene_id=scene.scene_id,
+                                severity="error",
+                                code="profile_wardrobe_contradiction",
+                                message=(
+                                    f"scene {scene.scene_id:02d}: character '{slug}' "
+                                    f"profile says '{tanktop}' (sleeveless) but a "
+                                    f"prompt asks for '{hit}'"
+                                ),
+                            )
+                        )
+                        break
+    return issues
+
+
+def _lint_i2v_poisons(manifest: ProjectManifest) -> list[LintIssue]:
+    """Motion-prompt poisons that Wan 2.2 turns into visible glitches."""
+    issues: list[LintIssue] = []
+    for scene in manifest.scenes:
+        motion = scene.motion_prompt
+        lowered = motion.lower()
+        # Mouth contradiction: a closed-mouth scene demanding sound.
+        if any(marker in lowered for marker in _MOUTH_CLOSURE_MARKERS):
+            hit = _any_token(lowered, _MOUTH_POISON_TOKENS)
+            if hit:
+                issues.append(
+                    LintIssue(
+                        scene_id=scene.scene_id,
+                        severity="error",
+                        code="i2v_mouth_contradiction",
+                        message=(
+                            f"scene {scene.scene_id:02d}: motion_prompt demands "
+                            f"'{hit}' while the scene is mouth-closed/no-talking "
+                            "(the model resolves the contradiction by moving the "
+                            "mouth anyway)"
+                        ),
+                    )
+                )
+        # Eye poisons: doll-eye flicks, lightning/strobe eyes, laser eyes.
+        for pattern in _EYE_POISON_PATTERNS:
+            match = pattern.search(motion)
+            if match is not None:
+                issues.append(
+                    LintIssue(
+                        scene_id=scene.scene_id,
+                        severity="error",
+                        code="i2v_eye_poison",
+                        message=(
+                            f"scene {scene.scene_id:02d}: motion_prompt contains "
+                            f"forbidden eye direction '{match.group(0)}'"
+                        ),
+                    )
+                )
+                break
+        # Multi-beat timed prompts inside one short clip.
+        ranges = _TIMED_RANGE_RE.findall(motion)
+        if _TIMED_BEATS_MARKER.search(motion) or len(ranges) > _MAX_TIMED_RANGES:
+            issues.append(
+                LintIssue(
+                    scene_id=scene.scene_id,
+                    severity="warning",
+                    code="i2v_multi_beat",
+                    message=(
+                        f"scene {scene.scene_id:02d}: motion_prompt packs multiple "
+                        "timed beats into one clip — split the exchange into "
+                        "consecutive shots (one continuous action per shot)"
+                    ),
+                )
+            )
+        # Basic direction desync between still and motion.
+        if (
+            _DESYNC_IMAGE_TOKEN in scene.image_prompt.lower()
+            and _DESYNC_MOTION_TOKEN in lowered
+        ):
+            issues.append(
+                LintIssue(
+                    scene_id=scene.scene_id,
+                    severity="error",
+                    code="i2v_direction_desync",
+                    message=(
+                        f"scene {scene.scene_id:02d}: image_prompt charges "
+                        f"forward but motion_prompt '{_DESYNC_MOTION_TOKEN}'s — "
+                        "the still and the motion fight each other"
+                    ),
+                )
+            )
+    return issues
+
+
+def _lint_ragdoll_poses(manifest: ProjectManifest) -> list[LintIssue]:
+    """Ragdoll-pose choreography that Wan 2.2 freezes into a glitch.
+
+    adult_gon_vs_meruem v3: "upside-down flips" and ragdoll/spinning tokens
+    in image_prompt or motion_prompt rendered as frozen mid-air bodies —
+    a guaranteed visible artifact, so the rule fires at ``error`` severity
+    (the Director loop self-corrects before the render, like the eye poisons).
+    """
+    issues: list[LintIssue] = []
+    for scene in manifest.scenes:
+        for text, surface in (
+            (scene.image_prompt, "image_prompt"),
+            (scene.motion_prompt, "motion_prompt"),
+        ):
+            hit = _any_token(text, _RAGDOLL_POSE_TOKENS)
+            if hit is None:
+                continue
+            issues.append(
+                LintIssue(
+                    scene_id=scene.scene_id,
+                    severity="error",
+                    code="i2v_ragdoll_pose",
+                    message=(
+                        f"scene {scene.scene_id:02d}: {surface} contains "
+                        f"ragdoll-pose token '{hit}' — Wan 2.2 renders it as a "
+                        "frozen mid-air body or an uncontrollable spin; use one "
+                        "grounded physical action instead"
+                    ),
+                )
+            )
+    return issues
+
+
+def _lint_picture_refs(manifest: ProjectManifest) -> list[LintIssue]:
+    """Out-of-range ``picture N`` references in the scene prompt surfaces.
+
+    The Director contract pins picture 1 to character_refs[0], picture 2 to
+    character_refs[1], picture 3 to character_refs[2]. A ``picture 2`` inside
+    a one-character scene points at a reference the classic Qwen Edit route
+    never uploads — the adult_gon_vs_meruem v3 audit found exactly this
+    hallucination in the trailer prompts. In v2v the source frame occupies
+    picture 1, so every cast portrait shifts one slot up (picture 2..N+1)
+    and the limit gains one.
+    """
+    issues: list[LintIssue] = []
+    offset = 1 if manifest.v2v_mode else 0
+    for scene in manifest.scenes:
+        limit = len(scene.character_refs) + offset
+        for text, surface in (
+            (scene.image_prompt, "image_prompt"),
+            (scene.motion_prompt, "motion_prompt"),
+            (scene.end_image_prompt, "end_image_prompt"),
+        ):
+            for match in _PICTURE_REF_RE.finditer(text):
+                ref_number = int(match.group(1))
+                if ref_number > limit:
+                    slots = (
+                        f"picture 1..{limit} is all the route uploads"
+                        if limit
+                        else "no reference pictures are uploaded"
+                    )
+                    issues.append(
+                        LintIssue(
+                            scene_id=scene.scene_id,
+                            severity="error",
+                            code="out_of_range_picture_ref",
+                            message=(
+                                f"scene {scene.scene_id:02d}: {surface} references "
+                                f"'{match.group(0)}' but the scene carries only "
+                                f"{len(scene.character_refs)} character_ref(s) — "
+                                f"{slots}"
+                            ),
+                        )
+                    )
+    return issues
+
+
+def _lint_character_ref_order(manifest: ProjectManifest) -> list[LintIssue]:
+    """``character_refs`` listed against the manifest.characters canonical order.
+
+    The trailer 80/20 rule pins two-character shots to the canonical
+    ``[fighter_1, fighter_2]`` order: picture 1 is framed LEFT, picture 2
+    RIGHT. A reversed list swaps the fighters between consecutive shots and
+    breaks the screen-direction continuity of the exchange, so it fires at
+    ``error`` severity. Only judged when the manifest declares 2+ characters
+    (with one character there is no order to violate).
+    """
+    if len(manifest.characters) < 2:
+        return []
+    order = {slugify_name(name): index for index, name in enumerate(manifest.characters)}
+    issues: list[LintIssue] = []
+    for scene in manifest.scenes:
+        refs = scene.character_refs
+        if len(refs) < 2:
+            continue
+        positions = [order.get(slug, -1) for slug in refs]
+        if any(
+            positions[index] > positions[index + 1]
+            for index in range(len(positions) - 1)
+        ):
+            issues.append(
+                LintIssue(
+                    scene_id=scene.scene_id,
+                    severity="error",
+                    code="reversed_character_refs",
+                    message=(
+                        f"scene {scene.scene_id:02d}: character_refs {refs} is not "
+                        "in the canonical manifest.characters order — picture 1 "
+                        "must be the first listed fighter (framed left, picture 2 "
+                        "right)"
+                    ),
+                )
+            )
+    return issues
+
+
+def _lint_trailer_two_char_pacing(manifest: ProjectManifest) -> list[LintIssue]:
+    """Trailer 80/20 pacing: too many two-character scenes in one reel.
+
+    adult_gon_vs_meruem v3: the audit trailer stacked back-to-back two-shot
+    confrontations until every frame was a dialogue pair. The trailer style
+    demands 75-85% single-character/empty scenes with at most 3-5 cleanly
+    separated two-character scenes, so the rule fires only for
+    ``style_mode == "trailer"`` reels with >= 12 scenes where the two-char
+    ratio exceeds 35% (manifest-level issue: the defect is the reel, not a
+    single scene).
+    """
+    if manifest.style_mode != "trailer" or len(manifest.scenes) < _TRAILER_PACING_MIN_SCENES:
+        return []
+    total = len(manifest.scenes)
+    two_char = sum(1 for scene in manifest.scenes if len(scene.character_refs) >= 2)
+    ratio = two_char / total
+    if ratio <= _MAX_TWO_CHAR_RATIO:
+        return []
+    return [
+        LintIssue(
+            scene_id=None,
+            severity="error",
+            code="too_many_two_char_scenes",
+            message=(
+                f"manifest: {two_char}/{total} scenes ({ratio:.0%}) carry 2+ "
+                "character_refs — the trailer 80/20 rule wants 75-85% "
+                "single-character/empty scenes and at most 3-5 cleanly "
+                "separated two-character scenes; split the exchanges into "
+                "single-character shots"
+            ),
+        )
+    ]
+
+
+def _lint_combat_rules(manifest: ProjectManifest) -> list[LintIssue]:
+    """Off-canon beam/shield attacks the manifest's own combat_rules forbid."""
+    rules = manifest.combat_rules.lower()
+    if not any(marker in rules for marker in _COMBAT_PROHIBITION_MARKERS):
+        return []
+    issues: list[LintIssue] = []
+    for scene in manifest.scenes:
+        for text in _scene_texts(scene):
+            hit = _any_token(text, _COMBAT_FORBIDDEN_TOKENS)
+            if hit:
+                issues.append(
+                    LintIssue(
+                        scene_id=scene.scene_id,
+                        severity="error",
+                        code="combat_rule_violation",
+                        message=(
+                            f"scene {scene.scene_id:02d}: combat_rules forbid ray/"
+                            f"shield attacks but a prompt asks for '{hit}'"
+                        ),
+                    )
+                )
+                break
+    return issues
+
+
+def _lint_unclosed_signs(text: str, scene_id: int | None) -> list[LintIssue]:
+    """Spanish-style duplicated unclosed signs (¡...¡ without the closing !)."""
+    issues: list[LintIssue] = []
+    if text.count("¡") > text.count("!"):
+        issues.append(
+            LintIssue(
+                scene_id=scene_id,
+                severity="warning",
+                code="unclosed_sign",
+                message=(
+                    f"{'scene ' + f'{scene_id:02d}' if scene_id is not None else 'manifest'}: "
+                    "unclosed '¡' — every ¡ needs its closing '!'"
+                ),
+            )
+        )
+    if text.count("¿") > text.count("?"):
+        issues.append(
+            LintIssue(
+                scene_id=scene_id,
+                severity="warning",
+                code="unclosed_sign",
+                message=(
+                    f"{'scene ' + f'{scene_id:02d}' if scene_id is not None else 'manifest'}: "
+                    "unclosed '¿' — every ¿ needs its closing '?'"
+                ),
+            )
+        )
+    return issues
+
+
+def _lint_subtitle_signs(manifest: ProjectManifest) -> list[LintIssue]:
+    """Unclosed ¡/¿ signs in subtitles and audience-facing strings."""
+    issues: list[LintIssue] = []
+    for scene in manifest.scenes:
+        if scene.subtitle_text:
+            issues.extend(_lint_unclosed_signs(scene.subtitle_text, scene.scene_id))
+    for text in (
+        manifest.hook_text_overlay,
+        manifest.caption,
+        manifest.cta_comment_question,
+    ):
+        issues.extend(_lint_unclosed_signs(text, None))
+    return issues
+
+
+# ---------------------------------------------------------------------------
+# Public entry point
+# ---------------------------------------------------------------------------
+
+
+def lint_manifest(manifest: ProjectManifest) -> list[LintIssue]:
+    """Run every anti-hallucination rule over a validated manifest.
+
+    Returns one :class:`LintIssue` per finding (scene order, then rule
+    order). The result is deterministic: the same manifest always yields the
+    same issues in the same order.
+    """
+    issues: list[LintIssue] = []
+    issues.extend(_lint_profile_contradictions(manifest))
+    issues.extend(_lint_i2v_poisons(manifest))
+    issues.extend(_lint_ragdoll_poses(manifest))
+    issues.extend(_lint_picture_refs(manifest))
+    issues.extend(_lint_character_ref_order(manifest))
+    issues.extend(_lint_trailer_two_char_pacing(manifest))
+    issues.extend(_lint_combat_rules(manifest))
+    issues.extend(_lint_subtitle_signs(manifest))
+    return issues

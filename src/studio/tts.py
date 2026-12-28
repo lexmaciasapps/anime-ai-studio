@@ -7,9 +7,12 @@ fully local on the RTX 5090: Strata is unloaded from VRAM first
 (``no_unload=True`` skips that step), the model always loads with SDPA
 attention (flash_attention_2 is not installed in this environment), and the
 manifest is saved after every scene so an interrupted run never loses completed
-audio. Every take is trimmed of excessive leading/trailing silence (numpy
-amplitude detection, Bloque 5) and guarded against TTS runaway loops: takes
-longer than ``max(7.0, scene.duration_sec * 3.0)`` seconds are retried up to
+audio. Japanese narration (``manifest.language == "ja"``) is converted to its
+phonetic hiragana reading right before synthesis (:func:`_to_japanese_phonetics`),
+so the Director may write natural Japanese without risking kanji
+mispronunciation. Every take is trimmed of excessive leading/trailing silence
+(numpy amplitude detection, Bloque 5) and guarded against TTS runaway loops:
+takes longer than ``max(7.0, scene.duration_sec * 3.0)`` seconds are retried up to
 twice and, if still too long, accepted with a warning.
 """
 
@@ -121,6 +124,37 @@ def _loop_limit(scene: Scene) -> float:
     return max(LOOP_GUARD_MIN_SEC, scene.duration_sec * LOOP_GUARD_FACTOR)
 
 
+#: Japanese punctuation preserved verbatim through the phonetic conversion.
+JA_PHONETIC_PUNCTUATION = "！？。、…"
+
+
+def _to_japanese_phonetics(text: str) -> str:
+    """Convert Japanese narration text to a clean phonetic hiragana reading.
+
+    Qwen3-TTS can mispronounce ambiguous kanji (it may read 神羅天征 with
+    Chinese tones), so every ``ja`` line is converted to its hiragana reading
+    right before synthesis — the Director may now write natural Japanese
+    (kanji + kana) and the code guarantees the phonetic input. pykakasi's
+    ``hira`` field does the conversion and already passes kana, spaces and
+    the Japanese punctuation set (``！？。、…``) through untouched; any
+    character whose reading comes back empty falls back to its original
+    glyph, so punctuation can never be lost.
+
+    FAILS OPEN: when pykakasi is not installed the text is returned
+    UNCHANGED — a mispronounced kanji take beats a crashed pipeline.
+    """
+    try:
+        import pykakasi
+    except ImportError:
+        return text
+    converter = pykakasi.kakasi()
+    parts: list[str] = []
+    for item in converter.convert(text):
+        reading = str(item.get("hira", ""))
+        parts.append(reading if reading else str(item.get("orig", "")))
+    return "".join(parts)
+
+
 def _render_one(
     project_dir: Path,
     manifest: ProjectManifest,
@@ -138,8 +172,14 @@ def _render_one(
         # Bloque 7: a scene-level voice_instruct overrides the manifest voice
         # (distinct voices per character); None falls back to the reel voice.
         instruct = scene.voice_instruct or manifest.voice_instruct
+        # Japanese narration: the Director writes natural Japanese (kanji +
+        # kana); convert to the phonetic hiragana reading right before
+        # synthesis so Qwen3-TTS never mispronounces ambiguous kanji.
+        text = scene.narration_text
+        if manifest.language == "ja":
+            text = _to_japanese_phonetics(text)
         wavs, sample_rate = model.generate_voice_design(
-            text=scene.narration_text,
+            text=text,
             language=language,
             instruct=instruct,
         )

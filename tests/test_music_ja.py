@@ -228,6 +228,9 @@ def _tts_env(monkeypatch: pytest.MonkeyPatch, project_dir: Path) -> SimpleNamesp
 def test_tts_renders_japanese_narration_with_japanese_voice(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Natural Japanese (kanji + kana) narration reaches Qwen3-TTS
+    PHONETICIZED: the deterministic pykakasi conversion runs right before
+    synthesis, so the model only ever sees clean hiragana readings."""
     data = manifest_dict(language="ja")
     for index, scene in enumerate(data["scenes"], start=1):
         scene["narration_text"] = ["痛みを感じろ。", "神羅天征！", "闇に沈め。", "覚悟しろ！"][index - 1]
@@ -237,10 +240,10 @@ def test_tts_renders_japanese_narration_with_japanese_voice(
     _, _, model = _FakeQwen3TTS.loads[0]
     assert {call["language"] for call in model.generate_calls} == {"Japanese"}
     assert [call["text"] for call in model.generate_calls] == [
-        "痛みを感じろ。",
-        "神羅天征！",
-        "闇に沈め。",
-        "覚悟しろ！",
+        "いたみをかんじろ。",
+        "しんらてんせい！",
+        "やみにしずめ。",
+        "かくごしろ！",
     ]
 
 
@@ -423,6 +426,48 @@ def test_patch_ace_step_workflow_targets_real_nodes() -> None:
     assert patched[sampler_node]["inputs"]["seed"] == 7
     # The input workflow is never mutated (deepcopy contract).
     assert workflow == original
+
+
+def test_patch_ace_step_workflow_dynamic_bpm_from_tags() -> None:
+    """An explicit '<n> bpm' marker in tags patches the text encoder's bpm
+    input; without the marker the workflow's fixed default BPM survives."""
+    workflow = comfy.load_workflow(comfy.ACE_STEP_WORKFLOW)
+    text_node = nodes_of(workflow, "TextEncodeAceStepAudio1.5")[0]
+    default_bpm = workflow[text_node]["inputs"]["bpm"]
+
+    # Marker present -> bpm patched.
+    patched = comfy.patch_ace_step_workflow(workflow, tags="driving 140bpm battle theme")
+    assert patched[text_node]["inputs"]["bpm"] == 140
+
+    # Case-insensitive, optional space, 2-3 digit numbers.
+    patched = comfy.patch_ace_step_workflow(workflow, tags="slow, 68 BPM dirge")
+    assert patched[text_node]["inputs"]["bpm"] == 68
+    patched = comfy.patch_ace_step_workflow(workflow, tags="hybrid 99bpm trap")
+    assert patched[text_node]["inputs"]["bpm"] == 99
+
+    # No marker -> the fixed default BPM is untouched.
+    patched = comfy.patch_ace_step_workflow(workflow, tags="epic gothic choir")
+    assert patched[text_node]["inputs"]["bpm"] == default_bpm
+
+    # No tags at all -> untouched.
+    patched = comfy.patch_ace_step_workflow(workflow, lyrics="[Instrumental]")
+    assert patched[text_node]["inputs"]["bpm"] == default_bpm
+
+
+def test_patch_ace_step_workflow_bpm_clamped_to_60_180() -> None:
+    """Out-of-range BPM markers clamp to the musically valid 60-180 range."""
+    workflow = comfy.load_workflow(comfy.ACE_STEP_WORKFLOW)
+    text_node = nodes_of(workflow, "TextEncodeAceStepAudio1.5")[0]
+
+    patched = comfy.patch_ace_step_workflow(workflow, tags="extreme 300bpm speedcore")
+    assert patched[text_node]["inputs"]["bpm"] == 180
+    patched = comfy.patch_ace_step_workflow(workflow, tags="ultra slow 12bpm drone")
+    assert patched[text_node]["inputs"]["bpm"] == 60
+    # Boundary values stay as-is.
+    patched = comfy.patch_ace_step_workflow(workflow, tags="exactly 60bpm")
+    assert patched[text_node]["inputs"]["bpm"] == 60
+    patched = comfy.patch_ace_step_workflow(workflow, tags="exactly 180bpm")
+    assert patched[text_node]["inputs"]["bpm"] == 180
 
 
 def make_music_mock(
@@ -788,20 +833,25 @@ def test_mcp_generate_music_frees_vram_on_failure(
 
 
 # ---------------------------------------------------------------------------
-# Bloque 5 — Director prompt: hiragana phonetics, flexible ethnicity,
-# English metadata for ja reels, strict physical chronology
+# Bloque 5 — Director prompt: natural Japanese narration (pipeline
+# phoneticizes it), flexible ethnicity, English metadata for ja reels,
+# strict physical chronology
 # ---------------------------------------------------------------------------
 
 
-def test_prompt_requires_hiragana_katakana_for_ja_narration() -> None:
+def test_prompt_allows_natural_japanese_for_ja_narration() -> None:
+    """The Director writes NATURAL Japanese (kanji + kana) and the pipeline
+    phoneticizes every line for the TTS: the hand-written-katakana
+    obligation is gone, the natural-script examples and the anti-phonetics
+    rule stay pinned."""
     text = _normalized_prompt()
-    assert "HIRAGANA/KATAKANA" in text
-    assert "NEVER in kanji" in text
-    assert "しんらてんせい！" in text
-    assert "いたみを かんじろ。" in text
-    assert "このせかいに いたみを。" in text
-    # The old kanji-first examples are gone from the guidance.
-    assert '"痛みを感じろ。" or "神羅天征！"' not in text
+    assert "NATURAL script: kanji + kana" in text
+    assert "NEVER hand-write hiragana/katakana phonetics" in text
+    assert "神羅天征！" in text
+    assert "この世界に痛みを。" in text
+    # The old hand-written-katakana obligation is gone.
+    assert "HIRAGANA/KATAKANA" not in text
+    assert "NEVER in kanji" not in text
 
 
 def test_prompt_requires_english_metadata_for_ja_reels() -> None:

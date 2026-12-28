@@ -32,6 +32,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -114,6 +115,22 @@ _URL_RE = re.compile(r"^https?://", re.IGNORECASE)
 _YTDLP_FORMAT = "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
 
 
+def _is_mp4_container(path: Path) -> bool:
+    """True when ``path`` starts with an ISO-BMFF ``ftyp`` box (mp4/m4a).
+
+    Used to tell a complete download from a truncated or foreign file after
+    a non-zero yt-dlp exit: the ``ftyp`` box is the first box of every
+    multiplexer output, so its presence in the first 64 bytes means the
+    merged file was written, not left half-downloaded.
+    """
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(64)
+    except OSError:
+        return False
+    return b"ftyp" in head
+
+
 def fetch_source_video(
     project_dir: Path,
     source: str,
@@ -160,7 +177,21 @@ def fetch_source_video(
         command.append(source)
         result = subprocess.run(command, capture_output=True, text=True, check=False)
         if result.returncode != 0:
-            raise RuntimeError(f"yt-dlp failed: {result.stderr.strip()[-2000:]}")
+            # yt-dlp can exit non-zero during post-download finalization even
+            # when the merged file is complete: a known fragility of
+            # --download-sections + merge is ENOENT while cleaning its own
+            # .part file after the final rename already succeeded. When the
+            # artifact is a complete mp4 container, trust it over the exit
+            # code; anything else fails loudly so a truncated download never
+            # poisons segmentation, keyframes or assembly.
+            if dest.is_file() and dest.stat().st_size > 0 and _is_mp4_container(dest):
+                warnings.warn(
+                    f"yt-dlp exited {result.returncode} after writing a complete "
+                    f"file ({dest}); continuing with the downloaded artifact.",
+                    stacklevel=1,
+                )
+            else:
+                raise RuntimeError(f"yt-dlp failed: {result.stderr.strip()[-2000:]}")
     else:
         src = Path(source).expanduser()
         if not src.is_file():
