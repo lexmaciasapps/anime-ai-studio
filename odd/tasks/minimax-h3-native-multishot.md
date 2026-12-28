@@ -66,8 +66,8 @@ Test runner: `uv run pytest -v` + `uv run ruff check .`.
 - [x] T2 (S1,S2,S6, inline): comfy — `format_h3_official_prompt`, `_h3_clip_prompt`/`_ref2va_clip_prompt` h3_native, `render_foley(skip_voiced)`, `_effective_clip_duration` cap. commit: 3092e46
 - [x] T3 (S4, inline): assemble — `TRAILER_MUSIC_VOLUME`, native AV mode, warnings. commit: e4e6c8f
 - [x] T4 (S5, inline): cli — `--dialogue-engine` on build, `h3-test` command. commit: 1205cfa
-- [x] T5 (S7, inline): linter — 3 new rules. commit: (this unit)
-- [ ] T6 (S8, inline): full `uv run pytest` + `uv run ruff check .`. commit: <pending>
+- [x] T5 (S7, inline): linter — 3 new rules. commit: 968a0f0
+- [x] T6 (S8, inline): full `uv run pytest` + `uv run ruff check .`. commit: (this unit)
 
 ## Log
 
@@ -102,3 +102,8 @@ Test runner: `uv run pytest -v` + `uv run ruff check .`.
   test_linter.py (scene-patching helper since the schema requires >= 4
   scenes; sfx_cue min_length=3 forbids empty strings). Suite green (1283
   passed), ruff clean. Next: T6 (final verification + report).
+- 2026-12-28: T6 done — full `uv run pytest` 1283 passed, `uv run ruff check .`
+  clean. Feature complete: 4 work-unit commits (3092e46 schemas+comfy,
+  e4e6c8f assemble, 1205cfa cli, 968a0f0 linter) + this doc slice. RDD assess
+  per commit: all medium/under_budget (no native review). Push/PR remains a
+  human decision.
