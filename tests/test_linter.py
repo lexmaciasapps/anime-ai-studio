@@ -913,3 +913,130 @@ def test_director_h3_native_scene_count_rule_fires_in_correction_loop() -> None:
     assert "requires at least 2 scenes, got 1" in correction
     assert manifest.dialogue_engine == "h3_native"
     assert len(manifest.scenes) == 2
+
+
+def test_director_h3_native_trailer_drops_the_micro_shot_rules() -> None:
+    """trailer + h3_native: the full TRAILER_STYLE_RULES demand 24-32
+    micro-shots of 1.0-2.8 s, the 80/20 rule and MMAudio foley — every one
+    of them contradicts the native multi-shot blocks (the Qwen4 run saved 14
+    micro-scenes because of it). The system prompt carries only the short
+    35mm aesthetic note + H3_MULTISHOT_RULES, and the user prompt carries
+    the multi-shot pacing override instead of the MMAudio/mute trailer
+    line."""
+    from studio.prompts import H3_MULTISHOT_RULES, TRAILER_STYLE_RULES
+
+    data = _h3_native_manifest_dict()
+    data["style_mode"] = "trailer"
+    client = _FakeOpenAIClient([json.dumps(data)])
+    manifest = director.generate_manifest(
+        "idea",
+        settings=make_settings(),
+        client=client,
+        style_mode="trailer",
+        dialogue_engine="h3_native",
+    )
+    assert manifest.style_mode == "trailer"
+    system_prompt = client.chat.completions.calls[0]["messages"][0]["content"]
+    user_prompt = client.chat.completions.calls[0]["messages"][1]["content"]
+    # The micro-shot pacing block is gone; the native rules + note stay.
+    assert TRAILER_STYLE_RULES not in system_prompt
+    assert "24-32" not in system_prompt
+    assert "HIGH-SPEED FIGHT RHYTHM" not in system_prompt
+    assert H3_MULTISHOT_RULES in system_prompt
+    assert "35mm" in system_prompt
+    # User prompt: multi-shot block directive, never the MMAudio/mute line.
+    assert "multi-shot blocks" in user_prompt
+    assert "h3_script" in user_prompt
+    assert "MMAudio" not in user_prompt
+    assert "50-70%" not in user_prompt
+
+
+def test_director_tts_trailer_keeps_the_full_trailer_rules() -> None:
+    """Backward compatibility of the fix: the tts engine keeps the COMPLETE
+    TRAILER_STYLE_RULES block and the MMAudio/mute trailer line in the user
+    prompt — only h3_native swaps them out."""
+    from studio.prompts import TRAILER_STYLE_RULES
+
+    data = make_manifest(style_mode="trailer")
+    client = _FakeOpenAIClient([json.dumps(data)])
+    director.generate_manifest(
+        "idea", settings=make_settings(), client=client, style_mode="trailer"
+    )
+    system_prompt = client.chat.completions.calls[0]["messages"][0]["content"]
+    user_prompt = client.chat.completions.calls[0]["messages"][1]["content"]
+    assert TRAILER_STYLE_RULES in system_prompt
+    assert "MMAudio" in user_prompt
+
+
+def test_director_system_prompt_output_format_exposes_h3_script() -> None:
+    """The OUTPUT FORMAT example must show h3_script, or the Director never
+    learns the field exists and leaves every h3_native scene empty (the
+    Qwen4 trailer run omitted it entirely)."""
+    from studio.prompts import DIRECTOR_SYSTEM_PROMPT
+
+    assert '"h3_script"' in DIRECTOR_SYSTEM_PROMPT
+    assert "6-section Ref2VA script" in DIRECTOR_SYSTEM_PROMPT
+    assert "empty string in tts mode" in DIRECTOR_SYSTEM_PROMPT
+
+
+def test_h3_native_micro_scenes_fires_on_short_blocks_and_floods() -> None:
+    """The h3_native block guard: a tts-style micro-cut (< 4.0 s) or a
+    micro-scene flood (> 8 scenes) is an error; the clean 2-3 block native
+    reel stays lint-clean."""
+    clean = _h3_native_manifest_dict()
+    assert ("error", "h3_native_micro_scenes") not in lint_codes(clean)
+
+    # A 3.5 s micro-cut inside an otherwise-clean native reel fires once,
+    # at scene level (3 scenes x 19.5 s total keeps the schema happy).
+    short = {
+        **clean,
+        "scenes": [
+            dict(clean["scenes"][0], duration_sec=3.5),
+            dict(clean["scenes"][1], duration_sec=8.0),
+            make_scene(scene_id=3, duration_sec=8.0),
+        ],
+        "target_duration_sec": 19.5,
+    }
+    issues = lint_manifest(ProjectManifest.model_validate(short))
+    hits = [i for i in issues if i.code == "h3_native_micro_scenes"]
+    assert len(hits) == 1
+    assert hits[0].severity == "error"
+    assert hits[0].scene_id == 1
+    assert "3.5s" in hits[0].message
+
+    # A 9-scene native reel (every block >= 4.0 s) fires the count rule
+    # once, at manifest level — the 14-micro-scene shape it exists to stop.
+    flooded = make_manifest(
+        dialogue_engine="h3_native",
+        target_duration_sec=45.0,
+        scenes=[make_scene(scene_id=i, duration_sec=5.0) for i in range(1, 10)],
+    )
+    issues = lint_manifest(ProjectManifest.model_validate(flooded))
+    hits = [i for i in issues if i.code == "h3_native_micro_scenes"]
+    assert len(hits) == 1
+    assert hits[0].severity == "error"
+    assert hits[0].scene_id is None
+    assert "9 scenes" in hits[0].message
+
+
+def test_h3_native_micro_scenes_never_fires_on_tts() -> None:
+    """The block guard only judges h3_native: tts micro-cuts ARE the Buzzy
+    pacing the tts Director is told to write, and tts reels legitimately
+    run 10-14 short scenes."""
+    data = make_manifest()
+    data["scenes"] = [make_scene(scene_id=i, duration_sec=1.5) for i in range(1, 13)]
+    data["target_duration_sec"] = 18.0
+    codes = lint_codes(data)
+    assert ("error", "h3_native_micro_scenes") not in codes
+
+
+def test_reversed_character_refs_message_names_the_fix() -> None:
+    """The error feeds the LLM self-correction loop: it must state the exact
+    repair (reorder character_refs to match manifest.characters, or reorder
+    the manifest cast) — the trailer run burned 3 attempts without it."""
+    data = _two_fighter_manifest()
+    data["scenes"][0]["character_refs"] = ["meruem", "levi_ackerman"]
+    issues = lint_manifest(ProjectManifest.model_validate(data))
+    issue = next(i for i in issues if i.code == "reversed_character_refs")
+    assert "reorder this scene's character_refs" in issue.message
+    assert "manifest.characters" in issue.message

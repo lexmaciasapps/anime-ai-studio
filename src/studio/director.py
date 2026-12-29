@@ -16,6 +16,7 @@ from studio.linter import lint_manifest
 from studio.prompts import (
     DIRECTOR_SYSTEM_PROMPT,
     H3_MULTISHOT_RULES,
+    H3_TRAILER_AESTHETIC_NOTE,
     TRAILER_STYLE_RULES,
     V2V_AURA_EYE_RULES,
 )
@@ -148,6 +149,34 @@ def _trailer_line(style_mode: str) -> str | None:
     )
 
 
+def _h3_native_line(duration: int) -> str:
+    """Total pacing override for h3_native reels (the trailer contradiction fix).
+
+    The trailer micro-shot rules (24-32 cuts of 1.0-2.8 s) and the native
+    multi-shot blocks contradict each other; the Qwen4 trailer run saved 14
+    micro-scenes because of it. In h3_native mode this line is the single
+    pacing authority the Director obeys: a few 8-12 s native blocks, every
+    scene carrying its own 6-section ``h3_script``, and the cast listed in
+    the exact order the scene ``character_refs`` will use (the
+    ``reversed_character_refs`` lint rule burned three attempts on that run).
+    """
+    return (
+        "Dialogue engine: h3_native — TOTAL PACING OVERRIDE: generate "
+        "3 native multi-shot blocks (2 to 4 maximum), each ONE continuous "
+        "beat of 8.0-12.0 s, summing to about "
+        f"{duration} seconds; NEVER write 10-32 short tts-style micro-scenes "
+        "of 1.5-2.8 s. Fill 'h3_script' in EVERY scene with the official "
+        "6-section H3-Context-IR script: 'subject_definitions:', 'summary:', "
+        "'retention_analysis:', 'detailed_description:' with 3-4 shots "
+        "opening with '[Shot N] At MM:SS.mmm,' and any dialogue wrapped in "
+        "'<d>[Language] ...</d>' tags, 'overall_soundscape:' and "
+        "'non_diegetic_music: N/A'. List 'characters' in the EXACT "
+        "[fighter_left, fighter_right] order you use in 'character_refs' "
+        "(picture 1 = screen LEFT fighter, picture 2 = screen RIGHT) so no "
+        "scene trips the reversed_character_refs order rule."
+    )
+
+
 def _build_user_prompt(
     idea: str,
     language: str,
@@ -157,13 +186,21 @@ def _build_user_prompt(
     aspect_ratio: str = "9:16",
     subtitle_language: str | None = None,
     style_bible: str | None = None,
+    dialogue_engine: str = "tts",
 ) -> str:
     lines = [
         f"IDEA: {idea}",
         f"Reel language: {language} (narration, caption, hook and CTA in this language).",
         f"Target duration: about {duration} seconds (scene durations must sum to 15-95 seconds).",
     ]
-    for extra in (_aspect_line(aspect_ratio), _trailer_line(style_mode), _subtitle_language_line(language, subtitle_language)):
+    if dialogue_engine == "h3_native":
+        # The trailer line asks for MMAudio foley and 50-70% mute scenes,
+        # both foreign to the native A/V pipeline: the multi-shot override
+        # replaces it entirely.
+        pacing_line: str | None = _h3_native_line(duration)
+    else:
+        pacing_line = _trailer_line(style_mode)
+    for extra in (_aspect_line(aspect_ratio), pacing_line, _subtitle_language_line(language, subtitle_language)):
         if extra:
             lines.append(extra)
     bible_block = style_bible_prompt_block(style_bible)
@@ -295,7 +332,11 @@ def generate_manifest(
     h3_native appends the MiniMax H3 multi-shot rules to the system prompt
     and stamps the engine onto the manifest BEFORE validation, so the
     engine-specific scene-count rule (2-3 native multi-shot beats, never
-    tts-style 1.5-2.8 s cuts) fires inside the self-correction loop.
+    tts-style 1.5-2.8 s cuts) fires inside the self-correction loop. In
+    trailer mode h3_native replaces the full TRAILER_STYLE_RULES (whose
+    24-32 micro-shot pacing contradicts the native blocks) with the short
+    35mm aesthetic note, and the user prompt carries the multi-shot pacing
+    override instead of the MMAudio/mute trailer line.
     """
     try:
         # Fail fast on an unknown bible name/path: the prompt builders load
@@ -309,7 +350,14 @@ def generate_manifest(
         thinking = settings.llm_thinking
     system_prompt = DIRECTOR_SYSTEM_PROMPT
     if style_mode == "trailer":
-        system_prompt = system_prompt + "\n" + TRAILER_STYLE_RULES
+        if dialogue_engine == "h3_native":
+            # The full TRAILER_STYLE_RULES demand 24-32 micro-shots of
+            # 1.0-2.8 s, the 80/20 rule and MMAudio foley — every one of
+            # them contradicts the native multi-shot blocks, so an h3_native
+            # trailer only carries the short 35mm aesthetic note.
+            system_prompt = system_prompt + "\n" + H3_TRAILER_AESTHETIC_NOTE
+        else:
+            system_prompt = system_prompt + "\n" + TRAILER_STYLE_RULES
     if dialogue_engine == "h3_native":
         system_prompt = system_prompt + "\n" + H3_MULTISHOT_RULES
     messages: list[dict[str, str]] = [
@@ -325,6 +373,7 @@ def generate_manifest(
                 aspect_ratio,
                 subtitle_language,
                 style_bible=style_bible,
+                dialogue_engine=dialogue_engine,
             ),
         },
     ]

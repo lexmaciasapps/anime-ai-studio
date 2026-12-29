@@ -348,6 +348,19 @@ TRAILER_STYLE_RULES = """\
   electric-guitar battle score, zero vocals").
 """
 
+H3_TRAILER_AESTHETIC_NOTE = """\
+# TRAILER AESTHETIC NOTE (h3_native trailer)
+- The reel keeps the trailer's 35mm cinema look: gritty 35mm cinema
+  photography, volumetric dust and battlefield smoke, dramatic golden-hour
+  or stormy rim lighting, realistic skin grit and weathered clothing.
+- The score is purely instrumental: music_mood describes an instrumental
+  battle bed (instruments, tempo, mood) and music_lyrics is "[Instrumental]".
+- The TRAILER STYLE MODE micro-shot pacing (short tts-style cuts, the 80/20
+  shot rule, MMAudio foley) does NOT apply to h3_native: the reel is built
+  ONLY from the native multi-shot blocks of the H3 NATIVE MULTI-SHOT MODE
+  rules below.
+"""
+
 H3_MULTISHOT_RULES = """\
 # H3 NATIVE MULTI-SHOT MODE (dialogue_engine: "h3_native")
 - Each scene is ONE native multi-shot block: MiniMax H3 Ref2VA renders the
@@ -534,6 +547,7 @@ DIRECTOR_SYSTEM_PROMPT = DIRECTOR_SYSTEM_PROMPT + CINEMATIC_CONTINUITY_RULES + "
       "motion_prompt": ">=10 chars, ENGLISH, camera and subject motion for I2V",
       "camera_movement": "static|push_in|pull_out|pan_left|pan_right|tilt_up|orbit|handheld_shake",
       "sfx_cue": ">=3 chars of sound design",
+      "h3_script": "mandatory in h3_native mode (6-section Ref2VA script); empty string in tts mode",
       "end_image_prompt": "optional: the ending pose/action/energy moment this scene evolves into for the First-Last-Frame-to-Video route (actor identity, wardrobe and environment stay pinned from the keyframe); empty string or omitted for scenes without a clear ending state",
       "location_id": "optional continuity field: snake_case id of the master location this scene lives in (a key of the manifest 'locations' registry); omit for scenes with no fixed location",
       "screen_direction": "optional continuity field: the 180-degree axis this scene crosses (left_to_right|right_to_left|toward_camera|away_from_camera|top_down|static); keep consecutive shots of the same action on a coherent axis; omit when direction-free",

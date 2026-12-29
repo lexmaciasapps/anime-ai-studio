@@ -147,6 +147,15 @@ _PICTURE_REF_RE = re.compile(r"\bpicture\s+(\d+)\b", re.IGNORECASE)
 _MAX_TWO_CHAR_RATIO = 0.35
 _TRAILER_PACING_MIN_SCENES = 12
 
+#: h3_native block-pacing guard: a native reel is a few long multi-shot
+#: blocks (the H3 rules ask for 2-3 beats of 5-15 s), never the tts
+#: 1.5-2.8 s micro-cuts. The Qwen4 trailer run saved a 14-scene
+#: micro-scene manifest because TRAILER_STYLE_RULES and H3_MULTISHOT_RULES
+#: contradicted each other; these bounds make that shape an error inside
+#: the self-correction loop, before anything is persisted.
+_H3_NATIVE_MIN_BLOCK_SEC = 4.0
+_H3_NATIVE_MAX_SCENES = 8
+
 #: Vocal tokens that must NEVER ride in ``sfx_cue``: MMAudio's Synchformer
 #: hears them as speech and hallucinates vocal words over the foley bed
 #: (the "I bet" / "like sugar" artifacts). Dialogue belongs in narration_text
@@ -454,9 +463,11 @@ def _lint_character_ref_order(manifest: ProjectManifest) -> list[LintIssue]:
                     code="reversed_character_refs",
                     message=(
                         f"scene {scene.scene_id:02d}: character_refs {refs} is not "
-                        "in the canonical manifest.characters order — picture 1 "
-                        "must be the first listed fighter (framed left, picture 2 "
-                        "right)"
+                        "in the canonical manifest.characters order — reorder this "
+                        "scene's character_refs to match manifest.characters "
+                        "exactly (or reorder manifest.characters so the first "
+                        "fighter matches): picture 1 must be the first listed "
+                        "fighter (framed left, picture 2 right)"
                     ),
                 )
             )
@@ -502,6 +513,54 @@ def _lint_trailer_two_char_pacing(manifest: ProjectManifest) -> list[LintIssue]:
             ),
         )
     ]
+
+
+def _lint_h3_native_blocks(manifest: ProjectManifest) -> list[LintIssue]:
+    """h3_native pacing guard: no tts-style micro-cuts, no micro-scene floods.
+
+    ``dialogue_engine == "h3_native"`` renders each scene as ONE native
+    multi-shot block (MiniMax H3 Ref2VA generates video, dialogue and foley
+    in a single native pass). A Director answering the trailer micro-shot
+    rules instead of the multi-shot rules saves a 14-scene 1.5-2.8 s
+    manifest the native route was never designed for, so both shapes fire at
+    ``error`` severity and ride the self-correction loop: any scene shorter
+    than 4.0 s, or more than 8 scenes in the whole reel.
+    """
+    if manifest.dialogue_engine != "h3_native":
+        return []
+    issues: list[LintIssue] = []
+    if len(manifest.scenes) > _H3_NATIVE_MAX_SCENES:
+        issues.append(
+            LintIssue(
+                scene_id=None,
+                severity="error",
+                code="h3_native_micro_scenes",
+                message=(
+                    f"manifest: dialogue_engine='h3_native' got "
+                    f"{len(manifest.scenes)} scenes — native mode renders 2-4 "
+                    f"multi-shot blocks, never more than "
+                    f"{_H3_NATIVE_MAX_SCENES}; merge the exchange into fewer, "
+                    "longer native blocks (8.0-12.0 s each)"
+                ),
+            )
+        )
+    for scene in manifest.scenes:
+        if scene.duration_sec < _H3_NATIVE_MIN_BLOCK_SEC:
+            issues.append(
+                LintIssue(
+                    scene_id=scene.scene_id,
+                    severity="error",
+                    code="h3_native_micro_scenes",
+                    message=(
+                        f"scene {scene.scene_id:02d}: duration_sec "
+                        f"{scene.duration_sec:.1f}s is a tts-style micro-cut — "
+                        f"h3_native blocks run at least "
+                        f"{_H3_NATIVE_MIN_BLOCK_SEC:.1f}s (8.0-12.0 s multi-shot "
+                        "beats); extend this beat or merge it into the next one"
+                    ),
+                )
+            )
+    return issues
 
 
 def _lint_combat_rules(manifest: ProjectManifest) -> list[LintIssue]:
@@ -678,6 +737,7 @@ def lint_manifest(manifest: ProjectManifest) -> list[LintIssue]:
     issues.extend(_lint_picture_refs(manifest))
     issues.extend(_lint_character_ref_order(manifest))
     issues.extend(_lint_trailer_two_char_pacing(manifest))
+    issues.extend(_lint_h3_native_blocks(manifest))
     issues.extend(_lint_combat_rules(manifest))
     issues.extend(_lint_vocal_tokens_in_audio_fields(manifest))
     issues.extend(_lint_male_pitch_drift(manifest))
