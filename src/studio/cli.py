@@ -297,6 +297,20 @@ def new(
     tiktok_frame: TiktokFrameOpt = False,
     color_atmosphere: ColorAtmosphereOpt = "",
     style_bible: StyleBibleOpt = "",
+    refs_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--refs-dir",
+            help=(
+                "Directory of casting reference images (00_refs style: <slug>, "
+                "<slug>_1..3, <slug>_settei, env_<slug>). When VISION_ENABLED, "
+                "the local VLM describes each image once and the Director "
+                "receives them as CHARACTER VISUAL GROUND TRUTH (traits never "
+                "contradicted from anime memory). Fail-open: a VLM error "
+                "continues without hints."
+            ),
+        ),
+    ] = None,
 ) -> None:
     """Generate a new episode project with the Director agent."""
     settings = get_settings()
@@ -312,6 +326,32 @@ def new(
             expand=False,
         )
     )
+    reference_hints: dict[str, str] | None = None
+    if refs_dir is not None:
+        if settings.vision_enabled:
+            from studio.vision import describe_reference_images
+
+            try:
+                reference_hints = describe_reference_images(refs_dir) or None
+            except Exception as exc:  # noqa: BLE001 -- fail-open VLM boundary
+                # Fail-open: a VLM error must never block generation — the
+                # Director simply runs without the reference ground truth.
+                console.print(
+                    f"[yellow]Warning: VLM reference hints failed "
+                    f"({escape(str(exc))}); continuing without them.[/yellow]"
+                )
+            else:
+                if reference_hints:
+                    console.print(
+                        f"[green]VLM reference hints:[/green] "
+                        f"{len(reference_hints)} image(s) described from "
+                        f"{escape(str(refs_dir))}"
+                    )
+        else:
+            console.print(
+                "[yellow]Warning: --refs-dir ignored "
+                "(VISION_ENABLED=false).[/yellow]"
+            )
     try:
         manifest = generate_manifest(
             idea,
@@ -330,6 +370,7 @@ def new(
             color_atmosphere=color_atmosphere,
             style_bible=style_bible or None,
             dialogue_engine=dialogue_engine,
+            reference_hints=reference_hints,
         )
     except DirectorError as exc:
         console.print(f"[red]Director failed:[/red] {escape(str(exc))}")

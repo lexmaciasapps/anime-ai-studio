@@ -175,6 +175,31 @@ _TRAILER_PACING_MIN_SCENES = 12
 _H3_NATIVE_MIN_BLOCK_SEC = 4.0
 _H3_NATIVE_MAX_SCENES = 8
 
+#: h3_native dialogue-shot duration guard (RTX-5090 validated,
+#: adult_gon_vs_meruem v5): every [Shot] carrying a <d> dialogue tag needs
+#: >= 3.5 s (3.5-4.5 s ideal, close-up/static action only) or the native
+#: audio overflows into the next shot and H3 hands the lip-sync to the WRONG
+#: character. The lint floor is 3.2 s: a dialogue shot below it is a
+#: guaranteed mismatch, so it fires at error severity and rides the
+#: self-correction loop.
+_H3_DIALOGUE_SHOT_MIN_SEC = 3.2
+
+#: Shot-start marker inside an h3_script detailed_description:
+#: "[Shot 3] At 00:04.500," — MM:SS with optional milliseconds.
+_H3_SHOT_START_RE = re.compile(r"\[Shot (\d+)\] At (\d+):(\d+(?:\.\d+)?)")
+
+#: Negated scene nouns in location descriptions are image-model word-traps:
+#: "zero buildings" / "no trees" paint the negated noun as a positive token
+#: (the adult_gon_vs_meruem v5 plates grew shacks and signs). The linter
+#: flags every occurrence as a warning; ``comfy._strip_negative_noun_clauses``
+#: removes them from the rendered plate prompt.
+_LOCATION_NEGATIVE_TRAP_RE = re.compile(
+    r"\b(zero|no|without)\s+"
+    r"(buildings?|shacks?|signs?|houses?|structures?|trees?|grass|vegetation|"
+    r"bushes?)\b",
+    re.IGNORECASE,
+)
+
 #: Vocal tokens that must NEVER ride in ``sfx_cue``: MMAudio's Synchformer
 #: hears them as speech and hallucinates vocal words over the foley bed
 #: (the "I bet" / "like sugar" artifacts). Dialogue belongs in narration_text
@@ -649,6 +674,134 @@ def _lint_h3_native_blocks(manifest: ProjectManifest) -> list[LintIssue]:
     return issues
 
 
+def _lint_h3_dialogue_shot_duration(manifest: ProjectManifest) -> list[LintIssue]:
+    """h3_native dialogue shots shorter than the lip-sync-safe floor.
+
+    adult_gon_vs_meruem v5 (3/10 -> 9.4/10): packing a full physical attack
+    plus a long shout into a 2.0 s shot makes the native H3 audio overflow
+    into the next shot, so the lip-sync lands on the WRONG character. Every
+    ``[Shot N] At MM:SS.mmm,`` start is parsed from ``h3_script``; a shot's
+    duration is the gap to the next start (the last shot runs to
+    ``scene.duration_sec``). A shot carrying a ``<d>`` dialogue tag with a
+    duration under :data:`_H3_DIALOGUE_SHOT_MIN_SEC` is an error: it feeds
+    the Director self-correction loop, which must retime the shot (3.5-4.5 s
+    ideal, close-up/static action only). Scripts without shot markers (tts
+    mode, unfilled h3_script, prose directions) are ignored.
+    """
+    if manifest.dialogue_engine != "h3_native":
+        return []
+    issues: list[LintIssue] = []
+    for scene in manifest.scenes:
+        script = (scene.h3_script or "").strip()
+        if not script:
+            continue
+        matches = list(_H3_SHOT_START_RE.finditer(script))
+        if not matches:
+            continue
+        for index, match in enumerate(matches):
+            start = int(match.group(2)) * 60 + float(match.group(3))
+            if index + 1 < len(matches):
+                nxt = matches[index + 1]
+                end = int(nxt.group(2)) * 60 + float(nxt.group(3))
+                shot_text = script[match.start() : nxt.start()]
+            else:
+                end = scene.duration_sec
+                shot_text = script[match.start() :]
+            duration = end - start
+            if duration <= 0 or "<d>" not in shot_text.lower():
+                continue
+            if duration < _H3_DIALOGUE_SHOT_MIN_SEC:
+                issues.append(
+                    LintIssue(
+                        scene_id=scene.scene_id,
+                        severity="error",
+                        code="h3_dialogue_shot_too_short",
+                        message=(
+                            f"scene {scene.scene_id:02d}: [Shot {match.group(1)}] "
+                            f"carries a <d> dialogue tag but lasts only "
+                            f"{duration:.1f}s — the native audio overflows into "
+                            "the next shot and H3 lip-syncs the WRONG character; "
+                            "give every dialogue shot >= 3.5s (3.5-4.5s ideal, "
+                            "close-up/static action only)"
+                        ),
+                    )
+                )
+    return issues
+
+
+def _lint_h3_missing_env_subject(manifest: ProjectManifest) -> list[LintIssue]:
+    """h3_native script with a location but no environment-plate subject.
+
+    A native scene bound to a ``location_id`` grounds its continuity on the
+    environment anchor plate, which the renderer resolves to a ``<Picture
+    N>`` slot AFTER the cast portraits. A Director-written ``h3_script``
+    that defines only the cast subjects leaves that slot with no
+    ``<Subject N>`` definition and no ``fully_preserved`` retention line, so
+    H3 invents the environment instead of matching the plate. Warning
+    severity: the render ships, the anchor is just uncontracted.
+    """
+    if manifest.dialogue_engine != "h3_native":
+        return []
+    issues: list[LintIssue] = []
+    for scene in manifest.scenes:
+        if not scene.location_id:
+            continue
+        script = (scene.h3_script or "").strip()
+        if not script or "subject_definitions:" not in script:
+            continue
+        pictures = [int(num) for num in re.findall(r"<Picture (\d+)>", script)]
+        cast_count = len(scene.character_refs)
+        if pictures and max(pictures) > cast_count:
+            continue
+        issues.append(
+            LintIssue(
+                scene_id=scene.scene_id,
+                severity="warning",
+                code="h3_missing_env_subject",
+                message=(
+                    f"scene {scene.scene_id:02d}: h3_script defines no "
+                    f"<Picture N> beyond the {cast_count} cast portrait(s) — "
+                    "add the environment-plate subject definition and its "
+                    "fully_preserved retention line, or the location anchor "
+                    "rides without an identity contract"
+                ),
+            )
+        )
+    return issues
+
+
+def _lint_location_negative_traps(manifest: ProjectManifest) -> list[LintIssue]:
+    """Negated scene nouns in ``locations`` (image-model word-traps).
+
+    "zero buildings" / "no trees" / "without signs" in a location
+    description paint the negated noun as a POSITIVE token on the plate
+    (adult_gon_vs_meruem v5: "zero shacks, zero signs" grew shacks and
+    signs). Warning severity: the plate still renders, but describe ONLY
+    what exists — ``comfy._strip_negative_noun_clauses`` removes the traps
+    from the rendered prompt as a second layer.
+    """
+    issues: list[LintIssue] = []
+    for loc_id, description in manifest.locations.items():
+        if not description:
+            continue
+        match = _LOCATION_NEGATIVE_TRAP_RE.search(description)
+        if match:
+            issues.append(
+                LintIssue(
+                    scene_id=None,
+                    severity="warning",
+                    code="negative_noun_trap_in_location",
+                    message=(
+                        f"location '{loc_id}': '{match.group(0)}' is a negated "
+                        "scene noun — the image models render the negated noun "
+                        "as a positive word-trap; describe ONLY what exists "
+                        "(cracked arena sand, red pillars, a clean sky)"
+                    ),
+                )
+            )
+    return issues
+
+
 def _lint_combat_rules(manifest: ProjectManifest) -> list[LintIssue]:
     """Off-canon beam/shield attacks the manifest's own combat_rules forbid."""
     rules = manifest.combat_rules.lower()
@@ -824,6 +977,9 @@ def lint_manifest(manifest: ProjectManifest) -> list[LintIssue]:
     issues.extend(_lint_character_ref_order(manifest))
     issues.extend(_lint_trailer_two_char_pacing(manifest))
     issues.extend(_lint_h3_native_blocks(manifest))
+    issues.extend(_lint_h3_dialogue_shot_duration(manifest))
+    issues.extend(_lint_h3_missing_env_subject(manifest))
+    issues.extend(_lint_location_negative_traps(manifest))
     issues.extend(_lint_combat_rules(manifest))
     issues.extend(_lint_vocal_tokens_in_audio_fields(manifest))
     issues.extend(_lint_male_pitch_drift(manifest))

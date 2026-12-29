@@ -2531,8 +2531,69 @@ ENVIRONMENT_ANCHOR_PROMPT = (
     "sky, lighting, ground and atmosphere: {description}"
 )
 ENV_SAFE_NEGATIVE = (
-    V2V_SAFE_NEGATIVE + ", person, human, character, crowd, portrait, silhouette"
+    V2V_SAFE_NEGATIVE
+    + ", person, human, character, crowd, portrait, silhouette, "
+    "shack, sign, signboard, hut, bush, shrub"
 )
+
+# Negated scene nouns are word-traps for the image models: "zero buildings"
+# or "no trees" in a location description paints the negated noun as a
+# positive prompt token (the adult_gon_vs_meruem v5 plates grew shacks and
+# signs from "zero shacks, zero signs"). The strip removes every
+# zero/no/without + scene-noun clause BEFORE the description reaches
+# ENVIRONMENT_ANCHOR_PROMPT; the template's own "zero people and zero
+# characters" stays (proven safe: ENV_SAFE_NEGATIVE blocks every people
+# token). Clause nouns follow the negative_noun_trap_in_location linter rule.
+_NEGATIVE_NOUN_CLAUSE_RE = re.compile(
+    # The optional leading connector makes inline phrases vanish whole:
+    # "sand with zero buildings under a sky" -> "sand under a sky", never
+    # a dangling "with".
+    r"(?:\b(?:with|and|or)\s+)?"
+    r"\b(?:zero|no|without)\s+"
+    r"(?:(?:any|the|a|an)\s+)?"
+    r"(?:[A-Za-z]+\s+){0,2}"
+    r"(?:buildings?|shacks?|signs?|houses?|structures?|towers?|temples?|"
+    r"trees?|grass|vegetation|bush(?:es)?|plants?|people|crowds?|"
+    r"figures?|characters?)\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_negative_noun_clauses(description: str) -> str:
+    """Drop negated scene nouns from a location description (word-trap fix).
+
+    ``"a cracked arena of red sand, zero buildings, no trees, overcast sky"``
+    becomes ``"a cracked arena of red sand, overcast sky"``: every
+    ``zero/no/without + scene-noun`` clause goes (list items vanish whole,
+    inline phrases vanish with their dangling connector), leftover
+    punctuation and whitespace are cleaned, and the result is stripped. Only
+    the negated noun is removed — positive descriptions of what EXISTS are
+    never touched. Applied to ``manifest.locations`` descriptions in
+    :func:`render_environments`; ``ENVIRONMENT_ANCHOR_PROMPT`` itself is not
+    modified.
+    """
+    text = description
+    # Comma-separated clauses that ARE the negation phrase vanish whole.
+    parts = [part.strip() for part in text.split(",")]
+    kept = [
+        part
+        for part in parts
+        if part and not _NEGATIVE_NOUN_CLAUSE_RE.fullmatch(part)
+    ]
+    text = ", ".join(kept)
+    # Inline negation phrases inside a kept clause ("sand with zero
+    # buildings, sky") vanish with a space.
+    text = _NEGATIVE_NOUN_CLAUSE_RE.sub(" ", text)
+    # Dangling connectors left by an inline removal ("sand with, sky",
+    # "a desert with ").
+    text = re.sub(r"\b(?:with|and|or)\s*(?=\s*,)", "", text)
+    text = re.sub(r"\b(?:with|and|or)\s*$", "", text)
+    # Comma/whitespace hygiene from the list-item removals.
+    text = re.sub(r"\s+,", ",", text)
+    text = re.sub(r",\s*,+", ",", text)
+    text = re.sub(r"\s+([.;])", r"\1", text)
+    text = re.sub(r"\s{2,}", " ", text)
+    return text.strip(" ,;.")
 
 
 def _find_environment_image(project_dir: Path, location_id: str | None) -> Path | None:
@@ -2600,7 +2661,9 @@ def render_environments(
             try:
                 client_id = uuid.uuid4().hex
                 prompt = ENVIRONMENT_ANCHOR_PROMPT.format(
-                    description=description.strip()
+                    # Word-trap fix: negated scene nouns ("zero buildings")
+                    # never reach the image model — only what EXISTS does.
+                    description=_strip_negative_noun_clauses(description)
                 )
                 atmosphere = (manifest.color_atmosphere or "").strip()
                 if atmosphere:
@@ -4686,6 +4749,127 @@ def _ref2va_h3_native_script(
     )
 
 
+#: The six official H3-Context-IR section labels (:func:`format_h3_ref2va_prompt`).
+#: Used to locate each section's last line when augmenting a Director-written
+#: ``h3_script`` with mechanically-resolved reference subjects.
+_H3_SCRIPT_SECTION_LABELS = (
+    "subject_definitions",
+    "summary",
+    "retention_analysis",
+    "detailed_description",
+    "overall_soundscape",
+    "non_diegetic_music",
+)
+
+
+def _augment_h3_script_with_extra_refs(
+    script: str,
+    *,
+    body_sheet_pictures: tuple[int, ...] = (),
+    env_picture: int | None = None,
+) -> str:
+    """Append body-sheet and environment-anchor subjects to a Director-written script.
+
+    The Director writes ``h3_script`` knowing only the cast portraits
+    (``<Picture 1..N>`` for ``character_refs``), but the renderer resolves
+    EXTRA reference slots after them: the headless body sheets that fit the
+    reference budget (``body_sheet_pictures``) and the optional environment
+    anchor plate (``env_picture``). Without the augmentation those slots ride
+    as pictures with NO ``<Subject N>`` definition and NO ``fully_preserved``
+    retention line, so H3 invents their identity instead of copying the
+    wardrobe/environment (the adult_gon_vs_meruem v5 hallucination route).
+
+    This helper appends — to the ``subject_definitions:`` and
+    ``retention_analysis:`` sections, matching the exact line shapes
+    :func:`_ref2va_h3_native_script` produces — one headless body-sheet pair
+    and one environment-anchor pair, but ONLY for pictures the script does
+    not mention yet (``<Picture {n}>`` absent): a Director script that
+    already defines a slot keeps its own wording, never duplicated. Scripts
+    without both section labels (a non-Ref2VA ``h3_script``) pass through
+    untouched; the rest of the script is always verbatim.
+    """
+    if "subject_definitions:" not in script or "retention_analysis:" not in script:
+        return script
+
+    additions: list[tuple[str, str]] = []
+    for picture in body_sheet_pictures:
+        if f"<Picture {picture}>" in script:
+            continue
+        additions.append(
+            (
+                "subject_definitions",
+                (
+                    f"<Subject {picture}> is a headless full-body costume sheet "
+                    f"from <Picture {picture}>: copy its wardrobe, materials and "
+                    "silhouette exactly; never use its head or face."
+                ),
+            )
+        )
+        additions.append(
+            (
+                "retention_analysis",
+                (
+                    f"<Subject {picture}>: fully_preserved - wardrobe, materials "
+                    "and silhouette only; its head and face are never used."
+                ),
+            )
+        )
+    if env_picture is not None and f"<Picture {env_picture}>" not in script:
+        additions.append(
+            (
+                "subject_definitions",
+                (
+                    f"<Subject {env_picture}> is the environment anchor from "
+                    f"<Picture {env_picture}>: exact location, sky, lighting, "
+                    "ground and color palette."
+                ),
+            )
+        )
+        additions.append(
+            (
+                "retention_analysis",
+                (
+                    f"<Subject {env_picture}>: fully_preserved - exact location, "
+                    "sky, lighting, ground and color palette."
+                ),
+            )
+        )
+    if not additions:
+        return script
+
+    lines = script.split("\n")
+    # Map each section label to the index of its LAST content line (the
+    # blank line or the next section label ends the section; a section that
+    # runs to the end of the script ends at the last line).
+    section_ends: dict[str, int] = {}
+    current: str | None = None
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        label = next(
+            (
+                name
+                for name in _H3_SCRIPT_SECTION_LABELS
+                if stripped.startswith(f"{name}:")
+            ),
+            None,
+        )
+        if label is not None:
+            if current is not None and current not in section_ends:
+                section_ends[current] = index - 1
+            current = label
+        elif not stripped and current is not None and current not in section_ends:
+            section_ends[current] = index - 1
+    if current is not None and current not in section_ends:
+        section_ends[current] = len(lines) - 1
+
+    for label, text in additions:
+        end = section_ends.get(label)
+        if end is None:
+            continue
+        lines[end] = f"{lines[end].rstrip()} {text}"
+    return "\n".join(lines)
+
+
 def _ref2va_clip_prompt(
     scene: Scene,
     ref_slugs: list[str],
@@ -4723,12 +4907,21 @@ def _ref2va_clip_prompt(
     lines built mechanically from the resolved ``<Picture N>`` slots, the
     shot-structured visual with the validated vocal syntax inside
     ``detailed_description`` and ``non_diegetic_music: N/A``; a filled
-    ``scene.h3_script`` is sent to H3 VERBATIM.
+    ``scene.h3_script`` is sent to H3 VERBATIM except for the mechanical
+    augmentation of the extra reference slots (:func:`_augment_h3_script_with_extra_refs`).
     """
     if dialogue_engine == "h3_native":
         script = (scene.h3_script or "").strip()
         if script:
-            return script
+            # The Director writes only the cast-portrait subjects; the
+            # mechanically-resolved body sheets and environment plate still
+            # need their <Subject N> definitions and retention lines, or H3
+            # invents their identity (never duplicated for mentioned slots).
+            return _augment_h3_script_with_extra_refs(
+                script,
+                body_sheet_pictures=body_sheet_pictures,
+                env_picture=env_picture,
+            )
     image = (scene.image_prompt or "").strip()
     motion = (scene.motion_prompt or "").strip()
     if image and motion and image != motion:

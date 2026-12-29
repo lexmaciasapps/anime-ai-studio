@@ -613,3 +613,246 @@ def test_ref2va_prompt_without_body_sheet_is_unchanged() -> None:
     prompt = comfy._ref2va_clip_prompt(scene, ["test_character"], {})
     assert "HEADLESS" not in prompt
     assert "costume sheet" not in prompt
+
+# ---------------------------------------------------------------------------
+# 8. Mechanical flag stamping + VLM reference hints (adult_gon_vs_meruem v5:
+#    the LLM dropped style_mode/aspect_ratio from its JSON, and the Director
+#    cast characters from anime-wiki memory instead of the real refs)
+# ---------------------------------------------------------------------------
+
+
+class _FakeCompletions:
+    """Minimal stand-in for client.chat.completions: records every call and
+    replies with one fixed content string."""
+
+    def __init__(self, content: str) -> None:
+        self.content = content
+        self.calls: list[dict[str, Any]] = []
+
+    def create(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
+        return type(
+            "_Response",
+            (),
+            {
+                "choices": [
+                    type(
+                        "_Choice",
+                        (),
+                        {"message": type("_Message", (), {"content": self.content})()},
+                    )()
+                ]
+            },
+        )()
+
+
+class _FakeDirectorClient:
+    def __init__(self, content: str) -> None:
+        self.completions = _FakeCompletions(content)
+        self.chat = type("_Chat", (), {"completions": self.completions})()
+
+
+def _director_client(payload: dict[str, Any]) -> _FakeDirectorClient:
+    return _FakeDirectorClient(json.dumps(payload))
+
+
+def test_generate_manifest_stamps_style_mode_and_aspect_ratio() -> None:
+    """The LLM's JSON never carries style_mode/aspect_ratio (the v5 run dropped
+    them): generate_manifest stamps BOTH mechanically BEFORE validation, so
+    the manifest can never drift from the CLI flags."""
+    payload = _manifest_dict()
+    payload.pop("style_mode", None)
+    payload.pop("aspect_ratio", None)
+    manifest = director.generate_manifest(
+        "a duel",
+        settings=Settings(_env_file=None),
+        client=_director_client(payload),
+        style_mode="trailer",
+        aspect_ratio="16:9",
+    )
+    assert manifest.style_mode == "trailer"
+    assert manifest.aspect_ratio == "16:9"
+
+
+def test_generate_manifest_tiktok_frame_forces_16_9_stamp() -> None:
+    """tiktok_frame=True stamps native 16:9 even when the caller asked for
+    9:16 — matching _stamp_cinematic_look's post-validation behavior."""
+    payload = _manifest_dict()
+    manifest = director.generate_manifest(
+        "a duel",
+        settings=Settings(_env_file=None),
+        client=_director_client(payload),
+        style_mode="story",
+        aspect_ratio="9:16",
+        tiktok_frame=True,
+    )
+    assert manifest.aspect_ratio == "16:9"
+    assert manifest.tiktok_frame is True
+
+
+def test_generate_manifest_stamps_dialogue_engine_before_validation() -> None:
+    """dialogue_engine rides the same pre-validation stamp: the h3_native
+    2-3-scene rule fires inside the self-correction loop, not after it."""
+    payload = _manifest_dict()  # tts-shaped: 4 scenes
+    client = _director_client(payload)
+    manifest = director.generate_manifest(
+        "a duel",
+        settings=Settings(_env_file=None),
+        client=client,
+        dialogue_engine="h3_native",
+    )
+    assert manifest.dialogue_engine == "h3_native"
+
+
+def test_build_user_prompt_injects_reference_ground_truth() -> None:
+    """Hints produce the CHARACTER VISUAL GROUND TRUTH block (one '- key:
+    hint' line each, blank hints skipped); without hints the block is absent
+    and the prompt is byte-identical to the old behavior."""
+    without = director._build_user_prompt("a duel", "en", 30, None)
+    assert "CHARACTER VISUAL GROUND TRUTH" not in without
+    with_hints = director._build_user_prompt(
+        "a duel",
+        "en",
+        30,
+        None,
+        reference_hints={"gon": "spiky black hair, dark skin", "meruem": ""},
+    )
+    assert "CHARACTER VISUAL GROUND TRUTH" in with_hints
+    assert "- gon: spiky black hair, dark skin" in with_hints
+    # A blank hint contributes no line (nothing to ground truth against).
+    assert "- meruem:" not in with_hints
+    # The block never leaks into the no-hints prompt.
+    assert with_hints != without
+
+
+def test_generate_manifest_reference_hints_reach_the_llm_user_message() -> None:
+    """End-to-end: generate_manifest passes reference_hints through to
+    _build_user_prompt, so the LLM actually SEES the VLM ground truth."""
+    client = _director_client(_manifest_dict())
+    director.generate_manifest(
+        "a duel",
+        settings=Settings(_env_file=None),
+        client=client,
+        reference_hints={"gon": "spiky black hair"},
+    )
+    user_message = client.completions.calls[0]["messages"][1]["content"]
+    assert "CHARACTER VISUAL GROUND TRUTH" in user_message
+    assert "- gon: spiky black hair" in user_message
+
+
+# ---------------------------------------------------------------------------
+# 9. studio new --refs-dir (local VLM reference hints, fail-open)
+# ---------------------------------------------------------------------------
+
+
+def test_new_command_lists_refs_dir_option() -> None:
+    from typer.testing import CliRunner
+
+    result = CliRunner().invoke(cli.app, ["new", "--help"])
+    assert result.exit_code == 0
+    assert "--refs-dir" in result.output
+
+
+def _refs_dir_cli_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, vision_enabled: bool
+) -> Settings:
+    settings = Settings(
+        _env_file=None,
+        projects_dir=tmp_path / "projects",
+        vision_enabled=vision_enabled,
+    )
+    monkeypatch.setattr(cli, "get_settings", lambda: settings)
+    return settings
+
+
+def test_new_refs_dir_passes_vlm_hints_to_the_director(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--refs-dir + VISION_ENABLED: the VLM describes the images once and the
+    hints ride into generate_manifest as reference_hints."""
+    from typer.testing import CliRunner
+
+    import studio.vision as vision_module
+
+    refs_dir = tmp_path / "00_refs"
+    refs_dir.mkdir()
+    _refs_dir_cli_settings(tmp_path, monkeypatch, vision_enabled=True)
+    captured: dict[str, Any] = {}
+
+    def fake_generate(idea: str, **kwargs: Any) -> ProjectManifest:
+        captured.update(kwargs)
+        return ProjectManifest.model_validate(_manifest_dict(project_id="refs_dir_reel"))
+
+    monkeypatch.setattr(cli, "generate_manifest", fake_generate)
+    monkeypatch.setattr(
+        vision_module,
+        "describe_reference_images",
+        lambda path: {"gon": "spiky black hair, dark skin"},
+    )
+    result = CliRunner().invoke(
+        cli.app, ["new", "--idea", "a duel", "--refs-dir", str(refs_dir)]
+    )
+    assert result.exit_code == 0, result.output
+    assert captured["reference_hints"] == {"gon": "spiky black hair, dark skin"}
+
+
+def test_new_refs_dir_vlm_failure_is_fail_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A VLM error NEVER blocks generation: the CLI warns and continues with
+    reference_hints=None (the Director simply runs without ground truth)."""
+    from typer.testing import CliRunner
+
+    import studio.vision as vision_module
+
+    refs_dir = tmp_path / "00_refs"
+    refs_dir.mkdir()
+    _refs_dir_cli_settings(tmp_path, monkeypatch, vision_enabled=True)
+    captured: dict[str, Any] = {}
+
+    def fake_generate(idea: str, **kwargs: Any) -> ProjectManifest:
+        captured.update(kwargs)
+        return ProjectManifest.model_validate(_manifest_dict(project_id="refs_dir_fail"))
+
+    def boom(path: Path) -> dict[str, str]:
+        raise RuntimeError("CUDA OOM in the VLM")
+
+    monkeypatch.setattr(cli, "generate_manifest", fake_generate)
+    monkeypatch.setattr(vision_module, "describe_reference_images", boom)
+    result = CliRunner().invoke(
+        cli.app, ["new", "--idea", "a duel", "--refs-dir", str(refs_dir)]
+    )
+    assert result.exit_code == 0, result.output
+    assert captured["reference_hints"] is None
+    assert "Warning" in result.output
+
+
+def test_new_refs_dir_ignored_when_vision_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """VISION_ENABLED=false: the VLM is never loaded (no call at all) and the
+    CLI says the flag was ignored."""
+    from typer.testing import CliRunner
+
+    import studio.vision as vision_module
+
+    refs_dir = tmp_path / "00_refs"
+    refs_dir.mkdir()
+    _refs_dir_cli_settings(tmp_path, monkeypatch, vision_enabled=False)
+    captured: dict[str, Any] = {}
+
+    def fake_generate(idea: str, **kwargs: Any) -> ProjectManifest:
+        captured.update(kwargs)
+        return ProjectManifest.model_validate(_manifest_dict(project_id="refs_dir_off"))
+
+    def never(path: Path) -> dict[str, str]:
+        raise AssertionError("describe_reference_images must not run with VISION_ENABLED=false")
+
+    monkeypatch.setattr(cli, "generate_manifest", fake_generate)
+    monkeypatch.setattr(vision_module, "describe_reference_images", never)
+    result = CliRunner().invoke(
+        cli.app, ["new", "--idea", "a duel", "--refs-dir", str(refs_dir)]
+    )
+    assert result.exit_code == 0, result.output
+    assert captured["reference_hints"] is None
+    assert "VISION_ENABLED=false" in result.output

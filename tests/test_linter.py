@@ -1144,3 +1144,229 @@ def test_reversed_character_refs_message_names_the_fix() -> None:
     issue = next(i for i in issues if i.code == "reversed_character_refs")
     assert "reorder this scene's character_refs" in issue.message
     assert "manifest.characters" in issue.message
+
+
+# ---------------------------------------------------------------------------
+# 9. RTX-5090 anti-hallucination guards (adult_gon_vs_meruem v5, 3/10 -> 9.4/10)
+# ---------------------------------------------------------------------------
+
+
+def _native_script(
+    shots: list[tuple[float, str]],
+    *,
+    subject: str = "<Subject 1> is the character from <Picture 1>.",
+) -> str:
+    """A valid 6-section h3_script: each shot is (start_sec, body), the body
+    may carry <d>[...]</d> dialogue tags."""
+    detailed = "\n".join(
+        f"[Shot {index}] At {int(start // 60):02d}:{start % 60:06.3f}, {body}"
+        for index, (start, body) in enumerate(shots, start=1)
+    )
+    return (
+        f"subject_definitions: {subject}\n\n"
+        "summary: A duel in the arena.\n\n"
+        "retention_analysis: <Subject 1>: fully_preserved - face and wardrobe.\n\n"
+        f"detailed_description: {detailed}\n\n"
+        "overall_soundscape: wind and sand\n\n"
+        "non_diegetic_music: N/A"
+    )
+
+
+def _h3_native_data(scenes: list[dict]) -> dict:
+    """h3_native manifest fixture: scenes sum into the 15-95s band."""
+    data = make_manifest(dialogue_engine="h3_native", scenes=scenes)
+    data["target_duration_sec"] = float(sum(scene["duration_sec"] for scene in scenes))
+    return data
+
+
+def test_lint_h3_dialogue_shot_too_short_is_error() -> None:
+    """A <d> dialogue shot under the 3.2s floor is an error: the native audio
+    overflows into the next shot and H3 lip-syncs the WRONG character (the
+    adult_gon_vs_meruem v5 defect), so the Director self-correction loop must
+    retime it."""
+    script = _native_script(
+        [
+            (0.0, "wide shot of the arena, dust swirling"),  # 0-4s, no dialogue
+            (4.0, "<d>[English] You again!</d> close-up"),  # 4-6s = 2.0s -> error
+            (6.0, "sprint through the dust"),  # 6-15s, no dialogue
+        ]
+    )
+    data = _h3_native_data(
+        [
+            make_scene(scene_id=1, duration_sec=15.0, h3_script=script),
+            make_scene(scene_id=2, duration_sec=4.0),
+        ]
+    )
+    issues = lint_manifest(ProjectManifest.model_validate(data))
+    codes = [(i.severity, i.code) for i in issues]
+    assert ("error", "h3_dialogue_shot_too_short") in codes
+    issue = next(i for i in issues if i.code == "h3_dialogue_shot_too_short")
+    assert issue.scene_id == 1
+    assert "Shot 2" in issue.message
+    assert "3.5" in issue.message  # the fix guidance names the ideal range
+
+
+def test_lint_h3_dialogue_shot_duration_accepts_safe_timings() -> None:
+    """3.5s dialogue shots (the ideal band) never fire; a shot WITHOUT <d>
+    under the floor is a legitimate sprint/action cut and stays silent."""
+    script = _native_script(
+        [
+            (0.0, "wide shot"),
+            (3.5, "<d>[English] Line!</d>"),  # 3.5s dialogue: OK
+            (7.0, "quick sprint"),  # 3.5s, no dialogue: OK even if short
+        ]
+    )
+    data = _h3_native_data(
+        [
+            make_scene(scene_id=1, duration_sec=10.5, h3_script=script),
+            make_scene(scene_id=2, duration_sec=4.5),
+        ]
+    )
+    assert ("error", "h3_dialogue_shot_too_short") not in lint_codes(data)
+
+
+def test_lint_h3_dialogue_shot_last_shot_measured_to_scene_end() -> None:
+    """The LAST shot has no next start: its duration runs to
+    scene.duration_sec, so a 2.5s final dialogue shot still fires."""
+    script = _native_script(
+        [
+            (0.0, "wide shot"),
+            (8.0, "<d>[English] Final!</d>"),  # 8.0 -> 10.5 = 2.5s -> error
+        ]
+    )
+    data = _h3_native_data(
+        [
+            make_scene(scene_id=1, duration_sec=10.5, h3_script=script),
+            make_scene(scene_id=2, duration_sec=4.5),
+        ]
+    )
+    issues = lint_manifest(ProjectManifest.model_validate(data))
+    issue = next(i for i in issues if i.code == "h3_dialogue_shot_too_short")
+    assert issue.scene_id == 1
+    assert "Shot 2" in issue.message
+
+
+def test_lint_h3_dialogue_shot_duration_ignores_tts_and_unmarked_scripts() -> None:
+    """The rule is h3_native-exclusive (tts shots have no lip-sync audio) and
+    only judges scripts that carry [Shot N] At MM:SS.mmm, markers."""
+    # The SAME script fires under h3_native (shot 2: 2.0 -> 4.0 = 2.0s)...
+    short_script = _native_script(
+        [
+            (0.0, "wide shot of the arena"),
+            (2.0, "<d>[English] You again!</d>"),  # 2.0 -> 4.0 = 2.0s
+        ]
+    )
+    native_control = make_manifest(dialogue_engine="h3_native")
+    native_control["scenes"][0]["h3_script"] = short_script
+    assert ("error", "h3_dialogue_shot_too_short") in lint_codes(native_control)
+    # ...and is ignored under tts (no native lip-sync audio to mismatch).
+    tts = make_manifest()
+    tts["scenes"][0]["h3_script"] = short_script
+    assert ("error", "h3_dialogue_shot_too_short") not in lint_codes(tts)
+    unmarked = _h3_native_data(
+        [
+            make_scene(
+                scene_id=1,
+                duration_sec=8.0,
+                h3_script=(
+                    "Wide shot of the arena. <d>[English] You again!</d> "
+                    "The fighter closes the distance."
+                ),
+            ),
+            make_scene(scene_id=2, duration_sec=7.0),
+        ]
+    )
+    assert ("error", "h3_dialogue_shot_too_short") not in lint_codes(unmarked)
+
+
+def test_lint_location_negative_traps_is_warning() -> None:
+    """Negated scene nouns in a location description are image-model
+    word-traps ("zero buildings" paints buildings): warning severity — the
+    plate still renders, and the strip in render_environments is the second
+    layer."""
+    data = make_manifest(
+        locations={
+            "arena": "a cracked arena of red sand, zero buildings, overcast sky"
+        }
+    )
+    issues = lint_manifest(ProjectManifest.model_validate(data))
+    codes = [(i.severity, i.code) for i in issues]
+    assert ("warning", "negative_noun_trap_in_location") in codes
+    issue = next(i for i in issues if i.code == "negative_noun_trap_in_location")
+    assert issue.scene_id is None  # manifest-level finding
+    assert "arena" in issue.message
+    assert "zero buildings" in issue.message
+
+
+def test_lint_location_negative_traps_clean_description_is_silent() -> None:
+    """Positive descriptions of what EXISTS never fire — including the
+    template-safe 'zero people' phrasing people blockers (not scene nouns)."""
+    data = make_manifest(
+        locations={
+            "arena": "a cracked arena of red sand, red pillars, a clean sky"
+        }
+    )
+    assert ("warning", "negative_noun_trap_in_location") not in lint_codes(data)
+
+
+def test_lint_h3_missing_env_subject_is_warning() -> None:
+    """An h3_native scene bound to a location whose script defines no
+    <Picture N> beyond the cast portraits rides the environment anchor
+    without an identity contract: warning (the render ships)."""
+    script = _native_script([(0.0, "wide shot of the arena")])
+    data = _h3_native_data(
+        [
+            make_scene(
+                scene_id=1,
+                duration_sec=8.0,
+                character_refs=["levi_ackerman"],
+                location_id="arena",
+                h3_script=script,
+            ),
+            make_scene(scene_id=2, duration_sec=7.0),
+        ]
+    )
+    data["locations"] = {"arena": "a cracked arena of red sand, overcast sky"}
+    issues = lint_manifest(ProjectManifest.model_validate(data))
+    codes = [(i.severity, i.code) for i in issues]
+    assert ("warning", "h3_missing_env_subject") in codes
+    issue = next(i for i in issues if i.code == "h3_missing_env_subject")
+    assert issue.scene_id == 1
+    assert "environment-plate" in issue.message
+
+
+def test_lint_h3_missing_env_subject_silent_when_env_picture_defined() -> None:
+    """A script that already contracts the environment anchor slot (a
+    <Picture N> beyond the cast portraits) never fires."""
+    script = _native_script(
+        [(0.0, "wide shot of the arena")],
+        subject=(
+            "<Subject 1> is the character from <Picture 1>. "
+            "<Subject 2> is the environment anchor from <Picture 2>."
+        ),
+    )
+    data = _h3_native_data(
+        [
+            make_scene(
+                scene_id=1,
+                duration_sec=8.0,
+                character_refs=["levi_ackerman"],
+                location_id="arena",
+                h3_script=script,
+            ),
+            make_scene(scene_id=2, duration_sec=7.0),
+        ]
+    )
+    data["locations"] = {"arena": "a cracked arena of red sand, overcast sky"}
+    assert ("warning", "h3_missing_env_subject") not in lint_codes(data)
+
+
+def test_lint_h3_missing_env_subject_ignores_tts() -> None:
+    """The rule is h3_native-exclusive: the tts route never resolves an
+    environment-plate <Picture> slot inside h3_script."""
+    script = _native_script([(0.0, "wide shot of the arena")])
+    data = make_manifest()
+    data["scenes"][0]["location_id"] = "arena"
+    data["scenes"][0]["h3_script"] = script
+    data["locations"] = {"arena": "a cracked arena of red sand, overcast sky"}
+    assert ("warning", "h3_missing_env_subject") not in lint_codes(data)

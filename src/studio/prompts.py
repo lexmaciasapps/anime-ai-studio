@@ -424,6 +424,31 @@ H3_MULTISHOT_RULES = """\
 - The 80/20 single-character trailer pacing rule does NOT apply to native
   multi-shot reels: a confrontation can live inside ONE multi-shot block
   whose shots alternate between the two fighters.
+
+# HARD SHOT RULES (RTX-5090 validated — adult_gon_vs_meruem v5, 3/10 -> 9.4/10)
+- DIALOGUE SHOTS NEED >= 3.5 s: EVERY `[Shot N]` that contains a `<d>[...]...</d>`
+  tag must last at least 3.5 s (ideal 3.5-4.5 s) and carry only facial / static
+  action (a close-up, a reaction, a held gaze). NEVER pack a full physical
+  attack plus a long shout into a 2.0 s shot: the audio overflows into the next
+  shot and H3 hands the lip-sync to the WRONG character.
+- NO SPRINT TREADMILL: a lateral sprint or an approach run between two fighters
+  must last <= 1.8 s, or end by closing the distance to contact. NEVER write a
+  2.5 s+ shot of characters running in place at the same spot.
+- PHONETIC JAPANESE INSIDE <d>[Japanese]: rare or literary kanji (e.g. `下等な`,
+  which H3 misreads as `ketou na`) MUST be written in phonetic hiragana
+  (e.g. `かとうな`) inside the `<d>[Japanese] ...</d>` tag. Keep the common,
+  already-proven kanji (`雑魚`, `王`, `牙`, `ジャジャンケン`, `グー`). Keep
+  `narration_text` synchronized with the phonetic line (plain speech, no tags).
+- ZERO NEGATIONS WITH NOUNS in `locations` and `image_prompt`: NEVER write
+  "zero buildings", "zero shacks", "zero trees", "no buildings" — Z-Image-Turbo
+  and the image models render the negated noun as a positive word-trap. Describe
+  ONLY what exists (cracked arena sand, red pillars, a clean sky).
+- PRESERVE SKIN COLOR IN ENERGY CLASHES: in climax shots with bright light
+  explosions, explicitly require the ORIGINAL skin color to stay readable and
+  never blown out to white/silver — ESPECIALLY for non-human skin (e.g. green).
+- ONE MASTER `location_id` PER CONTINUOUS FIGHT: every block of the same fight
+  shares the SAME `location_id`, so the environment plate (<Picture 3>) anchors
+  the visual continuity of the whole exchange.
 """
 
 V2V_AURA_EYE_RULES = """\

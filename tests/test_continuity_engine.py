@@ -279,10 +279,27 @@ def test_environment_prompt_constants() -> None:
     assert comfy.ENVIRONMENT_ANCHOR_PROMPT.startswith(
         "Ultra-photorealistic 35mm cinema empty location plate"
     )
-    # ENV_SAFE_NEGATIVE extends the v2v safe negative with people blockers.
+    # ENV_SAFE_NEGATIVE extends the v2v safe negative with people blockers
+    # plus the scene-noun word-trap blockers (adult_gon_vs_meruem v5: "zero
+    # shacks, zero signs" grew shacks and signs on the plate).
     assert comfy.ENV_SAFE_NEGATIVE.startswith(comfy.V2V_SAFE_NEGATIVE)
+    for blocker in (
+        "person",
+        "human",
+        "character",
+        "crowd",
+        "portrait",
+        "silhouette",
+        "shack",
+        "sign",
+        "signboard",
+        "hut",
+        "bush",
+        "shrub",
+    ):
+        assert blocker in comfy.ENV_SAFE_NEGATIVE
     assert comfy.ENV_SAFE_NEGATIVE.endswith(
-        "person, human, character, crowd, portrait, silhouette"
+        "shack, sign, signboard, hut, bush, shrub"
     )
 
 
@@ -365,6 +382,87 @@ def test_render_environments_appends_color_atmosphere(tmp_path: Path) -> None:
     sent = state["workflows"][0]
     positive, _negative = comfy.z_image_text_encode_nodes(sent)
     assert "Color atmosphere: warm amber sunset haze." in sent[positive]["inputs"]["text"]
+
+
+def test_strip_negative_noun_clauses_removes_scene_nouns() -> None:
+    """Word-trap fix (adult_gon_vs_meruem v5: "zero shacks, zero signs" grew
+    shacks and signs on the plate): every zero/no/without + scene-noun clause
+    goes — list items vanish whole, inline phrases vanish WITH their dangling
+    connector — while everything that EXISTS stays."""
+    # List-style clauses vanish whole.
+    assert comfy._strip_negative_noun_clauses(
+        "a cracked arena of red sand, zero buildings, no trees, overcast sky"
+    ) == "a cracked arena of red sand, overcast sky"
+    # The v5 trap verbatim.
+    assert comfy._strip_negative_noun_clauses(
+        "a dusty mountain road, zero shacks, zero signs"
+    ) == "a dusty mountain road"
+    assert comfy._strip_negative_noun_clauses(
+        "rolling hills, no grass, no bushes, morning fog"
+    ) == "rolling hills, morning fog"
+    # Inline phrases vanish with their dangling connector.
+    assert comfy._strip_negative_noun_clauses(
+        "a desert with zero buildings under a clean sky"
+    ) == "a desert under a clean sky"
+    # A negation that ends the description leaves no dangling connector.
+    assert comfy._strip_negative_noun_clauses(
+        "a cracked arena of red sand with zero buildings"
+    ) == "a cracked arena of red sand"
+    # "without" is caught too.
+    assert comfy._strip_negative_noun_clauses(
+        "a neon alley, without signs, steam rising"
+    ) == "a neon alley, steam rising"
+    # People blockers are scene nouns as well (the template's own "zero
+    # people" stays — the strip only ever touches the description).
+    assert comfy._strip_negative_noun_clauses(
+        "an empty station platform, no people, flickering lights"
+    ) == "an empty station platform, flickering lights"
+
+
+def test_strip_negative_noun_clauses_keeps_positive_descriptions() -> None:
+    """Positive descriptions of what EXISTS are never touched."""
+    positive = (
+        "a neon-lit Tokyo alley, steam rising from grates, rain-slick "
+        "asphalt, distant pagoda silhouette"
+    )
+    assert comfy._strip_negative_noun_clauses(positive) == positive
+    # Words that merely CONTAIN a trap noun are safe ("no signal" is not a
+    # scene noun; "signs" only traps with zero/no/without in front).
+    assert comfy._strip_negative_noun_clauses(
+        "a quiet signal tower on the ridge at dawn"
+    ) == "a quiet signal tower on the ridge at dawn"
+
+
+def test_render_environments_strips_negative_traps_from_plate_prompt(
+    tmp_path: Path,
+) -> None:
+    """Integration: the plate prompt carries ONLY what exists — the negated
+    scene nouns never reach the image model — while the template's own
+    proven-safe "zero people and zero characters" blocker stays."""
+    project = _write_project(
+        tmp_path,
+        make_manifest(
+            locations={
+                "Arena": (
+                    "a cracked arena of red sand, zero buildings, no trees, "
+                    "overcast sky"
+                )
+            }
+        ),
+        name="env_strip",
+    )
+    manifest = _load_manifest(project)
+    client, state = make_comfy_mock(view_content=png_bytes(), save_node="9")
+    comfy.render_environments(project, manifest, settings=make_settings(), client=client)
+    sent = state["workflows"][0]
+    positive, _negative = comfy.z_image_text_encode_nodes(sent)
+    text = sent[positive]["inputs"]["text"]
+    assert "a cracked arena of red sand, overcast sky" in text
+    assert "zero buildings" not in text
+    assert "no trees" not in text
+    # The anchor template's own people blocker is proven safe (ENV_SAFE_NEGATIVE
+    # blocks every people token) and is never stripped.
+    assert "zero people" in text
 
 
 def test_render_environments_skips_existing_unless_force(tmp_path: Path) -> None:

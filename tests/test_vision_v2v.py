@@ -2044,3 +2044,101 @@ def test_audit_filter_never_touches_a_passing_verdict(tmp_path: Path) -> None:
     assert verdict["pass"] is True
     assert verdict["defect"] == "none"
     assert verdict["reason"] == "clean frame"
+
+
+# ---------------------------------------------------------------------------
+# describe_reference_images: casting-reference ground truth (studio new
+# --refs-dir). ONE VLM load covers the whole directory; the CLI caller owns
+# the fail-open policy.
+# ---------------------------------------------------------------------------
+
+
+def test_describe_reference_images_missing_or_empty_dir_returns_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[list[Path]] = []
+    monkeypatch.setattr(
+        vision, "describe_frames", lambda paths, **kw: calls.append(list(paths)) or ["" for _ in paths]
+    )
+    settings = make_settings(vision_enabled=True)
+    assert vision.describe_reference_images(tmp_path / "nope", settings=settings) == {}
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert vision.describe_reference_images(empty, settings=settings) == {}
+    # No VLM load happened for either case.
+    assert calls == []
+
+
+def test_describe_reference_images_disabled_vision_never_loads_vlm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[list[Path]] = []
+    monkeypatch.setattr(
+        vision, "describe_frames", lambda paths, **kw: calls.append(list(paths)) or ["" for _ in paths]
+    )
+    ref = tmp_path / "gon.jpg"
+    ref.write_bytes(png_bytes())
+    settings = make_settings(vision_enabled=False)
+    assert vision.describe_reference_images(tmp_path, settings=settings) == {}
+    assert calls == []
+
+
+def test_describe_reference_images_filters_cast_portraits_and_non_images(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only source casting references ride the ground truth: <slug>_real.*
+    are casting OUTPUTS (skipped), non-image files are skipped, subdirectories
+    are not recursed into, and the results key by image stem sorted by
+    filename (studio naming keeps one character's images adjacent)."""
+    seen: list[list[Path]] = []
+
+    def fake_describe(paths: list[Path], **kwargs: Any) -> list[str]:
+        seen.append(list(paths))
+        return [f"description of {path.name}" for path in paths]
+
+    monkeypatch.setattr(vision, "describe_frames", fake_describe)
+    (tmp_path / "gon.jpg").write_bytes(png_bytes())
+    (tmp_path / "gon_real.png").write_bytes(png_bytes())  # casting output: skipped
+    (tmp_path / "meruem_settei.webp").write_bytes(png_bytes())
+    (tmp_path / "notes.txt").write_text("not an image")  # skipped
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "nested.png").write_bytes(png_bytes())  # not recursive
+    settings = make_settings(vision_enabled=True)
+    hints = vision.describe_reference_images(tmp_path, settings=settings)
+    assert seen == [[tmp_path / "gon.jpg", tmp_path / "meruem_settei.webp"]]
+    assert list(hints) == ["gon", "meruem_settei"]
+    assert hints["gon"] == "description of gon.jpg"
+
+
+def test_describe_reference_images_drops_blank_descriptions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "gon.jpg").write_bytes(png_bytes())
+    (tmp_path / "meruem.png").write_bytes(png_bytes())
+    monkeypatch.setattr(
+        vision,
+        "describe_frames",
+        lambda paths, **kw: ["a young man with spiky hair", "   "],
+    )
+    hints = vision.describe_reference_images(
+        tmp_path, settings=make_settings(vision_enabled=True)
+    )
+    # A blank VLM reply contributes no key (the Director gets no empty hint).
+    assert list(hints) == ["gon"]
+
+
+def test_describe_reference_images_propagates_vlm_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """VLM failures PROPAGATE — the fail-open policy lives in the caller
+    (studio new --refs-dir warns and continues without hints)."""
+    (tmp_path / "gon.jpg").write_bytes(png_bytes())
+
+    def boom(paths: list[Path], **kwargs: Any) -> list[str]:
+        raise RuntimeError("CUDA OOM while loading the VLM")
+
+    monkeypatch.setattr(vision, "describe_frames", boom)
+    with pytest.raises(RuntimeError, match="CUDA OOM"):
+        vision.describe_reference_images(
+            tmp_path, settings=make_settings(vision_enabled=True)
+        )

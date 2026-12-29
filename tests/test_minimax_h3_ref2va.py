@@ -1209,3 +1209,138 @@ def test_gemini_prompt_keeps_single_subject_isolation_for_closeups() -> None:
     prompt = gemini_director.GEMINI_SYSTEM_PROMPT
     assert "SINGLE-SUBJECT ISOLATION" in prompt
     assert "face_portrait" in prompt
+
+# ---------------------------------------------------------------------------
+# 7. h3_script augmentation for mechanically-resolved extra refs
+#    (adult_gon_vs_meruem v5: body sheets/env plates rode as pictures with
+#    NO <Subject N> definition, so H3 invented their identity)
+# ---------------------------------------------------------------------------
+
+
+_AUGMENT_SCRIPT = (
+    "subject_definitions: <Subject 1> is the character from <Picture 1>.\n"
+    "\n"
+    "summary: One fighter in the arena.\n"
+    "\n"
+    "retention_analysis: <Subject 1>: fully_preserved - face and wardrobe.\n"
+    "\n"
+    "detailed_description: [Shot 1] At 00:00.000, wide shot of the arena.\n"
+    "\n"
+    "overall_soundscape: wind\n"
+    "\n"
+    "non_diegetic_music: N/A"
+)
+
+
+def _section(script: str, label: str) -> str:
+    return next(line for line in script.split("\n") if line.startswith(f"{label}:"))
+
+
+def test_augment_h3_script_appends_body_sheet_and_env_subjects() -> None:
+    """The body-sheet and environment-anchor subjects are appended to the
+    LAST content line of their sections (the single-line space-joined shape
+    _ref2va_h3_native_script produces); the Director's own cast subject and
+    every other section stay verbatim."""
+    augmented = comfy._augment_h3_script_with_extra_refs(
+        _AUGMENT_SCRIPT, body_sheet_pictures=(2,), env_picture=3
+    )
+    subject_line = _section(augmented, "subject_definitions")
+    retention_line = _section(augmented, "retention_analysis")
+    assert "<Subject 1> is the character from <Picture 1>." in subject_line
+    assert (
+        "<Subject 2> is a headless full-body costume sheet from <Picture 2>: "
+        "copy its wardrobe, materials and silhouette exactly; never use its "
+        "head or face." in subject_line
+    )
+    assert (
+        "<Subject 3> is the environment anchor from <Picture 3>: exact "
+        "location, sky, lighting, ground and color palette." in subject_line
+    )
+    assert (
+        "<Subject 2>: fully_preserved - wardrobe, materials and silhouette "
+        "only; its head and face are never used." in retention_line
+    )
+    assert (
+        "<Subject 3>: fully_preserved - exact location, sky, lighting, ground "
+        "and color palette." in retention_line
+    )
+    # Everything else rides verbatim.
+    assert "summary: One fighter in the arena." in augmented
+    assert "detailed_description: [Shot 1] At 00:00.000, wide shot of the arena." in augmented
+    assert "overall_soundscape: wind" in augmented
+    assert "non_diegetic_music: N/A" in augmented
+
+
+def test_augment_h3_script_never_duplicates_mentioned_slots() -> None:
+    """A slot the Director already mentions keeps its own wording: no second
+    definition, no second retention line. Unmentioned slots still get theirs."""
+    script = _AUGMENT_SCRIPT.replace(
+        "<Subject 1> is the character from <Picture 1>.",
+        "<Subject 1> is the character from <Picture 1>. "
+        "<Subject 2> is a headless full-body costume sheet from <Picture 2>: "
+        "copy its wardrobe, materials and silhouette exactly; never use its "
+        "head or face.",
+    )
+    # The only requested body sheet is the mentioned one: nothing appended.
+    assert (
+        comfy._augment_h3_script_with_extra_refs(
+            script, body_sheet_pictures=(2,), env_picture=None
+        )
+        == script
+    )
+    # A second, unmentioned sheet (picture 4) is appended exactly once.
+    augmented = comfy._augment_h3_script_with_extra_refs(
+        script, body_sheet_pictures=(2, 4), env_picture=None
+    )
+    assert augmented.count("<Subject 4>") == 2  # subject + retention lines
+    assert (
+        augmented.count("headless full-body costume sheet from <Picture 4>") == 1
+    )
+    # The mentioned picture 2 keeps its own single definition.
+    assert augmented.count("<Picture 2>") == script.count("<Picture 2>")
+
+
+def test_augment_h3_script_without_section_labels_passes_through() -> None:
+    """Scripts without BOTH Ref2VA section labels (the non-Ref2VA h3_script
+    shape) pass through untouched, extra refs or not."""
+    verbatim = (
+        "integrated_multimodal_description: Wide shot of the gate. "
+        "(S1) <d>[Japanese] ochitekure!</d>\n"
+        "overall_soundscape: fire roar\n"
+        "non_diegetic_music: N/A"
+    )
+    assert (
+        comfy._augment_h3_script_with_extra_refs(
+            verbatim, body_sheet_pictures=(2,), env_picture=3
+        )
+        == verbatim
+    )
+    # Half a contract is still no contract: subject_definitions alone is not
+    # enough (the retention line has nowhere validated to land).
+    half = "subject_definitions: <Subject 1> is the character from <Picture 1>."
+    assert (
+        comfy._augment_h3_script_with_extra_refs(half, env_picture=2) == half
+    )
+
+
+def test_ref2va_prompt_h3_native_augments_verbatim_script_with_extra_refs() -> None:
+    """Integration: a filled h3_script rides the verbatim h3_native path, but
+    the mechanically-resolved body sheet and environment plate still get
+    their <Subject N> definitions and retention lines."""
+    scene = _scene(h3_script=_AUGMENT_SCRIPT, narration_text="ignored in verbatim mode")
+    prompt = comfy._ref2va_clip_prompt(
+        scene,
+        ["levi"],
+        dialogue_engine="h3_native",
+        body_sheet_pictures=(2,),
+        env_picture=3,
+    )
+    assert (
+        "<Subject 2> is a headless full-body costume sheet from <Picture 2>"
+        in prompt
+    )
+    assert "<Subject 3> is the environment anchor from <Picture 3>" in prompt
+    assert prompt.count("fully_preserved") >= 3  # cast + body sheet + env anchor
+    # The Director's own cast subject and shots stay verbatim.
+    assert "<Subject 1> is the character from <Picture 1>." in prompt
+    assert "[Shot 1] At 00:00.000, wide shot of the arena." in prompt

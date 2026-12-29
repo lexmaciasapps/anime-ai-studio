@@ -173,7 +173,15 @@ def _h3_native_line(duration: int) -> str:
         "'non_diegetic_music: N/A'. List 'characters' in the EXACT "
         "[fighter_left, fighter_right] order you use in 'character_refs' "
         "(picture 1 = screen LEFT fighter, picture 2 = screen RIGHT) so no "
-        "scene trips the reversed_character_refs order rule."
+        "scene trips the reversed_character_refs order rule. HARD SHOT RULES "
+        "(RTX-5090 validated): every [Shot] carrying a <d> tag needs >= 3.5 s "
+        "(3.5-4.5 s ideal, close-up/static action only) or H3 hands the "
+        "lip-sync to the WRONG character; a sprint run stays <= 1.8 s or ends "
+        "at contact; rare kanji inside <d>[Japanese] must be written phonetic "
+        "hiragana (下等な -> かとうな; proven kanji stay); locations and "
+        "image_prompt carry ZERO negated nouns (describe only what exists); "
+        "climax energy clashes preserve the ORIGINAL skin color; one master "
+        "location_id per continuous fight."
     )
 
 
@@ -187,6 +195,7 @@ def _build_user_prompt(
     subtitle_language: str | None = None,
     style_bible: str | None = None,
     dialogue_engine: str = "tts",
+    reference_hints: dict[str, str] | None = None,
 ) -> str:
     lines = [
         f"IDEA: {idea}",
@@ -206,6 +215,21 @@ def _build_user_prompt(
     bible_block = style_bible_prompt_block(style_bible)
     if bible_block:
         lines.append(bible_block)
+    # VLM-observed reference ground truth (studio new --refs-dir): the local
+    # VLM described the actual casting reference images, so the Director never
+    # casts from anime-wiki memory and contradicts the real traits.
+    hint_lines = [
+        f"- {key}: {hint.strip()}"
+        for key, hint in (reference_hints or {}).items()
+        if hint.strip()
+    ]
+    if hint_lines:
+        lines.append(
+            "CHARACTER VISUAL GROUND TRUTH (observed from actual reference "
+            "images — NEVER contradict these traits from anime memory; the "
+            "key before each colon is the reference image file name):"
+        )
+        lines.extend(hint_lines)
     if slug:
         lines.append(f"Suggested project_id slug: {slug}")
     lines.append(
@@ -299,6 +323,7 @@ def generate_manifest(
     color_atmosphere: str = "",
     style_bible: str | None = None,
     dialogue_engine: str = "tts",
+    reference_hints: dict[str, str] | None = None,
 ) -> ProjectManifest:
     """Generate a validated :class:`ProjectManifest` from a raw idea.
 
@@ -374,6 +399,7 @@ def generate_manifest(
                 subtitle_language,
                 style_bible=style_bible,
                 dialogue_engine=dialogue_engine,
+                reference_hints=reference_hints,
             ),
         },
     ]
@@ -390,12 +416,19 @@ def generate_manifest(
         try:
             payload = json.loads(_extract_json(raw))
             if isinstance(payload, dict):
-                # Mechanical stamp: dialogue_engine is a pipeline setting, not
-                # something the LLM writes. Stamping it BEFORE validation lets
-                # the engine-specific scene-count rule (2-3 native multi-shot
+                # Mechanical stamps: dialogue_engine, style_mode and
+                # aspect_ratio are pipeline settings, not something the LLM
+                # writes (the model used to drop style_mode/aspect_ratio from
+                # its JSON). Stamping them BEFORE validation lets the
+                # engine-specific scene-count rule (2-3 native multi-shot
                 # beats for h3_native, >= 4 for tts) fire inside the
-                # self-correction loop instead of after it.
+                # self-correction loop instead of after it, and the
+                # aspect_ratio-dependent render rules fire with the real
+                # ratio (tiktok_frame forces native 16:9, matching
+                # _stamp_cinematic_look post-validation).
                 payload["dialogue_engine"] = dialogue_engine
+                payload["style_mode"] = style_mode
+                payload["aspect_ratio"] = "16:9" if tiktok_frame else aspect_ratio
             manifest = ProjectManifest.model_validate(payload)
         except (json.JSONDecodeError, ValidationError) as exc:
             last_error = str(exc)

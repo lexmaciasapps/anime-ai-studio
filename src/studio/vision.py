@@ -337,6 +337,58 @@ def describe_frames(
 
 
 # ---------------------------------------------------------------------------
+# Casting-reference ground truth: describe a refs directory before scripting
+# ---------------------------------------------------------------------------
+
+#: Image extensions the casting-reference ground-truth pass accepts (the same
+#: set ``refs._REF_EXTENSIONS`` probes).
+_REFERENCE_IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp")
+
+
+def describe_reference_images(
+    refs_dir: Path | str,
+    *,
+    settings: Settings | None = None,
+    no_unload: bool = False,
+) -> dict[str, str]:
+    """Ground-truth descriptions of every image in a casting-refs directory.
+
+    Returns ``{image stem: description}`` for each image file directly inside
+    ``refs_dir`` (not recursive), sorted by filename. The studio naming
+    convention (``<slug>``, ``<slug>_1..3``, ``<slug>_settei`` share the slug
+    prefix) keeps one character's images adjacent under that sort, so the
+    per-frame identity-continuity context of :func:`describe_frames` never
+    crosses characters. Cast portraits (``<slug>_real.*``) are OUTPUTS of
+    casting, never source ground truth, and are skipped; ``env_<slug>``
+    plates are described too (environment ground truth for ``locations``).
+
+    ONE VLM load covers the whole directory: the same :func:`describe_frames`
+    pass (VRAM handshake, bfloat16 + SDPA, cache release in ``finally``).
+    Returns ``{}`` for a missing/empty directory or when
+    ``VISION_ENABLED=false``. VLM failures PROPAGATE — callers own the
+    fail-open policy (``studio new --refs-dir`` warns and continues without
+    hints).
+    """
+    from studio.config import get_settings
+
+    settings = settings or get_settings()
+    directory = Path(refs_dir)
+    if not directory.is_dir() or not settings.vision_enabled:
+        return {}
+    paths = sorted(
+        path
+        for path in directory.iterdir()
+        if path.is_file()
+        and path.suffix.lower() in _REFERENCE_IMAGE_EXTENSIONS
+        and not path.stem.endswith("_real")
+    )
+    if not paths:
+        return {}
+    descriptions = describe_frames(paths, settings=settings, no_unload=no_unload)
+    return {path.stem: text.strip() for path, text in zip(paths, descriptions) if text.strip()}
+
+
+# ---------------------------------------------------------------------------
 # Casting-reference validation (VLM gate for downloaded references)
 # ---------------------------------------------------------------------------
 
