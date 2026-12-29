@@ -24,7 +24,7 @@ from typer.testing import CliRunner
 
 from studio import cli, director
 from studio.config import Settings
-from studio.linter import LintIssue, lint_manifest
+from studio.linter import LintIssue, _find_positive_token, lint_manifest
 from studio.schemas import ProjectManifest
 
 # ---------------------------------------------------------------------------
@@ -173,6 +173,110 @@ def test_tanktop_profile_with_open_jacket_self_resolves() -> None:
     )
     data["scenes"][0]["image_prompt"] = "the soldier strides in his open jacket"
     assert lint_manifest(ProjectManifest.model_validate(data)) == []
+
+
+def test_find_positive_token_skips_negated_occurrences() -> None:
+    """Unit pin for the negation-aware scan: an explicit denial ('no jacket',
+    'without a mane', 'non-ponytail') is not a hit, a positive mention still
+    is, and the scan keeps looking after each negated occurrence."""
+    assert _find_positive_token("no jacket", ("jacket",)) is None
+    assert _find_positive_token("never jacket", ("jacket",)) is None
+    assert _find_positive_token("without a jacket", ("jacket",)) is None
+    assert _find_positive_token("not wearing a jacket", ("jacket",)) is None
+    assert _find_positive_token("non-ponytail", ("ponytail",)) is None
+    assert _find_positive_token("zero mane", ("mane",)) is None
+    # Positive mentions survive, including after a negated one, and token
+    # order follows the tuple (like _any_token).
+    assert _find_positive_token("worn leather jacket", ("jacket",)) == "jacket"
+    assert (
+        _find_positive_token("no jacket, but a real leather jacket", ("jacket",))
+        == "jacket"
+    )
+    assert (
+        _find_positive_token("no mane, only a ponytail", ("mane", "ponytail"))
+        == "ponytail"
+    )
+
+
+@pytest.mark.parametrize(
+    "phrase", ["no jacket", "never jacket", "without a jacket"]
+)
+def test_negated_wardrobe_tokens_never_contradict(phrase: str) -> None:
+    """The audit prompts deny wardrobe explicitly; the denial itself must
+    not trip profile_wardrobe_contradiction (the old substring scan counted
+    'no jacket' as a positive jacket hit)."""
+    data = make_manifest(
+        character_profiles={"levi_ackerman": "muscular man, tank top, sleeveless arms"},
+    )
+    data["scenes"][0]["image_prompt"] = f"the soldier strides — {phrase}, arms bare"
+    assert ("error", "profile_wardrobe_contradiction") not in lint_codes(data)
+
+
+def test_negated_hair_token_never_contradicts() -> None:
+    """'no mane' is a denial, not a mane-on-a-bald-head hallucination."""
+    data = make_manifest(
+        character_profiles={"levi_ackerman": "bald shell-headed creature, no head hair"},
+    )
+    data["scenes"][0]["image_prompt"] = (
+        "the bald shell-headed creature carries no mane, no ponytail — bare head"
+    )
+    assert ("error", "profile_hair_contradiction") not in lint_codes(data)
+
+
+def test_shared_two_character_hair_belongs_to_the_non_bald_castmate() -> None:
+    """A shared 2-character prompt describes the whole exchange: the 'mane'
+    belongs to the non-bald titan shifter, not to the bald shell-headed
+    fighter — no false profile_hair_contradiction."""
+    data = make_manifest(
+        characters=["Levi Ackerman", "Eren Yeager"],
+        character_profiles={
+            "levi_ackerman": "bald shell-headed creature, no head hair",
+            "eren_yeager": "titan shifter, shaggy dark mane of fur, yellow eyes",
+        },
+        target_duration_sec=19.0,
+        scenes=[
+            make_scene(
+                scene_id=1,
+                duration_sec=8.0,
+                character_refs=["levi_ackerman", "eren_yeager"],
+            ),
+            make_scene(scene_id=2, duration_sec=4.0),
+            make_scene(scene_id=3, duration_sec=4.0),
+            make_scene(scene_id=4, duration_sec=3.0),
+        ],
+    )
+    data["scenes"][0]["image_prompt"] = (
+        "the two fighters clash — the shaggy dark mane billows while the "
+        "shell-headed creature stays bald"
+    )
+    assert ("error", "profile_hair_contradiction") not in lint_codes(data)
+
+
+def test_shared_two_character_jacket_belongs_to_the_coat_wearing_castmate() -> None:
+    """Same exchange logic for wardrobe: the jacket in the shared prompt is
+    the beast king's coat, so the sleeveless profile is not contradicted."""
+    data = make_manifest(
+        characters=["Levi Ackerman", "Meruem"],
+        character_profiles={
+            "levi_ackerman": "muscular man, tank top, sleeveless arms",
+            "meruem": "pale child-like beast king, worn brown jacket over a tunic",
+        },
+        target_duration_sec=19.0,
+        scenes=[
+            make_scene(
+                scene_id=1,
+                duration_sec=8.0,
+                character_refs=["levi_ackerman", "meruem"],
+            ),
+            make_scene(scene_id=2, duration_sec=4.0),
+            make_scene(scene_id=3, duration_sec=4.0),
+            make_scene(scene_id=4, duration_sec=3.0),
+        ],
+    )
+    data["scenes"][0]["image_prompt"] = (
+        "the soldier strides in a worn leather jacket beside the beast king"
+    )
+    assert ("error", "profile_wardrobe_contradiction") not in lint_codes(data)
 
 
 # ---------------------------------------------------------------------------

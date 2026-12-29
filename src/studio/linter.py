@@ -69,6 +69,25 @@ _OUTER_LAYER_MARKERS = ("jacket", "coat")
 #: Wardrobe tokens that contradict a tank-top/sleeveless profile.
 _JACKET_CONTRADICTION_TOKENS = ("jacket", "collared shirt")
 
+#: Traits a 2+ character scene's OTHER cast member may legitimately own: a
+#: shared prompt describes the whole exchange, so a hair token mentioned
+#: beside a bald fighter may belong to the non-bald one, and a jacket token
+#: beside a sleeveless one may be the castmate's coat. Presence in another
+#: profile (negation-aware) suppresses the contradiction flag.
+_HAIR_OWNERSHIP_TOKENS = ("hair", "mane", "ponytail")
+_OUTER_WARDROBE_OWNERSHIP_TOKENS = ("jacket", "coat", "shirt")
+
+#: Negation prefixes that turn a token hit into an explicit denial
+#: ("no jacket", "never a mane", "without a coat", "non-ponytail"): the
+#: profile/prompt says the trait is ABSENT, so it cannot be a contradiction.
+#: An optional article (a/an/the) may sit between the negator and the token.
+#: One regex captures the optional negator instead of fixed-width lookbehinds
+#: (Python's ``re`` rejects variable-length ones).
+_TOKEN_NEGATION_RE = (
+    r"(?P<neg>\b(?:no|never|zero|without|not\s+wearing)\b\s+"
+    r"(?:a\s+|an\s+|the\s+)?|\bnon-)?"
+)
+
 #: Motion tokens that contradict a ``mouth closed`` / ``no talking`` scene.
 _MOUTH_CLOSURE_MARKERS = ("mouth closed", "no talking")
 _MOUTH_POISON_TOKENS = ("spit", "roar", "scream", "shout")
@@ -219,27 +238,93 @@ def _any_token(text: str, tokens: tuple[str, ...]) -> str | None:
     return None
 
 
+#: Compiled ``<optional negator><token>`` scans, one per distinct token.
+_positive_token_patterns: dict[str, re.Pattern[str]] = {}
+
+
+def _positive_token_pattern(token: str) -> re.Pattern[str]:
+    pattern = _positive_token_patterns.get(token)
+    if pattern is None:
+        pattern = re.compile(
+            rf"{_TOKEN_NEGATION_RE}\b{re.escape(token)}\b", re.IGNORECASE
+        )
+        _positive_token_patterns[token] = pattern
+    return pattern
+
+
+def _find_positive_token(text: str, tokens: tuple[str, ...]) -> str | None:
+    """First token of ``tokens`` appearing in ``text`` NOT immediately negated.
+
+    ``_any_token`` counts a denied trait ("no jacket", "without a mane",
+    "non-ponytail") as a positive hit; this scan skips occurrences prefixed
+    by ``no``/``never``/``zero``/``without``/``not wearing``/``non-`` (with
+    an optional article) and keeps looking after each negated one, so only
+    genuine positive mentions survive. Token order follows ``tokens``, like
+    ``_any_token``.
+    """
+    for token in tokens:
+        for match in _positive_token_pattern(token).finditer(text):
+            if not match.group("neg"):
+                return token
+    return None
+
+
+def _hair_owned_by_castmates(others: list[str]) -> bool:
+    """True when a non-bald cast member positively owns hair/mane/ponytail."""
+    return any(
+        not _any_token(other, _BALD_PROFILE_MARKERS)
+        and _find_positive_token(other, _HAIR_OWNERSHIP_TOKENS) is not None
+        for other in others
+    )
+
+
+def _outer_wardrobe_owned_by_castmates(others: list[str]) -> bool:
+    """True when a cast member positively owns jacket/coat/shirt."""
+    return any(
+        _find_positive_token(other, _OUTER_WARDROBE_OWNERSHIP_TOKENS) is not None
+        for other in others
+    )
+
+
 # ---------------------------------------------------------------------------
 # Rules
 # ---------------------------------------------------------------------------
 
 
 def _lint_profile_contradictions(manifest: ProjectManifest) -> list[LintIssue]:
-    """Profile-vs-prompt contradictions (the mane-on-a-bald-head class)."""
+    """Profile-vs-prompt contradictions (the mane-on-a-bald-head class).
+
+    Two guards keep shared 2-character prompts from false-flagging: a trait
+    the prompt explicitly DENIES ("no jacket") is not a hit
+    (``_find_positive_token``), and in a 2+ character scene a trait another
+    cast member legitimately owns (the coat on the second fighter, the mane
+    on the non-bald one) belongs to that cast member, not to the profile the
+    token was flagged against.
+    """
     issues: list[LintIssue] = []
     for scene in manifest.scenes:
+        lowered_by_slug = {
+            slug: _profile_of(manifest, slug).lower() for slug in scene.character_refs
+        }
         for slug in scene.character_refs:
             profile = _profile_of(manifest, slug)
             if not profile:
                 continue
             lowered_profile = profile.lower()
+            # The scene's OTHER cast members; an empty list (single-character
+            # scene) simply never suppresses.
+            others = [p for s, p in lowered_by_slug.items() if s != slug]
             texts = _scene_texts(scene)
             # Hair contradiction: bald/carapace/helmet profile (without a
-            # self-resolving 'mane') vs a hair token in any prompt.
+            # self-resolving 'mane') vs a POSITIVE hair token in any prompt.
             bald = _any_token(lowered_profile, _BALD_PROFILE_MARKERS)
-            if bald and "mane" not in lowered_profile:
+            if (
+                bald
+                and "mane" not in lowered_profile
+                and not _hair_owned_by_castmates(others)
+            ):
                 for text in texts:
-                    hit = _any_token(text, _HAIR_CONTRADICTION_TOKENS)
+                    hit = _find_positive_token(text, _HAIR_CONTRADICTION_TOKENS)
                     if hit:
                         issues.append(
                             LintIssue(
@@ -255,16 +340,17 @@ def _lint_profile_contradictions(manifest: ProjectManifest) -> list[LintIssue]:
                         )
                         break
             # Wardrobe contradiction: tank-top/sleeveless profile (without
-            # an outer layer) vs a jacket/collared-shirt token.
+            # an outer layer) vs a POSITIVE jacket/collared-shirt token.
             tanktop = _any_token(lowered_profile, _TANKTOP_PROFILE_MARKERS)
             if (
                 tanktop
                 and not any(
                     marker in lowered_profile for marker in _OUTER_LAYER_MARKERS
                 )
+                and not _outer_wardrobe_owned_by_castmates(others)
             ):
                 for text in texts:
-                    hit = _any_token(text, _JACKET_CONTRADICTION_TOKENS)
+                    hit = _find_positive_token(text, _JACKET_CONTRADICTION_TOKENS)
                     if hit:
                         issues.append(
                             LintIssue(
