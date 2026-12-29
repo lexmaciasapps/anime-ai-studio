@@ -29,7 +29,7 @@ from __future__ import annotations
 import json
 import subprocess
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import soundfile as sf
@@ -103,6 +103,14 @@ GRADE_PRESETS: dict[str, str] = {
         "colorbalance=rs=-0.04:gs=-0.01:bs=0.08:rm=-0.05:gm=-0.02:bm=0.07:"
         "rh=-0.03:gh=-0.01:bh=0.04"
     ),
+    # Blockbuster VFX: punchy contrast/saturation with a gentle gamma lift and
+    # edge-aware sharpening — ZERO grain and ZERO vignette, so AI-generated
+    # VFX frames stay crisp instead of film-grainy (the Bloque 6 grade's
+    # noise/vignette painted over generated detail).
+    "blockbuster_vfx": (
+        "eq=contrast=1.07:saturation=1.12:gamma=1.02,"
+        "unsharp=5:5:0.45:5:5:0.0"
+    ),
 }
 #: Music bed gain: 0.70 (with the 3.5:1 duck) crushed both the SFX and the
 #: voice in the v5 audit; Cinema v6 drops the bed to 0.42, carves its vocal
@@ -167,6 +175,17 @@ class _ScenePlan:
     #: (dialogue + foley + ambience). It rides the mix at full gain, in
     #: stereo, with no duck stage and no separate foley/SFX layer.
     native_av: bool = False
+    #: Assembly trim: seconds skipped from the clip head (video + audio).
+    trim_start_sec: float = 0.0
+    #: Full probed clip duration BEFORE trims (0.0 when unknown — the L-cut
+    #: bleed then falls back to ``clip_dur``).
+    raw_clip_dur: float = 0.0
+    #: Native A/V L-cut: seconds of native audio bleeding past the video cut.
+    audio_bleed_sec: float = 0.0
+    #: Impact FX: content-relative seconds where flash + micro-shake fire.
+    impact_timestamps_sec: list[float] = field(default_factory=list)
+    #: Reactive score: per-scene music-bed gain override (None = reel gain).
+    music_volume: float | None = None
 
 
 def _letterbox_inner_size(width: int, height: int) -> tuple[int, int]:
@@ -270,6 +289,12 @@ def render_final(
     False skips the captions.ass overlay entirely — and a manifest declaring
     ``subtitle_style == "none"`` never burns subtitles, even when a stale
     captions.ass is still on disk.
+
+    Reactive score: ``manifest.music_start_sec`` delays the bed from the reel
+    head (faded in, padded back to full duration) and per-scene
+    ``music_volume`` overrides swell/attenuate it inside each scene's content
+    window. Per-scene ``trim_start_sec``/``trim_end_sec`` cut dead clip
+    frames; h3_native reels assemble with the native L-cut audio path.
     """
     settings = settings or get_settings()
     manifest = load_manifest(project_dir)
@@ -320,6 +345,17 @@ def render_final(
         letterbox_warning = _letterbox_warning(width, height)
         if letterbox_warning:
             warnings.warn(letterbox_warning, UserWarning, stacklevel=2)
+    # Reactive score: per-scene music_volume overrides become enable-windows
+    # over the bed, each spanning the scene's CONTENT window (black lead
+    # excluded — the bed never swells over pure black screen).
+    scene_music_windows: list[tuple[float, float, float]] = []
+    offset = 0.0
+    for item in plan:
+        start = offset + item.black_lead_sec
+        end = start + item.eff_dur
+        if item.music_volume is not None:
+            scene_music_windows.append((start, end, item.music_volume))
+        offset = end + item.black_lead_sec
     inputs, graph, video_out = _build_graph(
         plan,
         total,
@@ -337,6 +373,8 @@ def render_final(
         burn_subtitles=burn_subtitles and manifest.subtitle_style != "none",
         music_volume=music_volume,
         no_music=no_music,
+        music_start_sec=float(manifest.music_start_sec),
+        scene_music_windows=scene_music_windows or None,
     )
     output = project_dir / OUTPUT_SUBDIR / DRAFT_FILENAME
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -351,6 +389,12 @@ def plan_scenes(manifest: ProjectManifest, project_dir: Path) -> list[_ScenePlan
 
     Shared by assembly and subtitle alignment so both stages agree on exactly
     how long each scene lasts (S6/S7: ``max(clip_dur, audio_dur + TAIL_PAD)``).
+
+    Assembly trims: ``clip_dur`` is the PLAYABLE duration after
+    ``trim_start_sec``/``trim_end_sec`` are removed from the probed clip
+    (``raw_clip_dur``); trims that would leave no playable clip are rejected
+    with a clear error. Old manifests (no trims) keep ``clip_dur ==
+    raw_clip_dur`` unchanged.
     """
     plan: list[_ScenePlan] = []
     for scene in manifest.scenes:
@@ -358,14 +402,27 @@ def plan_scenes(manifest: ProjectManifest, project_dir: Path) -> list[_ScenePlan
         if not clip.is_file():
             msg = f"missing clip for scene {scene.scene_id}: {clip} (run studio render --stage clips)"
             raise RuntimeError(msg)
-        clip_dur = _probe_duration(clip)
+        raw_clip_dur = _probe_duration(clip)
         # Bloque 4 (R3-unguarded-ratio-division): a corrupt or zero-length clip
         # would poison the setpts ratio division and the whole filtergraph.
-        if clip_dur <= MIN_CLIP_DURATION:
+        if raw_clip_dur <= MIN_CLIP_DURATION:
             msg = (
                 f"clip for scene {scene.scene_id} is corrupt or has zero duration "
-                f"({clip_dur:.3f}s): {clip} "
+                f"({raw_clip_dur:.3f}s): {clip} "
                 f"(re-render it: studio render projects/<slug> --stage clips --scene {scene.scene_id} --force)"
+            )
+            raise RuntimeError(msg)
+        # Assembly trims: the playable window is what remains after skipping
+        # trim_start_sec from the head and trim_end_sec from the tail.
+        trim_start_sec = float(scene.trim_start_sec)
+        trim_end_sec = float(scene.trim_end_sec)
+        clip_dur = raw_clip_dur - trim_start_sec - trim_end_sec
+        if clip_dur <= MIN_CLIP_DURATION:
+            msg = (
+                f"scene {scene.scene_id}: trims leave no playable clip "
+                f"(clip {raw_clip_dur:.3f}s - trim_start {trim_start_sec:.3f}s "
+                f"- trim_end {trim_end_sec:.3f}s = {clip_dur:.3f}s, must be > "
+                f"{MIN_CLIP_DURATION:.3f}s): reduce trim_start_sec/trim_end_sec"
             )
             raise RuntimeError(msg)
         if manifest.dialogue_engine == "h3_native":
@@ -380,7 +437,16 @@ def plan_scenes(manifest: ProjectManifest, project_dir: Path) -> list[_ScenePlan
                     clip=clip,
                     audio=None,
                     clip_dur=clip_dur,
+                    raw_clip_dur=raw_clip_dur,
                     eff_dur=max(clip_dur, TAIL_PAD),
+                    trim_start_sec=trim_start_sec,
+                    audio_bleed_sec=float(scene.audio_bleed_sec),
+                    impact_timestamps_sec=list(scene.impact_timestamps_sec),
+                    music_volume=(
+                        float(scene.music_volume)
+                        if scene.music_volume is not None
+                        else None
+                    ),
                     impact=_scene_is_impact(scene),
                     foley=None,
                     black_lead_sec=float(scene.black_lead_sec),
@@ -401,7 +467,16 @@ def plan_scenes(manifest: ProjectManifest, project_dir: Path) -> list[_ScenePlan
                     clip=clip,
                     audio=audio,
                     clip_dur=clip_dur,
+                    raw_clip_dur=raw_clip_dur,
                     eff_dur=eff_dur,
+                    trim_start_sec=trim_start_sec,
+                    audio_bleed_sec=float(scene.audio_bleed_sec),
+                    impact_timestamps_sec=list(scene.impact_timestamps_sec),
+                    music_volume=(
+                        float(scene.music_volume)
+                        if scene.music_volume is not None
+                        else None
+                    ),
                     impact=_scene_is_impact(scene),
                     foley=_resolve_foley(project_dir, scene),
                     black_lead_sec=float(scene.black_lead_sec),
@@ -420,7 +495,16 @@ def plan_scenes(manifest: ProjectManifest, project_dir: Path) -> list[_ScenePlan
                     clip=clip,
                     audio=None,
                     clip_dur=clip_dur,
+                    raw_clip_dur=raw_clip_dur,
                     eff_dur=max(clip_dur, TAIL_PAD),
+                    trim_start_sec=trim_start_sec,
+                    audio_bleed_sec=float(scene.audio_bleed_sec),
+                    impact_timestamps_sec=list(scene.impact_timestamps_sec),
+                    music_volume=(
+                        float(scene.music_volume)
+                        if scene.music_volume is not None
+                        else None
+                    ),
                     # Voice-less scenes are pure visual/SFX beats: always hit.
                     impact=True,
                     foley=_resolve_foley(project_dir, scene),
@@ -569,6 +653,54 @@ def _resolve_music(
     return tracks[0] if tracks else None
 
 
+#: Impact FX (Kling-style micro hits): an 85 ms brightness flash plus a 220 ms
+#: overscan micro-shake — the frame is scaled up 4% (Lanczos) and cropped back
+#: with a sine offset (±10 px at ~12 Hz) that is zero outside the impact
+#: windows, so the shake never exposes the frame edges.
+_IMPACT_FLASH_SEC = 0.085
+_IMPACT_FLASH_EQ = "eq=brightness=0.28:contrast=1.18"
+_IMPACT_SHAKE_SEC = 0.22
+_IMPACT_SHAKE_AMPLITUDE = 10
+_IMPACT_SHAKE_FREQ = 75
+_IMPACT_OVERSCAN = 1.04
+
+
+def _impact_video_fx(item: _ScenePlan, *, target_w: int, target_h: int) -> list[str]:
+    """Flash + micro-shake vchain elements for one scene's impact timestamps.
+
+    ``impact_timestamps_sec`` are CONTENT-relative seconds (the FX ride before
+    ``tpad``, so the black lead is excluded). Every timestamp fires an 85 ms
+    brightness flash and a 220 ms micro-shake cropped back to the scene's
+    target geometry. An EMPTY timestamp list returns no filters at all —
+    zero overhead, the historical path.
+    """
+    stamps = [max(0.0, float(t)) for t in item.impact_timestamps_sec]
+    if not stamps:
+        return []
+    if len(stamps) == 1:
+        flash_enable = (
+            f"enable='between(t,{stamps[0]:.3f},"
+            f"{stamps[0] + _IMPACT_FLASH_SEC:.3f})'"
+        )
+    else:
+        terms = "+".join(
+            f"between(t,{t:.3f},{t + _IMPACT_FLASH_SEC:.3f})" for t in stamps
+        )
+        flash_enable = f"enable='({terms})>0'"
+    shake_terms = "+".join(
+        f"between(t,{t:.3f},{t + _IMPACT_SHAKE_SEC:.3f})" for t in stamps
+    )
+    offset = f"sin(t*{_IMPACT_SHAKE_FREQ})*{_IMPACT_SHAKE_AMPLITUDE}*({shake_terms})"
+    return [
+        f"{_IMPACT_FLASH_EQ}:{flash_enable}",
+        f"scale=iw*{_IMPACT_OVERSCAN}:ih*{_IMPACT_OVERSCAN}:flags=lanczos",
+        (
+            f"crop={target_w}:{target_h}:(iw-ow)/2+{offset}:"
+            f"(ih-oh)/2+{offset}"
+        ),
+    ]
+
+
 def _build_graph(
     plan: list[_ScenePlan],
     total: float,
@@ -585,6 +717,8 @@ def _build_graph(
     burn_subtitles: bool = True,
     music_volume: float | None = None,
     no_music: bool = False,
+    music_start_sec: float = 0.0,
+    scene_music_windows: list[tuple[float, float, float]] | None = None,
 ) -> tuple[list[str], str, str]:
     """Build the ffmpeg input list, the filter_complex graph and the video output label (S7).
 
@@ -612,6 +746,25 @@ def _build_graph(
     ``loudnorm``. Native reels WITH a real bed duck the score under the
     native track with one gentle sidechain stage instead of the hard tts
     duck chain.
+
+    Assembly trims: per-scene ``trim_start_sec`` prepends a
+    ``trim``/``setpts`` stage so dead clip frames never reach the reel.
+
+    L-cut native assembly: in native A/V mode the concat joins VIDEO ONLY
+    (``v=1:a=0``) and every scene's native audio is delayed to its content
+    start, trimmed to its window plus the ``audio_bleed_sec`` L-cut bleed
+    (micro fades so cuts never click) and summed with ``amix`` — the audio
+    of scene N+1 can bleed under the last frames of scene N without any
+    desync, because every stream is placed on the SHARED timeline instead
+    of being serialized by the concat.
+
+    Impact FX: ``impact_timestamps_sec`` (content-relative) fire a brightness
+    flash plus a 0.22 s overscan micro-shake inside the scene's vchain; an
+    empty list adds zero filters.
+
+    Reactive score: ``music_start_sec`` delays the bed from the reel head and
+    ``scene_music_windows`` ``(start, end, gain)`` spans boost/attenuate it
+    per act with enable-windows before the final bed gain.
     """
     inputs: list[str] = []
     filters: list[str] = []
@@ -621,11 +774,23 @@ def _build_graph(
     inner: tuple[int, int] | None = None
     if letterbox and not tiktok_frame:
         inner = _letterbox_inner_size(width, height)
+    native_av_mode = any(item.native_av for item in plan)
+    count = len(plan)
+    offset = 0.0
     for index, item in enumerate(plan):
         inputs += ["-i", str(item.clip)]
         v_idx = idx
         idx += 1
         vchain: list[str] = []
+        if item.trim_start_sec > 0 or item.clip_dur < item.raw_clip_dur:
+            # Assembly trim: skip the dead clip head (and any trimmed tail —
+            # the duration caps the window at the playable clip_dur) BEFORE
+            # any setpts ratio / scale / fps / tpad / fade stage, so every
+            # downstream timing sees the trimmed content starting at 0.
+            vchain.append(
+                f"trim=start={item.trim_start_sec:.3f}:"
+                f"duration={item.clip_dur:.3f},setpts=PTS-STARTPTS"
+            )
         if item.audio is not None:
             ratio = item.eff_dur / item.clip_dur
             if ratio > 1.0:
@@ -653,28 +818,44 @@ def _build_graph(
             content_h = _letterbox_inner_size(width, height)[1]
             vchain += [
                 (
-                    f"scale={width}:{content_h}:force_original_aspect_ratio=decrease,"
+                    f"scale={width}:{content_h}:force_original_aspect_ratio=decrease:"
+                    f"flags=lanczos,"
                     f"pad={width}:{content_h}:(ow-iw)/2:(oh-ih)/2:black"
                 ),
                 "setsar=1",
                 f"fps={VIDEO_FPS}",
             ]
+            # Impact FX ride on the content box itself; the portrait pad to
+            # the full canvas happens AFTER the grade, so the bars stay still.
+            vchain += _impact_video_fx(item, target_w=width, target_h=content_h)
         elif inner is not None:
             inner_w, inner_h = inner
             vchain += [
-                f"scale={inner_w}:{inner_h}:force_original_aspect_ratio=increase",
+                (
+                    f"scale={inner_w}:{inner_h}:force_original_aspect_ratio="
+                    f"increase:flags=lanczos"
+                ),
                 f"crop={inner_w}:{inner_h}",
+            ]
+            # Impact FX ride INSIDE the inner frame (before the bar pad), so
+            # the micro-shake never moves the letterbox bars.
+            vchain += _impact_video_fx(item, target_w=inner_w, target_h=inner_h)
+            vchain += [
                 "setsar=1",
                 f"pad={width}:{height}:0:(oh-ih)/2:black",
                 f"fps={VIDEO_FPS}",
             ]
         else:
             vchain += [
-                f"scale={width}:{height}:force_original_aspect_ratio=increase",
+                (
+                    f"scale={width}:{height}:force_original_aspect_ratio="
+                    f"increase:flags=lanczos"
+                ),
                 f"crop={width}:{height}",
                 "setsar=1",
                 f"fps={VIDEO_FPS}",
             ]
+            vchain += _impact_video_fx(item, target_w=width, target_h=height)
         if item.black_lead_sec > 0:
             # Black screen before the content: tpad AFTER fps so the padded
             # frames land on the output cadence exactly.
@@ -688,11 +869,14 @@ def _build_graph(
                 f"fade=t=in:st={item.black_lead_sec:.3f}:d={item.fade_in_sec:.3f}"
             )
         filters.append(f"[{v_idx}:v]{','.join(vchain)}[v{index}]")
+        content_start = offset + item.black_lead_sec
         if item.native_av and not _has_audio_stream(item.clip):
             # A native clip WITHOUT an audio stream (corrupt render / failed
             # demux) would abort the whole filtergraph on the missing
             # [idx:a] pad: warn and substitute stereo silence for the full
             # scene window instead (the rest of the reel still assembles).
+            # The silence rides the L-cut shared timeline like every native
+            # track: delayed to the scene's content start.
             warnings.warn(
                 f"scene {index}: the h3_native clip has no audio stream "
                 f"({item.clip.name}); substituting silence for this scene "
@@ -703,34 +887,53 @@ def _build_graph(
             )
             filters.append(
                 f"anullsrc=r={AUDIO_SAMPLE_RATE}:cl=stereo,"
-                f"atrim=duration={item.eff_dur + item.black_lead_sec:.3f},"
-                f"aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=stereo[a{index}]"
+                f"atrim=duration={item.eff_dur:.3f},"
+                f"adelay={max(0, round(content_start * 1000))}:all=1,"
+                f"aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=stereo[n{index}]"
             )
         elif item.native_av:
-            # H3 native A/V: the clip's OWN audio stream is the scene sound
+            # L-cut native A/V: the clip's OWN audio stream is the scene sound
             # (dialogue + foley + ambience), kept in stereo end to end. No
             # separate input is added — the clip input [v_idx] carries it.
-            # The native track rides at NATIVE_AV_FOLEY_VOLUME (unity: never
-            # ducked or muted — it IS the mix's lead). atrim caps any encoding
-            # overshoot so the track never bleeds into the next scene; apad
-            # fills a sub-frame gap up to the window.
-            if item.black_lead_sec > 0:
-                bl_ms = max(0, round(item.black_lead_sec * 1000))
-                filters.append(
-                    f"[{v_idx}:a]aresample={AUDIO_SAMPLE_RATE},"
-                    f"atrim=duration={item.eff_dur:.3f},asetpts=PTS-STARTPTS,"
-                    f"volume={NATIVE_AV_FOLEY_VOLUME},adelay={bl_ms}:all=1,"
-                    f"apad=whole_dur={item.eff_dur + item.black_lead_sec:.3f},"
-                    f"aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=stereo[a{index}]"
+            # The track rides at NATIVE_AV_FOLEY_VOLUME (unity: never ducked
+            # or muted — it IS the mix's lead). Instead of being serialized by
+            # the concat, it is delayed to its content start on the SHARED
+            # timeline and may BLEED past the video cut (audio_bleed_sec,
+            # capped by the audio actually left on the clip) into the next
+            # scene's window — an L-cut. Micro fades (30 ms in, >=40 ms out)
+            # keep every scene boundary click-free; the last scene never
+            # bleeds (there is no next scene to bleed into).
+            raw_clip_dur = (
+                item.raw_clip_dur if item.raw_clip_dur > 0 else item.clip_dur
+            )
+            bleed = (
+                0.0
+                if index == count - 1
+                else min(
+                    item.audio_bleed_sec,
+                    max(0.0, raw_clip_dur - (item.trim_start_sec + item.eff_dur)),
                 )
-            else:
-                filters.append(
-                    f"[{v_idx}:a]aresample={AUDIO_SAMPLE_RATE},"
-                    f"atrim=duration={item.eff_dur:.3f},asetpts=PTS-STARTPTS,"
-                    f"volume={NATIVE_AV_FOLEY_VOLUME},"
-                    f"apad=whole_dur={item.eff_dur:.3f},"
-                    f"aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=stereo[a{index}]"
-                )
+            )
+            audio_chain = [
+                f"aresample={AUDIO_SAMPLE_RATE}",
+                (
+                    f"atrim=start={item.trim_start_sec:.3f}:"
+                    f"duration={item.eff_dur + bleed:.3f}"
+                ),
+                "asetpts=PTS-STARTPTS",
+                f"volume={NATIVE_AV_FOLEY_VOLUME}",
+            ]
+            if index > 0:
+                audio_chain.append("afade=t=in:st=0:d=0.03")
+            if bleed > 0 or index < count - 1:
+                fade_dur = max(0.04, bleed)
+                fade_st = max(0.0, item.eff_dur + bleed - fade_dur)
+                audio_chain.append(f"afade=t=out:st={fade_st:.3f}:d={fade_dur:.3f}")
+            audio_chain.append(f"adelay={max(0, round(content_start * 1000))}:all=1")
+            audio_chain.append(
+                f"aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=stereo[n{index}]"
+            )
+            filters.append(f"[{v_idx}:a]{','.join(audio_chain)}")
         elif item.audio is not None:
             inputs += ["-i", str(item.audio)]
             a_idx = idx
@@ -762,11 +965,30 @@ def _build_graph(
             )
         video_labels.append(f"[v{index}]")
         audio_labels.append(f"[a{index}]")
-    count = len(plan)
-    segments = "".join(
-        f"{video}{audio}" for video, audio in zip(video_labels, audio_labels, strict=True)
-    )
-    filters.append(f"{segments}concat=n={count}:v=1:a=1[cv][ca]")
+        offset += item.eff_dur + item.black_lead_sec
+    if native_av_mode:
+        # L-cut native assembly: the concat joins VIDEO ONLY — every scene's
+        # audio label ([n{i}] native track / silent substitute, [a{i}] for any
+        # fallback scene) is summed on the SHARED timeline with amix, so a
+        # scene's audio can bleed across its own video cut (L-cut) without
+        # desyncing anything downstream. duration=longest + the final
+        # atrim/apad pin the mix to exactly the reel duration.
+        video_segments = "".join(video_labels)
+        filters.append(f"{video_segments}concat=n={count}:v=1:a=0[cv]")
+        mixed = "".join(
+            f"[n{i}]" if item.native_av else f"[a{i}]"
+            for i, item in enumerate(plan)
+        )
+        filters.append(
+            f"{mixed}amix=inputs={count}:duration=longest:normalize=0,"
+            f"atrim=duration={total:.3f},apad=whole_dur={total:.3f},"
+            f"aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=stereo[ca]"
+        )
+    else:
+        segments = "".join(
+            f"{video}{audio}" for video, audio in zip(video_labels, audio_labels, strict=True)
+        )
+        filters.append(f"{segments}concat=n={count}:v=1:a=1[cv][ca]")
     # Cumulative black windows: the music bed is muted over every black lead
     # so the score never breathes over pure black screen.
     black_windows: list[tuple[float, float]] = []
@@ -775,7 +997,6 @@ def _build_graph(
         if item.black_lead_sec > 0:
             black_windows.append((cum, cum + item.black_lead_sec))
         cum += item.eff_dur + item.black_lead_sec
-    native_av_mode = any(item.native_av for item in plan)
     # Clean-audio assembly (S4): no bed requested (--no-music), or an h3_native
     # reel with no bed resolved — the native audio IS the mix, so the drone/rain
     # fallback would only mask it. [ca] goes straight to loudnorm instead.
@@ -784,6 +1005,8 @@ def _build_graph(
         idx = _append_music_branch(
             inputs, filters, idx, total, music,
             black_windows=black_windows, music_volume=music_volume,
+            music_start_sec=music_start_sec,
+            scene_music_windows=scene_music_windows,
         )
     if clean_audio:
         filters.append("[ca]loudnorm=I=-14:TP=-1.5:LRA=11[mixout]")
@@ -996,6 +1219,8 @@ def _append_music_branch(
     *,
     black_windows: list[tuple[float, float]] | None = None,
     music_volume: float | None = None,
+    music_start_sec: float = 0.0,
+    scene_music_windows: list[tuple[float, float, float]] | None = None,
 ) -> int:
     """Add the music input(s) and the ``[msc]`` label; returns the next input index.
 
@@ -1005,23 +1230,58 @@ def _append_music_branch(
     the ``volume={gain}[msc]`` gain, which always stays last. ``music_volume``
     overrides the default :data:`MUSIC_VOLUME` bed gain (e.g. the quieter
     trailer score); ``None`` keeps the cinematic default.
+
+    Reactive score: ``music_start_sec`` delays the bed from the reel head
+    (only the ``total - music_start_sec`` tail of the bed is used, faded in
+    over 0.35 s and padded back to the full duration). ``scene_music_windows``
+    ``(start, end, gain)`` spans apply a RELATIVE gain window
+    (``scene_gain / base_gain``) over the bed inside each act, before the
+    final ``volume={gain}[msc]`` — scenes without a window keep the base gain.
     """
     windows = black_windows or []
+    scenes = scene_music_windows or []
     gain = MUSIC_VOLUME if music_volume is None else music_volume
+    # Relative per-act windows: the final bed gain stays LAST (existing
+    # substring assertions pin ``volume={gain}[msc]`` adjacent to the label),
+    # so each window only scales it inside its span. A muted bed (gain 0)
+    # skips the windows entirely — there is nothing left to scale.
+    scene_windows = (
+        ""
+        if gain <= 0
+        else "".join(
+            f"volume={scene_gain / gain:.4f}:"
+            f"enable='between(t,{start:.3f},{end:.3f})',"
+            for start, end, scene_gain in scenes
+        )
+    )
     if music is not None:
         inputs += ["-stream_loop", "-1", "-i", str(music)]
+        if music_start_sec > 0:
+            # Delayed start: keep only the tail of the bed, fade it in at its
+            # own start, then delay + pad it back to the full reel duration.
+            bed_dur = max(0.1, total - music_start_sec)
+            delay_ms = max(0, round(music_start_sec * 1000))
+            head = (
+                f"[{idx}:a]atrim=duration={bed_dur:.3f},asetpts=PTS-STARTPTS,"
+                f"afade=t=in:st=0:d=0.35,adelay={delay_ms}:all=1,"
+                f"apad=whole_dur={total:.3f}"
+            )
+        else:
+            head = f"[{idx}:a]atrim=duration={total:.3f},asetpts=PTS-STARTPTS"
         filters.append(
-            f"[{idx}:a]atrim=duration={total:.3f},asetpts=PTS-STARTPTS,"
-            f"{_music_bed_fades(total, windows)}"
+            f"{head},{_music_bed_fades(total, windows)}"
+            f"{scene_windows}"
             f"volume={gain}[msc]"
         )
         return idx + 1
     # FFmpeg fallback bed: 55 Hz sub-bass drone + filtered rain noise (S7).
+    bed_dur = max(0.1, total - music_start_sec) if music_start_sec > 0 else total
+    delay_ms = max(0, round(music_start_sec * 1000)) if music_start_sec > 0 else 0
     inputs += [
         "-f",
         "lavfi",
         "-i",
-        f"sine=frequency=55:sample_rate={AUDIO_SAMPLE_RATE}:duration={total:.3f}",
+        f"sine=frequency=55:sample_rate={AUDIO_SAMPLE_RATE}:duration={bed_dur:.3f}",
     ]
     drone = idx
     idx += 1
@@ -1029,16 +1289,27 @@ def _append_music_branch(
         "-f",
         "lavfi",
         "-i",
-        f"anoisesrc=color=pink:sample_rate={AUDIO_SAMPLE_RATE}:duration={total:.3f}",
+        f"anoisesrc=color=pink:sample_rate={AUDIO_SAMPLE_RATE}:duration={bed_dur:.3f}",
     ]
     rain = idx
     idx += 1
     filters.append(f"[{rain}]highpass=f=400,lowpass=f=4000[noiser]")
-    filters.append(
-        f"[{drone}][noiser]amix=inputs=2:duration=longest:normalize=0,"
-        f"{_music_bed_fades(total, windows)}"
-        f"volume={gain}[msc]"
-    )
+    if music_start_sec > 0:
+        filters.append(
+            f"[{drone}][noiser]amix=inputs=2:duration=longest:normalize=0,"
+            f"afade=t=in:st=0:d=0.35,adelay={delay_ms}:all=1,"
+            f"apad=whole_dur={total:.3f},"
+            f"{_music_bed_fades(total, windows)}"
+            f"{scene_windows}"
+            f"volume={gain}[msc]"
+        )
+    else:
+        filters.append(
+            f"[{drone}][noiser]amix=inputs=2:duration=longest:normalize=0,"
+            f"{_music_bed_fades(total, windows)}"
+            f"{scene_windows}"
+            f"volume={gain}[msc]"
+        )
     return idx
 
 

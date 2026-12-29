@@ -322,6 +322,61 @@ class Scene(BaseModel):
             "reference (< scene_id); self/forward references are rejected."
         ),
     )
+    trim_start_sec: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=5.0,
+        description=(
+            "Assembly trim: seconds skipped from the head of this scene's "
+            "clip (video AND audio). The assembly prepends an ffmpeg trim "
+            "stage so dead frames never reach the reel, and the subtitle "
+            "alignment whispers the trimmed window. 0.0 keeps the historical "
+            "full-clip behavior (old manifests load unchanged)."
+        ),
+    )
+    trim_end_sec: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=5.0,
+        description=(
+            "Assembly trim: seconds cut from the tail of this scene's clip. "
+            "The effective clip duration becomes clip_dur - trim_start_sec - "
+            "trim_end_sec; trims that would leave no playable clip are "
+            "rejected at assembly time. 0.0 keeps the historical behavior."
+        ),
+    )
+    audio_bleed_sec: float = Field(
+        default=0.08,
+        ge=0.0,
+        le=0.5,
+        description=(
+            "Native A/V (h3_native) L-cut: seconds of the scene's native "
+            "audio that bleed PAST the video cut into the next scene's "
+            "window (capped by the audio actually left on the clip), with a "
+            "micro fade so cuts never click. 0.0 disables the bleed."
+        ),
+    )
+    impact_timestamps_sec: list[float] = Field(
+        default_factory=list,
+        description=(
+            "Impact FX: seconds — relative to this scene's CONTENT start "
+            "(black lead excluded) — where the assembly fires a brightness "
+            "flash (0.085 s) plus a 0.22 s micro-shake. Empty list keeps the "
+            "historical zero-overhead path."
+        ),
+    )
+    music_volume: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=2.0,
+        description=(
+            "Reactive score: per-scene music-bed gain override for this "
+            "scene's content window (acts that need a louder/softer bed). "
+            "None keeps the reel-wide bed gain (manifest style / CLI "
+            "override). Applied as a relative enable-window over the bed, so "
+            "scenes without an override are untouched."
+        ),
+    )
 
     @field_validator("damage_state", mode="before")
     @classmethod
@@ -474,6 +529,17 @@ class ProjectManifest(BaseModel):
             "(e.g. '03_audio/bgm.mp3'); None until ACE-Step renders it."
         ),
     )
+    music_start_sec: float = Field(
+        default=0.0,
+        ge=0.0,
+        description=(
+            "Reactive score: seconds of SILENCE at the head of the reel "
+            "before the music bed starts (the bed is delayed, faded in over "
+            "0.35 s and padded back to the full duration). 0.0 keeps the "
+            "historical bed-from-frame-zero behavior (old manifests load "
+            "unchanged)."
+        ),
+    )
     cta_comment_question: str = Field(
         description="Final question designed to drive comments."
     )
@@ -565,10 +631,11 @@ class ProjectManifest(BaseModel):
         default="none",
         description=(
             "Cinematic color-grade preset applied at assembly: 'none' (the "
-            "historical plain look), 'amber_epic' (warm golden epic) or "
-            "'cold_noir' (cool desaturated noir). Validated at assembly time, "
-            "not by the schema, so old manifests with arbitrary values keep "
-            "loading unchanged."
+            "historical plain look), 'amber_epic' (warm golden epic), "
+            "'cold_noir' (cool desaturated noir) or 'blockbuster_vfx' "
+            "(punchy VFX contrast + sharpening, zero grain/vignette). "
+            "Validated at assembly time, not by the schema, so old manifests "
+            "with arbitrary values keep loading unchanged."
         ),
     )
     subtitle_style: str = Field(

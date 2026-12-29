@@ -509,7 +509,9 @@ def test_render_end_frame_missing_keyframe_returns_none_quietly(
 
 
 def test_grade_preset_constants() -> None:
-    assert set(GRADE_PRESETS) == {"none", "amber_epic", "cold_noir"}
+    assert set(GRADE_PRESETS) == {
+        "none", "amber_epic", "cold_noir", "blockbuster_vfx"
+    }
     assert GRADE_PRESETS["none"] == ""
     assert GRADE_PRESETS["amber_epic"] == (
         "eq=contrast=1.06:saturation=1.12,"
@@ -520,6 +522,13 @@ def test_grade_preset_constants() -> None:
         "eq=contrast=1.04:saturation=0.72:brightness=0.02:gamma=1.08,"
         "colorbalance=rs=-0.04:gs=-0.01:bs=0.08:rm=-0.05:gm=-0.02:bm=0.07:"
         "rh=-0.03:gh=-0.01:bh=0.04"
+    )
+    # Blockbuster VFX: punchy contrast + gentle sharpening, ZERO grain and
+    # ZERO vignette (the Bloque 6 grade's noise/vignette painted over the
+    # generated VFX detail).
+    assert GRADE_PRESETS["blockbuster_vfx"] == (
+        "eq=contrast=1.07:saturation=1.12:gamma=1.02,"
+        "unsharp=5:5:0.45:5:5:0.0"
     )
     assert CINEMA_GRADE_FILTERS == (
         "eq=contrast=1.05:saturation=0.92,vignette=PI/5,noise=alls=2:allf=t+u"
@@ -574,8 +583,11 @@ def test_render_final_unknown_grade_preset_raises(
     _assemble_env(monkeypatch)
     with pytest.raises(ValueError) as excinfo:
         render_final(project_dir, grade_preset="bogus")
+    # The available list derives from GRADE_PRESETS, so it tracks the presets.
     assert str(excinfo.value) == (
-        "unknown grade_preset 'bogus' (available: amber_epic, cold_noir, none)"
+        "unknown grade_preset 'bogus' (available: "
+        + ", ".join(sorted(GRADE_PRESETS))
+        + ")"
     )
 
 

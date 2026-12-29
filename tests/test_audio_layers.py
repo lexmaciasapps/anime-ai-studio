@@ -51,7 +51,9 @@ def _plan_item(tmp_path: Path, *, foley: Path | None = None) -> assemble._SceneP
 def _graph_for_plan(tmp_path: Path, plan: list[assemble._ScenePlan]) -> str:
     _, graph, _ = assemble._build_graph(
         plan,
-        total=sum(item.eff_dur for item in plan),
+        # render_final counts every scene's black lead into the total, so the
+        # final L-cut mix pads to the same duration.
+        total=sum(item.eff_dur + item.black_lead_sec for item in plan),
         project_dir=tmp_path,
         music=None,
         settings=Settings(_env_file=None),
@@ -291,9 +293,10 @@ def test_native_av_graph_rides_clip_audio_stereo_at_unity(
     # report one and exercise the native-track branch.
     monkeypatch.setattr(assemble, "_has_audio_stream", lambda _p: True)
     graph = _graph_for_plan(tmp_path, [_native_plan_item(tmp_path)])
-    # The clip's OWN audio stream is the scene sound, kept in stereo.
+    # The clip's OWN audio stream is the scene sound, kept in stereo — the
+    # L-cut mix labels it [n0] (the concat joins VIDEO ONLY).
     assert "[0:a]aresample=" in graph
-    assert "channel_layouts=stereo[a0]" in graph
+    assert "channel_layouts=stereo[n0]" in graph
     # Unity gain — the native track is never attenuated.
     assert "volume=1.0," in graph
     # No duck stage touches a native track (it IS the lead).
@@ -307,8 +310,12 @@ def test_native_av_graph_rides_clip_audio_stereo_at_unity(
     assert "[ca]loudnorm=I=-14:TP=-1.5:LRA=11[mixout]" in graph
     assert "[msc]" not in graph
     assert "[msc_eq]" not in graph
-    assert "amix" not in graph
     assert "sine=frequency=55" not in graph
+    # The ONLY amix left is the L-cut scene sum on the shared timeline:
+    # normalize=0 keeps unity gains exact; no bed/duck mix rides in.
+    assert "concat=n=1:v=1:a=0[cv]" in graph
+    assert "[n0]amix=inputs=1:duration=longest:normalize=0" in graph
+    assert "amix=inputs=2" not in graph
 
 
 def test_native_av_black_lead_delays_and_pads_the_clip_audio(
@@ -317,9 +324,13 @@ def test_native_av_black_lead_delays_and_pads_the_clip_audio(
     monkeypatch.setattr(assemble, "_has_audio_stream", lambda _p: True)
     item = _native_plan_item(tmp_path, black_lead_sec=1.0)
     graph = _graph_for_plan(tmp_path, [item])
+    # The native audio is delayed to the scene's CONTENT start on the shared
+    # timeline (black lead excluded from the audio window).
     assert "adelay=1000:all=1" in graph
+    # The final L-cut mix pads back to the full reel duration — the apad now
+    # lives on the mix, not per scene.
     assert "apad=whole_dur=6.000" in graph
-    assert "channel_layouts=stereo[a0]" in graph
+    assert "channel_layouts=stereo[n0]" in graph
 
 
 def test_native_av_clip_without_audio_stream_substitutes_silence(
@@ -332,7 +343,10 @@ def test_native_av_clip_without_audio_stream_substitutes_silence(
         graph = _graph_for_plan(tmp_path, [_native_plan_item(tmp_path)])
     assert "anullsrc=r=48000:cl=stereo" in graph
     assert "atrim=duration=5.000" in graph
-    assert "channel_layouts=stereo[a0]" in graph
+    # The silent substitute rides the L-cut shared timeline like every native
+    # track: [n0] label, delayed to the content start.
+    assert "channel_layouts=stereo[n0]" in graph
+    assert "adelay=0:all=1" in graph
     # The silent scene still rides the clean-audio chain (no bed resolved).
     assert "[ca]loudnorm=I=-14:TP=-1.5:LRA=11[mixout]" in graph
 

@@ -467,8 +467,10 @@ def test_tiktok_frame_graph_scales_content_then_pads_without_crop(
         burn_subtitles=False,
     )
     assert "scale=1080:608" in graph
+    # Lanczos downscale (Kling-grade sharpness) inside the content box, then
+    # the inner pad — still fit-within, still no crop, still no distortion.
     assert (
-        "scale=1080:608:force_original_aspect_ratio=decrease,"
+        "scale=1080:608:force_original_aspect_ratio=decrease:flags=lanczos,"
         "pad=1080:608:(ow-iw)/2:(oh-ih)/2:black" in graph
     )
     assert "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black" in graph

@@ -158,8 +158,10 @@ GradePresetOpt = Annotated[
         "--grade",
         help=(
             "Cinematic color-grade preset stamped into the manifest: 'none' "
-            "(plain, default), 'amber_epic' (warm golden epic) or 'cold_noir' "
-            "(cool desaturated noir). Applied at assembly."
+            "(plain, default), 'amber_epic' (warm golden epic), 'cold_noir' "
+            "(cool desaturated noir) or 'blockbuster_vfx' (punchy VFX "
+            "contrast + sharpening, zero grain/vignette). Applied at "
+            "assembly."
         ),
     ),
 ]
@@ -2220,7 +2222,8 @@ def assemble(
             "--grade",
             help=(
                 "Cinematic color-grade preset for this assembly: 'none', "
-                "'amber_epic' or 'cold_noir'. Overrides manifest.grade_preset."
+                "'amber_epic', 'cold_noir' or 'blockbuster_vfx'. Overrides "
+                "manifest.grade_preset."
             ),
         ),
     ] = None,

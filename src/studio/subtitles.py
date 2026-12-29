@@ -168,7 +168,10 @@ def render_subtitles(
             start, end = content_start, content_end
             silent = False
             if item.native_av:
-                resolved = _resolve_native_audio(project_dir, scene, item.clip)
+                resolved = _resolve_native_audio(
+                    project_dir, scene, item.clip,
+                    item.trim_start_sec, item.eff_dur,
+                )
                 if resolved is not None:
                     wav, temporary = resolved
                     try:
@@ -233,7 +236,10 @@ def render_subtitles(
             # extraction on disk when present, otherwise the clip's audio
             # demuxed to a temp mono 16 kHz wav. Fully-silent blocks (or a
             # clip with no audio track at all) get no subtitles.
-            resolved = _resolve_native_audio(project_dir, scene, item.clip)
+            resolved = _resolve_native_audio(
+                project_dir, scene, item.clip,
+                item.trim_start_sec, item.eff_dur,
+            )
             if resolved is not None:
                 wav, temporary = resolved
                 try:
@@ -289,7 +295,11 @@ def _transcribe_words(model: WhisperModel, wav: Path, language: str) -> list[tup
 
 
 def _resolve_native_audio(
-    project_dir: Path, scene: Scene, clip: Path
+    project_dir: Path,
+    scene: Scene,
+    clip: Path,
+    trim_start_sec: float = 0.0,
+    eff_dur: float | None = None,
 ) -> tuple[Path, bool] | None:
     """Resolve the audio source for an h3_native scene block (S3).
 
@@ -300,33 +310,41 @@ def _resolve_native_audio(
     decodable audio track at all (fail-soft: the caller skips the block's
     subtitles instead of crashing). The temporary wav MUST be unlinked by
     the caller once transcribed.
+
+    Assembly trims: when the scene trims its clip head (``trim_start_sec``),
+    whisper must hear EXACTLY what the reel plays — the source (foley track
+    included, never skipped) is cut to ``-ss {trim_start_sec} -t {eff_dur}``
+    into a temporary wav, so the karaoke window aligns with the trimmed
+    audio instead of the dead head frames.
     """
+    source: Path = clip
     if scene.foley_path is not None:
         foley = project_dir / scene.foley_path
         if foley.is_file():
-            return foley, False
+            if trim_start_sec <= 0:
+                return foley, False
+            # A trimmed scene cuts the foley track too: whisper aligns with
+            # the audible window, not the dead head.
+            source = foley
     fd, name = tempfile.mkstemp(prefix="studio_native_audio_", suffix=".wav")
     os.close(fd)
     tmp = Path(name)
-    result = subprocess.run(
-        [
-            "ffmpeg",
-            "-y",
-            "-v",
-            "error",
-            "-i",
-            str(clip),
-            "-vn",
-            "-ac",
-            "1",
-            "-ar",
-            str(WHISPER_SAMPLE_RATE),
-            str(tmp),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    cmd = ["ffmpeg", "-y", "-v", "error"]
+    if trim_start_sec > 0:
+        cmd += ["-ss", f"{trim_start_sec:.3f}"]
+        if eff_dur is not None:
+            cmd += ["-t", f"{eff_dur:.3f}"]
+    cmd += [
+        "-i",
+        str(source),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        str(WHISPER_SAMPLE_RATE),
+        str(tmp),
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if result.returncode != 0 or not tmp.is_file():
         tmp.unlink(missing_ok=True)
         return None
