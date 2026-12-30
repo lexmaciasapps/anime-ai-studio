@@ -668,6 +668,119 @@ def test_pick_clip_candidate_errors(tmp_path: Path) -> None:
         comfy.pick_clip_candidate(project, 3, 1)
 
 
+def test_render_clips_clears_stale_upscale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A fresh clip invalidates the previous build's neural upscale: every
+    render path clears ``upscaled_clip_path`` before persisting (the same
+    rule ``pick_clip_candidate`` applies), so the assembly never rides an
+    upscale computed for an OLD clip."""
+    _wan_only(monkeypatch)
+    project = _keyframed_project(tmp_path, name="stale_up")
+    manifest = _load_manifest(project)
+    for scene in manifest.scenes:
+        scene.upscaled_clip_path = f"02_clips/scene_{scene.scene_id:02d}_hq.mp4"
+    comfy.persist_manifest(project, manifest)
+
+    client, _ = make_comfy_mock(view_content=b"mp4-bytes", save_node="92")
+    results = comfy.render_clips(
+        project, manifest, settings=make_settings(), client=client
+    )
+    assert all(row.status == "rendered" for row in results)
+    after = _load_manifest(project)
+    assert all(scene.upscaled_clip_path is None for scene in after.scenes)
+
+
+def test_best_of_n_partial_failure_keeps_candidates_and_pick_syncs_foley(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two audit rules in the Best-of-N flow:
+
+    1. A LATER take failing (take 2 of best-of-2) keeps the already-parked
+       candidates: candidate 1 is promoted, ONE result row per scene (no
+       duplicate failed row) and a UserWarning names the failed take.
+    2. ``pick_clip_candidate`` re-extracts the foley whenever the winner
+       carries one: an ``h3_native`` project, a candidate whose recorded
+       ``backend`` is MiniMax H3, or a scene that already has a WAV bed.
+    """
+    _wan_only(monkeypatch)
+    project = _keyframed_project(tmp_path, name="bon_partial")
+    manifest = _load_manifest(project)
+
+    calls = {"n": 0}
+
+    def flaky_take(project_dir, target, keyframe, settings, client, w, h, hq):
+        calls["n"] += 1
+        if calls["n"] % 2 == 0:  # every second take explodes
+            raise RuntimeError("take exploded")
+        clip_dir = project_dir / "02_clips"
+        clip_dir.mkdir(parents=True, exist_ok=True)
+        clip = clip_dir / f"scene_{target.scene_id:02d}.mp4"
+        clip.write_bytes(b"mp4-bytes")
+        return clip, 777
+
+    monkeypatch.setattr(comfy, "_render_one_clip", flaky_take)
+    client, _ = make_comfy_mock(view_content=b"mp4-bytes", save_node="92")
+    with pytest.warns(UserWarning, match="best-of-2 take 2 failed"):
+        results = comfy.render_clips(
+            project,
+            manifest,
+            settings=make_settings(),
+            client=client,
+            candidates=2,
+        )
+    # One row per scene, all rendered: the failed take 2 did NOT append a
+    # duplicate failed row (candidate 1 was promoted instead).
+    by_id = _results_by_id(results)
+    assert len(results) == 4
+    for scene_id in range(1, 5):
+        assert by_id[scene_id].status == "rendered"
+        assert (
+            "best-of-2, candidate 1 auto-promoted, 1 parked" in by_id[scene_id].detail
+        )
+    # The meta JSON records the winning backend for pick_clip_candidate.
+    meta = json.loads(
+        (project / "02_clips" / "candidates" / "scene_01_meta.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert meta["backend"] == "seed 777"
+    assert len(meta["candidates"]) == 1
+
+    # Foley sync on pick: a scene that already carries a WAV bed re-extracts.
+    foley_calls: list[tuple[int, Path]] = []
+    monkeypatch.setattr(
+        comfy,
+        "_extract_clip_foley",
+        lambda pd, sc, clip: foley_calls.append((sc.scene_id, clip)),
+    )
+    m = _load_manifest(project)
+    m.scenes[0].foley_path = "03_audio/scene_01_foley.wav"
+    comfy.persist_manifest(project, m)
+    comfy.pick_clip_candidate(project, 1, 1)
+    assert foley_calls == [(1, project / "02_clips" / "scene_01.mp4")]
+
+    # ... and so does a candidate whose recorded backend is MiniMax H3,
+    # even without an existing bed.
+    foley_calls.clear()
+    m = _load_manifest(project)
+    m.scenes[0].foley_path = None
+    comfy.persist_manifest(project, m)
+    meta_path = project / "02_clips" / "candidates" / "scene_01_meta.json"
+    meta_data = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta_data["backend"] = "seed 777 (minimax h3)"
+    meta_path.write_text(json.dumps(meta_data), encoding="utf-8")
+    comfy.pick_clip_candidate(project, 1, 1)
+    assert foley_calls == [(1, project / "02_clips" / "scene_01.mp4")]
+
+    # Negative control: plain Wan backend, no bed -> no re-extraction.
+    foley_calls.clear()
+    meta_data["backend"] = "seed 777"
+    meta_path.write_text(json.dumps(meta_data), encoding="utf-8")
+    comfy.pick_clip_candidate(project, 1, 1)
+    assert foley_calls == []
+
+
 def test_write_candidates_review_empty_state(tmp_path: Path) -> None:
     """No candidates on disk: the gallery still writes, with an empty-state
     message instead of crashing."""

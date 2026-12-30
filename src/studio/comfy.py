@@ -4455,10 +4455,12 @@ def pick_clip_candidate(project_dir: Path, scene_id: int, candidate: int) -> Pat
 
     Copies ``candidates/scene_XX_cand_0Y.mp4`` over ``02_clips/scene_XX.mp4``,
     restores the candidate's seed on the scene (from
-    ``candidates/scene_XX_meta.json``), re-extracts the H3 native foley for
-    ``dialogue_engine="h3_native"`` projects, clears ``upscaled_clip_path``
-    (the upscale was computed for the OLD clip — the new winner must be
-    upscaled again) and marks the scene rendered. Returns the promoted path.
+    ``candidates/scene_XX_meta.json``), re-extracts the native foley when the
+    winner carries one (an ``h3_native`` project, a candidate rendered through
+    H3 as recorded in the meta ``backend``, or a scene that already has a WAV
+    foley bed), clears ``upscaled_clip_path`` (the upscale was computed for
+    the OLD clip — the new winner must be upscaled again) and marks the scene
+    rendered. Returns the promoted path.
     """
     manifest = load_manifest(project_dir)
     scene = next((s for s in manifest.scenes if s.scene_id == scene_id), None)
@@ -4495,7 +4497,11 @@ def pick_clip_candidate(project_dir: Path, scene_id: int, candidate: int) -> Pat
     seed = entry.get("seed")
     if seed is not None:
         scene.seed = int(seed)
-    if manifest.dialogue_engine == "h3_native":
+    if (
+        manifest.dialogue_engine == "h3_native"
+        or "minimax h3" in str(meta.get("backend", ""))
+        or (scene.foley_path and scene.foley_path.endswith(".wav"))
+    ):
         _extract_clip_foley(project_dir, scene, dest)
     scene.upscaled_clip_path = None
     scene.clip_status = "rendered"
@@ -6183,6 +6189,7 @@ def render_clips(
                 return _sink[-1]
             target.clip_status = "rendered"
             target.clip_path = f"02_clips/{path.name}"
+            target.upscaled_clip_path = None
             persist_manifest(project_dir, manifest)
             _sink.append(
                 SceneRenderResult(
@@ -6229,6 +6236,7 @@ def render_clips(
                 _extract_clip_foley(project_dir, target, path)
                 target.clip_status = "rendered"
                 target.clip_path = f"02_clips/{path.name}"
+                target.upscaled_clip_path = None
                 persist_manifest(project_dir, manifest)
                 _sink.append(
                     SceneRenderResult(
@@ -6312,6 +6320,7 @@ def render_clips(
             _extract_clip_foley(project_dir, target, path)
             target.clip_status = "rendered"
             target.clip_path = f"02_clips/{path.name}"
+            target.upscaled_clip_path = None
             persist_manifest(project_dir, manifest)
             _sink.append(
                 SceneRenderResult(
@@ -6361,6 +6370,7 @@ def render_clips(
             return _sink[-1]
         target.clip_status = "rendered"
         target.clip_path = f"02_clips/{path.name}"
+        target.upscaled_clip_path = None
         persist_manifest(project_dir, manifest)
         _sink.append(
             SceneRenderResult(
@@ -6393,7 +6403,18 @@ def render_clips(
                 target.seed = _new_seed()  # fresh independent seed per take
                 res = _render_one_take(target)
                 if res.status != "rendered" or res.path is None:
-                    results.append(res)  # skip/failed surfaces as-is
+                    if not entries:
+                        results.append(res)  # first take failed: surface as-is
+                    else:
+                        # A later take failed but earlier takes parked fine:
+                        # keep the parked candidates (candidate 1 is promoted
+                        # below) instead of appending a duplicate failed row.
+                        warnings.warn(
+                            f"scene {target.scene_id}: best-of-{takes} take "
+                            f"{take} failed ({res.status}: "
+                            f"{res.detail or 'no detail'}) — keeping the "
+                            f"{len(entries)} parked candidate(s)"
+                        )
                     break
                 last_detail = res.detail or ""
                 src = project_dir / target.clip_path
@@ -6417,12 +6438,18 @@ def render_clips(
                 target.seed = first["seed"]
                 target.clip_status = "rendered"
                 target.clip_path = f"02_clips/{promoted.name}"
+                target.upscaled_clip_path = None
                 if "minimax h3" in last_detail:
                     _extract_clip_foley(project_dir, target, promoted)
                 meta_path = cand_dir / f"scene_{target.scene_id:02d}_meta.json"
                 meta_path.write_text(
                     json.dumps(
-                        {"scene_id": target.scene_id, "candidates": entries}, indent=2
+                        {
+                            "scene_id": target.scene_id,
+                            "candidates": entries,
+                            "backend": last_detail,
+                        },
+                        indent=2,
                     )
                     + "\n",
                     encoding="utf-8",

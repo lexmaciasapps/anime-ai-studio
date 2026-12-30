@@ -1536,7 +1536,10 @@ def render(
                 manifest.character_states,
                 settings=settings,
                 client=client,
-                force=force,
+                # Only the keyframe-producing stages re-derive states:
+                # --stage clips --force must NOT overwrite approved state
+                # portraits (the clips consume them as-is).
+                force=force if stage in ("all", "images") else False,
             )
             failures += _print_results(
                 "casting states", _result_rows(state_results, lambda r: r.name)
@@ -2816,7 +2819,7 @@ def build(
             )
         else:
             console.print("Neural clip upscale (RealESRGAN x2) ...")
-            if not _run_upscale_stage(project_dir, no_unload=no_unload):
+            if not _run_upscale_stage(project_dir, force=stage_all, no_unload=no_unload):
                 raise typer.Exit(code=1)
     # Foley source selection (--foley-source). 'auto' keeps the historical
     # behaviour: the MMAudio foley pass runs when its workflow is installed

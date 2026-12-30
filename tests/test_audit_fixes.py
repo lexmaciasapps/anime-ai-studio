@@ -887,3 +887,62 @@ def test_depth_step2_identity_prompt_two_portraits_pin_left_right() -> None:
     one = comfy._depth_step2_identity_prompt("a staged fight, 35mm", 1)
     assert "left fighter" not in one
     assert "duplicate" not in one
+
+
+# ---------------------------------------------------------------------------
+# 5. multi-state casting — --stage clips --force protects approved portraits
+# ---------------------------------------------------------------------------
+
+
+def test_render_cli_clips_stage_force_keeps_approved_state_portraits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``--stage clips --force`` re-renders clips but must NOT re-cast the
+    manifest's ``character_states``: the clips stage consumes the approved
+    state portraits as-is; only the keyframe-producing stages (all/images)
+    re-derive states (the cast command keeps its explicit --force)."""
+    project_dir = _write_project(
+        tmp_path,
+        _manifest_dict(
+            characters=["Levi Ackerman"],
+            character_profiles={"levi_ackerman": "pale slim man, black undercut"},
+            character_states={
+                "levi_battle_damaged": {
+                    "base": "levi_ackerman",
+                    "prompt": "heavy battle damage, torn cloak, blood streak on the jaw",
+                }
+            },
+        ),
+        name="states_clips_force",
+    )
+    (project_dir / "00_refs" / "levi_ackerman_real.png").write_bytes(_png_bytes())
+    (project_dir / "00_refs" / "levi_battle_damaged_real.png").write_bytes(
+        _png_bytes()
+    )
+    calls: list[tuple] = []
+    state_force: list[bool] = []
+
+    def fake_states(*args: Any, **kwargs: Any) -> list:
+        state_force.append(bool(kwargs.get("force", False)))
+        calls.append(("states",))
+        return []
+
+    _patch_render_mocks(monkeypatch, calls)
+    monkeypatch.setattr(comfy, "cast_character_states", fake_states)
+
+    result = CliRunner().invoke(
+        cli.app,
+        ["render", str(project_dir), "--stage", "clips", "--force"],
+    )
+    assert result.exit_code == 0, result.output
+    # clips stage: states are NEVER re-cast, even with --force.
+    assert state_force == [False]
+
+    # The images stage still re-derives states with --force (its keyframes
+    # consume the freshly derived portraits).
+    result = CliRunner().invoke(
+        cli.app,
+        ["render", str(project_dir), "--stage", "images", "--force"],
+    )
+    assert result.exit_code == 0, result.output
+    assert state_force == [False, True]

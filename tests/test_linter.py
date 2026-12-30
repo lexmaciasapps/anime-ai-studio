@@ -279,6 +279,49 @@ def test_shared_two_character_jacket_belongs_to_the_coat_wearing_castmate() -> N
     assert ("error", "profile_wardrobe_contradiction") not in lint_codes(data)
 
 
+def test_state_castmate_traits_resolve_through_the_base_profile() -> None:
+    """A scene referencing a ``character_states`` slug resolves it to the
+    base profile + state prompt: a castmate state that DECLARES the mane
+    owns it, so the bald subject's scene is not flagged — ``_profile_of``
+    alone saw an EMPTY profile for the state slug and false-flagged the
+    shared exchange."""
+    data = make_manifest(
+        characters=["Levi Ackerman", "Beast Titan"],
+        character_profiles={
+            "levi_ackerman": "bald shell-headed creature, no head hair",
+            "beast_titan": "muscular furred titan, gray eyes, massive frame",
+        },
+        character_states={
+            "beast_battle_damaged": {
+                "base": "beast_titan",
+                "prompt": "battle-damaged variant with a long gray mane",
+            }
+        },
+        target_duration_sec=19.0,
+        scenes=[
+            make_scene(
+                scene_id=1,
+                duration_sec=8.0,
+                character_refs=["levi_ackerman", "beast_battle_damaged"],
+            ),
+            make_scene(scene_id=2, duration_sec=4.0),
+            make_scene(scene_id=3, duration_sec=4.0),
+            make_scene(scene_id=4, duration_sec=3.0),
+        ],
+    )
+    data["scenes"][0]["image_prompt"] = (
+        "the two fighters clash — the battle-damaged titan's long gray mane "
+        "billows while the shell-headed creature stays bald"
+    )
+    assert ("error", "profile_hair_contradiction") not in lint_codes(data)
+
+    # Control: when NO cast member owns the trait, the flag still fires.
+    data["character_states"]["beast_battle_damaged"]["prompt"] = (
+        "battle-damaged variant, torn cloak, blood streak on the jaw"
+    )
+    assert ("error", "profile_hair_contradiction") in lint_codes(data)
+
+
 # ---------------------------------------------------------------------------
 # 3. I2V motion poisons
 # ---------------------------------------------------------------------------

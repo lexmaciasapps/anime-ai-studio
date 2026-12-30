@@ -257,6 +257,20 @@ def _profile_of(manifest: ProjectManifest, slug: str) -> str:
     return manifest.character_profiles.get(slug, "")
 
 
+def _effective_profile(manifest: ProjectManifest, slug: str) -> str:
+    """Profile text a scene reference actually resolves to.
+
+    A ``character_states`` slug has no profile of its own: it inherits the
+    base character's profile and its ``prompt`` is the ONLY declared change,
+    so the effective profile is the base profile plus the state prompt.
+    Plain slugs resolve to their own profile (empty when unknown).
+    """
+    state = manifest.character_states.get(slug)
+    if state is None:
+        return _profile_of(manifest, slug)
+    return f"{_profile_of(manifest, state.base)} {state.prompt}".strip()
+
+
 def _scene_texts(scene: Scene) -> list[str]:
     """Every prompt surface of a scene that can carry a hallucinated token."""
     return [
@@ -358,8 +372,12 @@ def _lint_profile_contradictions(manifest: ProjectManifest) -> list[LintIssue]:
     """
     issues: list[LintIssue] = []
     for scene in manifest.scenes:
+        # Effective profiles: a state slug resolves to base profile + state
+        # prompt, so castmates' state-declared traits (the mane, the jacket)
+        # are recognized by the ownership guards below.
         lowered_by_slug = {
-            slug: _profile_of(manifest, slug).lower() for slug in scene.character_refs
+            slug: _effective_profile(manifest, slug).lower()
+            for slug in scene.character_refs
         }
         for slug in scene.character_refs:
             state = manifest.character_states.get(slug)
