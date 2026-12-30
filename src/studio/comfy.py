@@ -66,6 +66,10 @@ MINIMAX_H3_WORKFLOW = "minimax_h3_fl2va_api.json"
 #: stereo audio track: multi-character scenes animate the cast portraits
 #: directly, no keyframe and no Qwen Edit face-fusion in between).
 MINIMAX_H3_REF2VA_WORKFLOW = "minimax_h3_ref2va_api.json"
+#: MiniMax H3 Continuum EZ workflow (ComfyUI-H3-Continuum-EZ custom node):
+#: ONE long continuous reel rendered from a timeline_json (schema 1) — the
+#: whole episode rides a single queued run instead of per-scene clips.
+CONTINUUM_WORKFLOW = "minimax_h3_continuum_api.json"
 #: FASE B pre-vis: OPTIONAL depth-control workflow that consumes the NumPy
 #: Z-buffer depth maps (00_previs/scene_XX_depth.png) as a ControlNet-style
 #: spatial condition. NEVER mandatory: when the JSON is not installed the
@@ -120,6 +124,35 @@ H3_MAX_CLIP_SEC = 15.0
 #: anchor plate. Both Ref2VA patchers, ``render_h3_script`` and
 #: ``_ref2va_scene_refs`` honor this cap.
 REF2VA_MAX_REFS = 9
+
+#: Continuum model presets: the ONLY difference between the two presets is
+#: ``unet_name`` plus the BlockSparseAttention selection — fasth3 rides VSA
+#: (keep 10%), prism rides Sol-Attn (tau 1.3, dense blocks "0,1"); every
+#: other node (sigma shift, attention backend, VAEs, text encoder) is the
+#: same file on both routes.
+CONTINUUM_MODELS: dict[str, str] = {
+    "fasth3": "fasth3_omniref_8step_pruned_int8_convrot.safetensors",
+    "prism": "PRISM_DMAD_PDMD_int8.safetensors",
+}
+
+#: Continuum reference registry: the timeline node pins EXACTLY nine
+#: reference slots (the node's own hard cap, independent of Ref2VA's).
+CONTINUUM_MAX_REFS = 9
+
+#: Continuum hard limits validated by the node's plan.py (mirrored here so
+#: the reel fails before any upload or GPU work): 1-16 shots, 2..600 s per
+#: shot, 3600 s total, 7.5 s auto-split chunks, 0.3 MP studio resolution.
+CONTINUUM_MAX_SHOTS = 16
+CONTINUUM_MIN_SHOT_SECONDS = 2.0
+CONTINUUM_MAX_SHOT_SECONDS = 600.0
+CONTINUUM_MAX_TIMELINE_SECONDS = 3600.0
+CONTINUUM_CHUNK_SECONDS = 7.5
+CONTINUUM_MEGAPIXELS = 0.3
+CONTINUUM_FPS = 24
+
+#: Client-side deadline for the ONE continuum run: a chunked long reel is
+#: the longest job in the pipeline, so the default 900 s wait is too tight.
+CONTINUUM_RENDER_TIMEOUT = 7200.0
 
 #: Bloque 7: Wan VACE v2v clip sizes. 9:16 stays 544x960 (fast) / 720x1280
 #: (HQ); 16:9 transposes the pair (960x544 / 1280x720).
@@ -402,6 +435,12 @@ def minimax_h3_workflow_path() -> Path | None:
 def minimax_h3_ref2va_workflow_path() -> Path | None:
     """Path to the MiniMax H3 Ref2VA workflow JSON, or None when not installed."""
     path = _workflow_dir() / MINIMAX_H3_REF2VA_WORKFLOW
+    return path if path.is_file() else None
+
+
+def continuum_workflow_path() -> Path | None:
+    """Path to the MiniMax H3 Continuum EZ workflow JSON, or None when not installed."""
+    path = _workflow_dir() / CONTINUUM_WORKFLOW
     return path if path.is_file() else None
 
 
@@ -6028,6 +6067,675 @@ def render_h3_script(
     finally:
         if owns_client:
             client.close()
+
+
+# ---------------------------------------------------------------------------
+# MiniMax H3 Continuum EZ — one long continuous reel (timeline_json schema 1)
+# ---------------------------------------------------------------------------
+
+#: Matches both ``<Picture N>`` (angle-bracketed, what the Director writes)
+#: and bare ``Picture N`` in a prompt, so either form can be rewritten to
+#: the timeline ``@R<slot>`` token space. ``Pictures``/``picture book`` style
+#: words never match (the regex demands whitespace + digits).
+_CONTINUUM_PICTURE_RE = re.compile(r"<?Picture\s+(\d+)>?", re.IGNORECASE)
+
+
+def _continuum_rewrite_pictures(text: str, slot_map: dict[int, int]) -> str:
+    """Rewrite ``<Picture N>`` tokens to the timeline ``@R<slot>`` tokens.
+
+    ``slot_map`` maps the 1-based reference position (Ref2VA upload order:
+    cast portraits, then body sheets, then the environment plate) to the
+    allocated timeline reference slot (1..9). The node recompiles every
+    ``@R<slot>`` per shot into the shot-local ``<Picture K>`` the model
+    reads; positions without an allocated slot stay verbatim.
+    """
+
+    def repl(match: re.Match[str]) -> str:
+        slot = slot_map.get(int(match.group(1)))
+        return f"@R{slot}" if slot is not None else match.group(0)
+
+    return _CONTINUUM_PICTURE_RE.sub(repl, text)
+
+
+def _continuum_body_clause(slots: list[int]) -> str:
+    """The headless body-sheet clause in ``@R`` space (1 or many sheets)."""
+    refs_text = (
+        f"@R{slots[0]}"
+        if len(slots) == 1
+        else " and ".join(f"@R{slot}" for slot in slots)
+    )
+    if len(slots) == 1:
+        return (
+            f"The reference {refs_text} is a HEADLESS full-body costume "
+            "sheet: copy its wardrobe, materials and silhouette exactly; "
+            "never use the sheet's head or face."
+        )
+    return (
+        f"The references {refs_text} are HEADLESS full-body costume sheets: "
+        "copy their wardrobe, materials and silhouettes exactly; never use "
+        "the sheets' heads or faces."
+    )
+
+
+def _continuum_env_clause(slot: int) -> str:
+    """The environment anchor-plate clause in ``@R`` space."""
+    return (
+        f"Match the exact location, sky, lighting, ground and color palette "
+        f"from @R{slot} (empty environment anchor plate)."
+    )
+
+
+def _continuum_scene_refs(
+    project_dir: Path, scene: Scene
+) -> tuple[list[Path], list[tuple[str, Path]], Path | None, Path | None]:
+    """One scene's continuum references: (portraits, body sheets, env, end image).
+
+    Portraits are the cast live-action portraits ONLY — ``00_refs/<slug>_real.*``
+    with NO anime fallback (the continuum reel casts the whole episode from
+    the live-action portraits): a scene whose ``character_refs`` include a
+    slug without a portrait on disk is a hard error naming the slug. Body
+    sheets and the environment plate are optional (skipped when absent); the
+    end image rides only when ``scene.end_image_path`` exists on disk
+    (:func:`_resolve_end_image`).
+    """
+    refs_dir = project_dir / "00_refs"
+    portraits: list[Path] = []
+    missing: list[str] = []
+    for slug in scene.character_refs:
+        found = None
+        for suffix in (".png", ".jpg"):
+            candidate = refs_dir / f"{slug}_real{suffix}"
+            if candidate.is_file():
+                found = candidate
+                break
+        if found is None:
+            missing.append(slug)
+        else:
+            portraits.append(found)
+    if missing:
+        raise ValueError(
+            f"scene {scene.scene_id} is missing the cast portrait(s) for "
+            f"{', '.join(missing)} — studio continuum casts from "
+            "00_refs/<slug>_real.* only (run `studio cast` first)"
+        )
+    body_sheets = _ref2va_body_sheets(project_dir, list(scene.character_refs))
+    env_plate = _find_environment_image(project_dir, scene.location_id)
+    return portraits, body_sheets, env_plate, _resolve_end_image(project_dir, scene)
+
+
+def _continuum_shot_prompt(
+    scene: Scene,
+    ref_slugs: list[str],
+    character_profiles: dict[str, str] | None,
+    *,
+    slot_map: dict[int, int],
+    portrait_slots: list[int],
+    body_slots: list[int],
+    env_slot: int | None,
+    dialogue_engine: str,
+    language: str,
+) -> str:
+    """One continuum shot's prompt, in the timeline ``@R<slot>`` space.
+
+    Mirrors :func:`_ref2va_clip_prompt`'s contract, but every reference
+    token is the shot-agnostic ``@R<slot>`` (the node recompiles it per
+    shot into the shot-local ``<Picture K>``):
+
+    - a filled ``scene.h3_script`` rides through VERBATIM except the
+      ``<Picture N>`` -> ``@R<slot>`` rewrite and the mechanical @R-space
+      additions (body-sheet clause, environment-plate clause, continuity
+      damage, screen-direction axis) for slots the script does not mention;
+    - otherwise ``image_prompt`` + ``motion_prompt`` are combined, the
+      ``Picture N`` tokens and the relative-scale line are rewritten, and
+      the same mechanical clauses are appended;
+    - ``dialogue_engine="h3_native"`` wraps the visual in the official
+      H3-Context-IR shape (:func:`format_h3_official_prompt` with the
+      validated vocal syntax inside); ``tts`` scenes get the ``Audio:``
+      clause with its anti-dialogue/anti-music guard (continuum carries NO
+      node-native dialogue array — dialogue travels only through the prompt).
+    """
+    script = (scene.h3_script or "").strip()
+    if script:
+        text = _continuum_rewrite_pictures(script, slot_map)
+        additions: list[str] = []
+        unmentioned_bodies = [s for s in body_slots if f"@R{s}" not in text]
+        if unmentioned_bodies:
+            additions.append(_continuum_body_clause(unmentioned_bodies))
+        if env_slot is not None and f"@R{env_slot}" not in text:
+            additions.append(_continuum_env_clause(env_slot))
+        damage = scene.damage_for_refs(ref_slugs).strip()
+        if damage:
+            additions.append(f"Continuity damage state: {damage.rstrip('.')}.")
+        if scene.screen_direction:
+            additions.append(
+                f"Screen direction axis: {scene.screen_direction.replace('_', ' ')}."
+            )
+        if additions:
+            text = f"{text}\n\n{' '.join(additions)}"
+        return text
+
+    image = (scene.image_prompt or "").strip()
+    motion = (scene.motion_prompt or "").strip()
+    if image and motion and image != motion:
+        visual = f"{image} {motion}"
+    else:
+        visual = image or motion
+    if not visual:
+        raise ValueError(
+            f"scene {scene.scene_id} has neither motion_prompt nor image_prompt "
+            "— the continuum reel needs a visual direction to animate"
+        )
+    visual = _continuum_rewrite_pictures(visual, slot_map)
+    scale_note = _ref2va_scale_note(ref_slugs, character_profiles)
+    if scale_note and "human-scale" not in visual.lower():
+        # The scale note speaks in 1-based cast positions: rewrite those to
+        # the allocated slots before appending (no double append when the
+        # visual already states the human scale).
+        visual = f"{visual} {_continuum_rewrite_pictures(scale_note, slot_map)}"
+    unmentioned_bodies = [s for s in body_slots if f"@R{s}" not in visual]
+    if unmentioned_bodies:
+        visual = f"{visual} {_continuum_body_clause(unmentioned_bodies)}"
+    damage = scene.damage_for_refs(ref_slugs).strip()
+    if damage:
+        visual = f"{visual} Continuity damage state: {damage.rstrip('.')}."
+    if scene.screen_direction:
+        visual = (
+            f"{visual} Screen direction axis: "
+            f"{scene.screen_direction.replace('_', ' ')}."
+        )
+    if env_slot is not None and f"@R{env_slot}" not in visual:
+        visual = f"{visual} {_continuum_env_clause(env_slot)}"
+    if dialogue_engine == "h3_native":
+        return format_h3_official_prompt(
+            _h3_native_description(scene, visual, language=language),
+            _h3_native_soundscape(scene),
+        )
+    if "audio:" in visual.lower():
+        return visual
+    if not visual.endswith("."):
+        visual += "."
+    sfx = (scene.sfx_cue or "").strip()
+    if sfx:
+        return (
+            f"{visual} Audio: {sfx.rstrip('.')},"
+            " diegetic foley and ambient sound effects only,"
+            " no spoken dialogue, no whispers, no voice, no vocalizations, "
+            "no background music."
+        )
+    return (
+        f"{visual} Audio: subtle realistic ambient sound effects only,"
+        " no spoken dialogue, no whispers, no voice, no vocalizations, "
+        "no background music."
+    )
+
+
+def build_continuum_timeline_json(
+    project_dir: Path,
+    manifest: ProjectManifest,
+    uploaded_refs: dict[str, str],
+    *,
+    model_key: str = "fasth3",
+) -> dict[str, Any]:
+    """Build the schema-1 ``timeline_json`` for the project's continuum reel.
+
+    Self-contained: every per-scene reference is resolved from disk again
+    (:func:`_continuum_scene_refs`), so the builder is testable without any
+    upload; ``uploaded_refs`` is just the local-path -> server-name registry
+    the renderer filled. Slot allocation is three-phase first-come-first-
+    served ACROSS scenes: every cast portrait first (deduplicated by file,
+    more than :data:`CONTINUUM_MAX_REFS` unique portraits is an error), then
+    the headless body sheets, then the environment plates — optional assets
+    are skipped when the nine-slot budget runs out. End images ride as
+    per-shot ``last_image`` assets (never reference slots).
+
+    Timeline contract (verified against the node's plan.py, schema 1):
+    shots ``scene-XX`` with the scene's clamped duration (2..600 s),
+    ``continue`` when ``chain_last_frame`` or ``continue_from_scene`` points
+    at the previous scene (the first shot is always ``cut``), ``refs`` the
+    shot's allocated slots, ``resolution.source="studio"`` at
+    :data:`CONTINUUM_MEGAPIXELS` MP and the manifest aspect, ``output_mode``
+    ``"Long video"``, automatic 7.5 s chunking. The node's hard limits
+    (1-16 shots, 3600 s total, same frame math) are pre-checked here so the
+    reel fails before any upload or GPU work.
+    """
+    if model_key not in CONTINUUM_MODELS:
+        raise ValueError(
+            f"unknown continuum model {model_key!r} — choose from "
+            f"{', '.join(sorted(CONTINUUM_MODELS))}"
+        )
+    scenes = manifest.scenes
+    if not scenes:
+        raise ValueError("the manifest has no scenes — nothing to render")
+    if len(scenes) > CONTINUUM_MAX_SHOTS:
+        raise ValueError(
+            f"the continuum timeline supports {CONTINUUM_MAX_SHOTS} shots, "
+            f"the manifest has {len(scenes)}"
+        )
+
+    # Resolve every scene's references first: a missing cast portrait is a
+    # hard error here, before any upload or GPU work.
+    resolved = [_continuum_scene_refs(project_dir, scene) for scene in scenes]
+
+    # Phase 1 — cast portraits: the hard budget, slots 1..N in first-seen
+    # order across scenes (one asset per unique portrait FILE).
+    unique_portraits: dict[str, tuple[Path, str]] = {}
+    for scene, refs in zip(scenes, resolved):
+        for slug, path in zip(scene.character_refs, refs[0]):
+            unique_portraits.setdefault(str(path), (path, slug))
+    if len(unique_portraits) > CONTINUUM_MAX_REFS:
+        raise ValueError(
+            f"the continuum reference registry holds {CONTINUUM_MAX_REFS} "
+            f"slots; the manifest cast needs {len(unique_portraits)} unique "
+            "portraits"
+        )
+    path_slot: dict[str, int] = {}
+    slot_meta: dict[int, dict[str, str]] = {}
+    for path, slug in unique_portraits.values():
+        slot = len(path_slot) + 1
+        path_slot[str(path)] = slot
+        slot_meta[slot] = {
+            "id_base": f"char_{slugify_name(slug)}",
+            "path": str(path),
+            "label": slug,
+        }
+    scene_portrait_slots = [
+        [path_slot[str(path)] for path in refs[0]] for refs in resolved
+    ]
+
+    # Phase 2 — headless body sheets, then phase 3 — environment plates:
+    # optional, allocated only while the nine-slot budget lasts.
+    scene_body_slots: list[list[int]] = []
+    for refs in resolved:
+        slots: list[int] = []
+        for slug, path in refs[1]:
+            key = str(path)
+            slot = path_slot.get(key)
+            if slot is None:
+                if len(path_slot) >= CONTINUUM_MAX_REFS:
+                    break
+                slot = len(path_slot) + 1
+                path_slot[key] = slot
+                slot_meta[slot] = {
+                    "id_base": f"body_{slugify_name(slug)}",
+                    "path": key,
+                    "label": slug,
+                }
+            slots.append(slot)
+        scene_body_slots.append(slots)
+    scene_env_slots: list[int | None] = []
+    for scene, refs in zip(scenes, resolved):
+        env_plate = refs[2]
+        slot: int | None = None
+        if env_plate is not None:
+            key = str(env_plate)
+            existing = path_slot.get(key)
+            if existing is not None:
+                slot = existing
+            elif len(path_slot) < CONTINUUM_MAX_REFS:
+                slot = len(path_slot) + 1
+                path_slot[key] = slot
+                location = scene.location_id or env_plate.stem.removeprefix("env_")
+                slot_meta[slot] = {
+                    "id_base": f"env_{slugify_name(location)}",
+                    "path": key,
+                    "label": location,
+                }
+        scene_env_slots.append(slot)
+
+    # Asset registry: one image asset per unique reference file, in slot
+    # order; the nine registry slots map slot -> asset id (plan.py: one
+    # image cannot occupy two slots, and every selected slot must hold one).
+    assets: list[dict[str, Any]] = []
+    reference_slots: list[str | None] = [None] * CONTINUUM_MAX_REFS
+    used_ids: set[str] = set()
+
+    def _asset_name(path_key: str) -> str:
+        name = uploaded_refs.get(path_key)
+        if name is None:
+            raise ValueError(f"reference {path_key} was not uploaded to ComfyUI")
+        return name
+
+    def _unique_asset_id(base: str) -> str:
+        candidate = base
+        suffix = 2
+        while candidate in used_ids:
+            candidate = f"{base}-{suffix}"
+            suffix += 1
+        used_ids.add(candidate)
+        return candidate
+
+    for slot in sorted(slot_meta):
+        meta = slot_meta[slot]
+        assets.append(
+            {
+                "id": _unique_asset_id(meta["id_base"]),
+                "kind": "image",
+                "file": {
+                    "name": _asset_name(meta["path"]),
+                    "subfolder": "",
+                    "type": "input",
+                },
+                "label": meta["label"],
+            }
+        )
+        reference_slots[slot - 1] = assets[-1]["id"]
+
+    # End images: per-shot last_image assets (only when the file exists AND
+    # the renderer uploaded it); they never consume a reference slot.
+    scene_end_ids: list[str | None] = []
+    for scene, refs in zip(scenes, resolved):
+        end_image = refs[3]
+        end_id: str | None = None
+        if end_image is not None:
+            name = uploaded_refs.get(str(end_image))
+            if name is not None:
+                end_id = _unique_asset_id(f"end_{scene.scene_id:02d}")
+                assets.append(
+                    {
+                        "id": end_id,
+                        "kind": "image",
+                        "file": {"name": name, "subfolder": "", "type": "input"},
+                        "label": f"scene {scene.scene_id} end frame",
+                    }
+                )
+        scene_end_ids.append(end_id)
+
+    shots: list[dict[str, Any]] = []
+    for index, (scene, refs) in enumerate(zip(scenes, resolved)):
+        ref_slugs = list(scene.character_refs)
+        portrait_slots = scene_portrait_slots[index]
+        body_slots = scene_body_slots[index]
+        env_slot = scene_env_slots[index]
+
+        # 1-based reference position (Ref2VA upload order) -> allocated slot.
+        slot_map: dict[int, int] = {
+            position: slot
+            for position, slot in enumerate(portrait_slots, start=1)
+        }
+        for offset, slot in enumerate(body_slots):
+            slot_map[len(ref_slugs) + offset + 1] = slot
+        if env_slot is not None:
+            slot_map[len(ref_slugs) + len(body_slots) + 1] = env_slot
+
+        prompt = _continuum_shot_prompt(
+            scene,
+            ref_slugs,
+            manifest.character_profiles,
+            slot_map=slot_map,
+            portrait_slots=portrait_slots,
+            body_slots=body_slots,
+            env_slot=env_slot,
+            dialogue_engine=manifest.dialogue_engine,
+            language=manifest.language,
+        )
+
+        continue_next = scene.chain_last_frame or (
+            scene.continue_from_scene is not None
+            and scene.continue_from_scene == scene.scene_id - 1
+        )
+        transition = "continue" if continue_next else "cut"
+        if index == 0:
+            transition = "cut"
+        seconds = min(
+            CONTINUUM_MAX_SHOT_SECONDS,
+            max(CONTINUUM_MIN_SHOT_SECONDS, float(scene.duration_sec)),
+        )
+        scene_refs = sorted(
+            [*portrait_slots, *body_slots, *([env_slot] if env_slot else [])]
+        )
+        shot: dict[str, Any] = {
+            "id": f"scene-{scene.scene_id:02d}",
+            "label": f"Scene {scene.scene_id}",
+            "seconds": seconds,
+            "transition": transition,
+            "prompt": prompt,
+            "prompt_mode": "append",
+            "refs": scene_refs if scene_refs else None,
+            "first_image": None,
+        }
+        if scene_end_ids[index] is not None:
+            shot["last_image"] = scene_end_ids[index]
+        shots.append(shot)
+
+    # Pre-check the node's hard limits with the SAME frame math
+    # (plan.shot_geometry at 24 fps) so an over-long reel fails here —
+    # before any upload or GPU work — instead of inside the ComfyUI run.
+    total_frames = 0
+    for index, shot in enumerate(shots):
+        requested = round(float(shot["seconds"]) * CONTINUUM_FPS)
+        if index == 0 or shot["transition"] == "cut":
+            total_frames += requested + (5 - requested) % 17
+        else:
+            total_frames += max(17, ((requested + 8) // 17) * 17)
+    if total_frames / CONTINUUM_FPS > CONTINUUM_MAX_TIMELINE_SECONDS:
+        raise ValueError(
+            f"the continuum timeline would render "
+            f"{total_frames / CONTINUUM_FPS:.1f}s — the node's limit is "
+            f"{CONTINUUM_MAX_TIMELINE_SECONDS:.0f}s"
+        )
+
+    return {
+        "schema": 1,
+        "assets": assets,
+        "reference_slots": reference_slots,
+        "global_refs": [],
+        "first_image": None,
+        "global_prompt": "",
+        "shots": shots,
+        "audio": [],
+        "chunking": {"enabled": True, "seconds": CONTINUUM_CHUNK_SECONDS},
+        "resolution": {
+            "source": "studio",
+            "aspect": manifest.aspect_ratio,
+            "megapixels": CONTINUUM_MEGAPIXELS,
+        },
+        "output_mode": "Long video",
+        "prompt_source": "studio",
+    }
+
+
+def patch_continuum_workflow(
+    workflow: dict[str, Any],
+    *,
+    model: str,
+    seed: int,
+    timeline: dict[str, Any],
+) -> dict[str, Any]:
+    """Patch the Continuum EZ workflow for one ``model``/``seed``/``timeline``.
+
+    The JSON ships with the fasth3 defaults; this patcher rewrites exactly
+    three things (deepcopy-only, structural ``class_type`` discovery — the
+    node ids never matter):
+
+    - ``UNETLoader.unet_name`` <- :data:`CONTINUUM_MODELS`[``model``];
+    - ``H3ContinuumEZEngine.seed`` <- ``seed``;
+    - ``H3ContinuumEZTimeline.timeline_json`` <- the serialized timeline.
+
+    The attention selection follows the model: fasth3 rides ``vsa``
+    (``selection.keep_percent`` 10, full range, no dense blocks), prism
+    rides ``sol-attn`` (``selection.tau`` 1.3, start 0.1, dense blocks
+    "0,1"). Switching selection REMOVES the other option's dot-keys, so the
+    API-format prompt never carries stale option parameters. The Engine's
+    width/height/aspect widgets stay untouched: the timeline pins
+    ``resolution.source="studio"``, which the engine overrides at runtime.
+    """
+    if model not in CONTINUUM_MODELS:
+        raise ValueError(
+            f"unknown continuum model {model!r} — choose from "
+            f"{', '.join(sorted(CONTINUUM_MODELS))}"
+        )
+    patched = copy.deepcopy(workflow)
+    unet_id = _require_single(patched, "UNETLoader")
+    patched[unet_id]["inputs"]["unet_name"] = CONTINUUM_MODELS[model]
+    engine_id = _require_single(patched, "H3ContinuumEZEngine")
+    patched[engine_id]["inputs"]["seed"] = seed
+    timeline_id = _require_single(patched, "H3ContinuumEZTimeline")
+    patched[timeline_id]["inputs"]["timeline_json"] = json.dumps(
+        timeline, ensure_ascii=False
+    )
+    bsa_id = _require_single(patched, "BlockSparseAttention")
+    bsa_inputs = patched[bsa_id]["inputs"]
+    if model == "prism":
+        bsa_inputs["selection"] = "sol-attn"
+        bsa_inputs["selection.tau"] = 1.3
+        bsa_inputs["start_percent"] = 0.1
+        bsa_inputs["end_percent"] = 1.0
+        bsa_inputs["dense_blocks"] = "0,1"
+        bsa_inputs.pop("selection.keep_percent", None)
+    else:
+        bsa_inputs["selection"] = "vsa"
+        bsa_inputs["selection.keep_percent"] = 10.0
+        bsa_inputs["start_percent"] = 0.0
+        bsa_inputs["end_percent"] = 1.0
+        bsa_inputs["dense_blocks"] = ""
+        bsa_inputs.pop("selection.tau", None)
+    return patched
+
+
+def _unwrap_continuum_ui(value: Any) -> Any:
+    """Unwrap the one-element list ComfyUI wraps every UI value in."""
+    if isinstance(value, list) and len(value) == 1:
+        return value[0]
+    return value
+
+
+def _write_continuum_report(
+    entry: dict[str, Any], workflow: dict[str, Any], dest_dir: Path
+) -> None:
+    """Best-effort ``continuum_report.txt`` from the run's /history entry.
+
+    The Timeline node's UI carries the compiled per-shot prompts, the shot
+    geometry and the assistant warnings; the Engine node's UI carries the
+    final video preview info. The Engine's ``report`` string itself never
+    reaches /history, so a missing UI payload skips the report silently —
+    the reel is the deliverable, the report is a bonus.
+    """
+    outputs = entry.get("outputs")
+    if not isinstance(outputs, dict):
+        return
+    timeline_ids = find_nodes_by_class(workflow, "H3ContinuumEZTimeline")
+    engine_ids = find_nodes_by_class(workflow, "H3ContinuumEZEngine")
+    timeline_ui = (outputs.get(timeline_ids[0]) if timeline_ids else None) or {}
+    engine_ui = (outputs.get(engine_ids[0]) if engine_ids else None) or {}
+    if not isinstance(timeline_ui, dict) or not timeline_ui:
+        return
+    lines: list[str] = ["H3 Continuum EZ run report", "=" * 28, ""]
+    prompts = _unwrap_continuum_ui(timeline_ui.get("h3ez_prompts"))
+    geometry = _unwrap_continuum_ui(timeline_ui.get("h3ez_geometry"))
+    warnings = _unwrap_continuum_ui(timeline_ui.get("h3ez_assist_warnings"))
+    if isinstance(prompts, list):
+        for index, row in enumerate(prompts, start=1):
+            if not isinstance(row, dict):
+                continue
+            lines.append(f"--- shot {row.get('id', index)} ---")
+            lines.append(str(row.get("prompt", "")))
+            lines.append("")
+    if isinstance(geometry, list):
+        lines.append("Geometry:")
+        for row in geometry:
+            if isinstance(row, dict):
+                lines.append(
+                    f"  {row.get('id', '?')}: {row.get('frames', '?')} frames"
+                    f" ({float(row.get('seconds', 0.0)):.3f}s)"
+                )
+        lines.append("")
+    if warnings:
+        lines.append(f"Assistant warnings: {warnings}")
+        lines.append("")
+    video = _unwrap_continuum_ui(engine_ui.get("h3ez_video"))
+    if isinstance(video, dict) and video.get("filename"):
+        subfolder = str(video.get("subfolder", ""))
+        prefix = f"{subfolder}/" if subfolder else ""
+        lines.append(f"Video: {prefix}{video['filename']}")
+    (dest_dir / "continuum_report.txt").write_text(
+        "\n".join(lines) + "\n", encoding="utf-8"
+    )
+
+
+def render_continuum_reel(
+    project_dir: Path,
+    manifest: ProjectManifest,
+    settings: Settings,
+    client: httpx.Client,
+    *,
+    model: str = "fasth3",
+    seed: int | None = None,
+    out_path: Path | None = None,
+) -> Path:
+    """Render ONE long continuous reel for the project via the continuum node.
+
+    The whole manifest becomes a single timeline: every scene is one shot,
+    cast portraits/body sheets/environment plates share the nine-slot
+    reference registry, and the H3 Continuum EZ engine renders the episode
+    as one long streaming video with native stereo audio. Returns the path
+    of the downloaded mp4 (``05_output/continuum.mp4`` unless ``out_path``).
+
+    The caller owns the VRAM handshake and the client lifecycle (see the
+    ``studio continuum`` CLI command). A missing cast portrait is a hard
+    error; end images upload as-is (frame content, never aspect-cropped);
+    a best-effort ``continuum_report.txt`` lands next to the reel when the
+    history entry carries the node UI payloads.
+    """
+    if model not in CONTINUUM_MODELS:
+        raise ValueError(
+            f"unknown continuum model {model!r} — choose from "
+            f"{', '.join(sorted(CONTINUUM_MODELS))}"
+        )
+    if continuum_workflow_path() is None:
+        raise RuntimeError(f"workflows/{CONTINUUM_WORKFLOW} is not installed")
+    base_url = settings.comfyui_url
+    resolved_seed = _new_seed() if seed is None else seed
+    landscape = manifest.aspect_ratio == "16:9"
+
+    # Resolve + upload every reference once (the three-phase slot budget is
+    # claimed by the builder, which re-resolves the same paths); the
+    # registry maps local path -> server upload name.
+    with TemporaryDirectory(prefix="studio_continuum_") as tmp_dir:
+        upload_targets: dict[str, Path] = {}
+        for scene in manifest.scenes:
+            portraits, body_sheets, env_plate, end_image = _continuum_scene_refs(
+                project_dir, scene
+            )
+            optional = [path for _, path in body_sheets]
+            if env_plate is not None:
+                optional.append(env_plate)
+            for path in [*portraits, *optional]:
+                key = str(path)
+                if key not in upload_targets:
+                    upload_targets[key] = _normalize_ref_aspect(
+                        path, landscape=landscape, dest_dir=Path(tmp_dir)
+                    )
+            if end_image is not None:
+                # Frame content, not a casting reference: upload as-is.
+                upload_targets.setdefault(str(end_image), end_image)
+        uploaded_refs = {
+            key: upload_image(client, base_url, path)
+            for key, path in upload_targets.items()
+        }
+        timeline = build_continuum_timeline_json(
+            project_dir, manifest, uploaded_refs, model_key=model
+        )
+
+    workflow = patch_continuum_workflow(
+        load_workflow(CONTINUUM_WORKFLOW), model=model, seed=resolved_seed, timeline=timeline
+    )
+    client_id = uuid.uuid4().hex
+    prompt_id = queue_prompt(client, base_url, workflow, client_id)
+    entry = wait_for_completion(
+        client,
+        base_url,
+        prompt_id,
+        client_id=client_id,
+        timeout=CONTINUUM_RENDER_TIMEOUT,
+    )
+    items = extract_output_items(entry)
+    if not items:
+        raise RuntimeError("ComfyUI returned no output for the continuum prompt")
+    dest = out_path if out_path is not None else project_dir / "05_output" / "continuum.mp4"
+    result = download_view(client, base_url, items[0], dest)
+    with suppress(OSError):
+        _write_continuum_report(entry, workflow, result.parent)
+    return result
 
 
 def render_clips(

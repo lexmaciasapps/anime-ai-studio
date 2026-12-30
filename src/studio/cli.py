@@ -3090,3 +3090,84 @@ def h3_test(
             border_style="green",
         )
     )
+
+
+@app.command("continuum")
+def continuum(
+    project_dir: Annotated[
+        Path,
+        typer.Argument(
+            exists=True, file_okay=False, help="Project directory (with manifest.json)."
+        ),
+    ],
+    model: Annotated[
+        Literal["fasth3", "prism"],
+        typer.Option(
+            "--model",
+            help=(
+                "Continuum model: 'fasth3' (VSA attention, 8 steps, default) or "
+                "'prism' (Sol-Attn attention). Only the UNet and the attention "
+                "selection change between the two."
+            ),
+        ),
+    ] = "fasth3",
+    seed: Annotated[
+        int | None,
+        typer.Option("--seed", min=0, help="Deterministic seed (default: random per run)."),
+    ] = None,
+    no_unload: Annotated[
+        bool,
+        typer.Option("--no-unload", help="Skip the Strata VRAM unload handshake."),
+    ] = False,
+) -> None:
+    """Render ONE long continuous reel via H3 Continuum EZ (timeline_json).
+
+    The whole manifest becomes a single timeline: every scene is one shot,
+    the cast portraits/body sheets/environment plates share the nine-slot
+    reference registry, and the H3 Continuum EZ engine renders the episode
+    as one long streaming video with native stereo audio (no per-scene
+    clips, no assembly of clip seams). A best-effort ``continuum_report.txt``
+    (compiled prompts, shot geometry, warnings) lands next to the reel.
+    """
+    if comfy.continuum_workflow_path() is None:
+        console.print(
+            "[yellow]Continuum workflow not found "
+            f"(workflows/{comfy.CONTINUUM_WORKFLOW}) - nothing to render.[/yellow]"
+        )
+        raise typer.Exit(code=0)
+    settings = get_settings()
+    _comfy_preflight(settings)
+    manifest = comfy.load_manifest(project_dir)
+    resolved_seed = seed if seed is not None else comfy._new_seed()
+    if not no_unload:
+        console.print("Unloading Strata from VRAM ...")
+        vram.unload_strata(settings=settings)
+    client = comfy.default_client()
+    try:
+        result = comfy.render_continuum_reel(
+            project_dir,
+            manifest,
+            settings,
+            client,
+            model=model,
+            seed=resolved_seed,
+        )
+    except (RuntimeError, ValueError) as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(code=1) from exc
+    finally:
+        client.close()
+    console.print("Freeing ComfyUI memory ...")
+    vram.free_comfyui(settings=settings)
+    console.print(
+        Panel(
+            f"[green]Continuum reel rendered.[/green]\n"
+            f"Output: [bold]{escape(str(result))}[/bold]\n"
+            f"Model: {model} | Seed: {resolved_seed} | "
+            f"{len(manifest.scenes)} scenes | {manifest.aspect_ratio}\n"
+            "One long continuous reel with native stereo audio; the "
+            "best-effort continuum_report.txt lands next to it.",
+            title="studio continuum",
+            border_style="green",
+        )
+    )

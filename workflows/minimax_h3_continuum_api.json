@@ -1,0 +1,183 @@
+{
+  "1": {
+    "inputs": {
+      "unet_name": "fasth3_omniref_8step_pruned_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "Load H3 UNet (FastH3 OmniRef)"
+    }
+  },
+  "2": {
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "shift_video": 12.0,
+      "shift_audio": 3.0
+    },
+    "class_type": "MiniMaxH3SigmaShift",
+    "_meta": {
+      "title": "H3 Sigma Shift"
+    }
+  },
+  "3": {
+    "inputs": {
+      "model": [
+        "2",
+        0
+      ],
+      "attention": "comfy kitchen attention"
+    },
+    "class_type": "ModelAttentionBackend",
+    "_meta": {
+      "title": "Model Attention Backend"
+    }
+  },
+  "4": {
+    "inputs": {
+      "model": [
+        "3",
+        0
+      ],
+      "selection": "vsa",
+      "selection.keep_percent": 10.0,
+      "start_percent": 0.0,
+      "end_percent": 1.0,
+      "dense_blocks": "",
+      "min_tokens": 12288,
+      "extra_tokens": 256,
+      "sink_conditioning": "exact_kv_and_rows",
+      "verbose": false
+    },
+    "class_type": "BlockSparseAttention",
+    "_meta": {
+      "title": "Block Sparse Attention (FastH3 vsa)"
+    }
+  },
+  "5": {
+    "inputs": {
+      "sampler_name": "euler"
+    },
+    "class_type": "KSamplerSelect",
+    "_meta": {
+      "title": "Euler Sampler"
+    }
+  },
+  "6": {
+    "inputs": {
+      "model": [
+        "4",
+        0
+      ],
+      "scheduler": "simple",
+      "steps": 8,
+      "denoise": 1.0
+    },
+    "class_type": "BasicScheduler",
+    "_meta": {
+      "title": "Basic Scheduler (8 steps)"
+    }
+  },
+  "7": {
+    "inputs": {
+      "clip_name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+      "type": "minimax",
+      "device": "default"
+    },
+    "class_type": "CLIPLoader",
+    "_meta": {
+      "title": "Load H3 Text Encoder (Qwen3VL)"
+    }
+  },
+  "8": {
+    "inputs": {
+      "vae_name": "minimax_h3_video_vae_int8_convrot.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "Load H3 Video VAE"
+    }
+  },
+  "9": {
+    "inputs": {
+      "vae_name": "minimax_h3_audio_vae_fp32.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "Load H3 Audio VAE"
+    }
+  },
+  "10": {
+    "inputs": {
+      "timeline_json": "{\n  \"schema\": 1,\n  \"assets\": [],\n  \"reference_slots\": [\n    null,\n    null,\n    null,\n    null,\n    null,\n    null,\n    null,\n    null,\n    null\n  ],\n  \"global_refs\": [],\n  \"first_image\": null,\n  \"global_prompt\": \"\",\n  \"shots\": [\n    {\n      \"id\": \"shot-1\",\n      \"label\": \"Shot 1\",\n      \"seconds\": 5.0,\n      \"transition\": \"cut\",\n      \"prompt\": \"\",\n      \"prompt_mode\": \"append\",\n      \"refs\": null,\n      \"first_image\": null\n    }\n  ],\n  \"audio\": [],\n  \"chunking\": {\n    \"enabled\": true,\n    \"seconds\": 7.5\n  },\n  \"output_mode\": \"Long video\",\n  \"prompt_source\": \"studio\"\n}"
+    },
+    "class_type": "H3ContinuumEZTimeline",
+    "_meta": {
+      "title": "Continuum Timeline (timeline_json)"
+    }
+  },
+  "11": {
+    "inputs": {
+      "model": [
+        "4",
+        0
+      ],
+      "clip": [
+        "7",
+        0
+      ],
+      "video_vae": [
+        "8",
+        0
+      ],
+      "audio_vae": [
+        "9",
+        0
+      ],
+      "sampler": [
+        "5",
+        0
+      ],
+      "sigmas": [
+        "6",
+        0
+      ],
+      "timeline": [
+        "10",
+        0
+      ],
+      "seed": 0,
+      "megapixels": 0.3,
+      "aspect": "9:16",
+      "width": 736,
+      "height": 416,
+      "buffer_backend": "Disk-backed",
+      "output_mode": "Long video",
+      "execution_control": ""
+    },
+    "class_type": "H3ContinuumEZEngine",
+    "_meta": {
+      "title": "Continuum Engine (Long video)"
+    }
+  },
+  "12": {
+    "inputs": {
+      "filename_prefix": "video/continuum",
+      "format": "auto",
+      "format.codec": "auto",
+      "codec": "auto",
+      "video-preview": "",
+      "video": [
+        "11",
+        4
+      ]
+    },
+    "class_type": "SaveVideo",
+    "_meta": {
+      "title": "Save Continuum Reel"
+    }
+  }
+}
