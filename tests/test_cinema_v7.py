@@ -101,29 +101,32 @@ def make_manifest(**overrides: Any) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# 1a. Casting: creature/bald/helmeted safety
+# 1a. Casting: trap-neutral surface clause
 # ---------------------------------------------------------------------------
 
 _V7_TEXTURE_CLAUSE = (
-    "realistic live-action skin, chitin, fur, armor, hair, and fabric "
-    "surface textures matching picture 1 exactly (keep canonical helmets, "
-    "head carapaces, crowns, horns, or bald heads intact — never invent "
-    "human hair or fabric clothing that is not drawn in picture 1; never "
-    "add background hair behind helmets, carapaces, or bald heads)"
+    "realistic live-action surface textures matching picture 1 verbatim "
+    "(preserve the exact head silhouette, hairstyle, skin color, eye "
+    "covering, and clothing collar shown in picture 1 without adding any "
+    "unshown elements)"
 )
 
 
-def test_casting_prompt_keeps_creature_headgear_and_surface_intact() -> None:
-    """adult_gon_vs_meruem: Qwen Edit grew human hair over Meruem's head
-    carapace and dressed Pitou in fabric. The prompt must name the
-    creature/bald/helmeted surfaces explicitly and forbid inventing hair or
-    clothing picture 1 does not draw — while staying trap-word neutral."""
+def test_casting_prompt_surface_clause_is_trap_neutral() -> None:
+    """Gojo/Itachi: the v7 creature/armor surface clause (chitin, fur, armor,
+    helmets, head carapaces, crowns, horns) made Qwen Edit paint horns and
+    armor pauldrons onto HUMAN characters. The clause is now 100% neutral —
+    it preserves whatever head silhouette picture 1 shows and forbids adding
+    any unshown element, so humans and creatures alike keep their drawn head
+    without any object being injected."""
     assert _V7_TEXTURE_CLAUSE in comfy.CASTING_PROMPT
+    lowered = comfy.CASTING_PROMPT.lower()
+    for trap in ("chitin", "fur", "armor", "helmets", "carapaces", "crowns", "horns"):
+        assert trap not in lowered, f"casting prompt must not contain {trap!r}"
     assert (
         "with the full head and canonical headgear or hairstyle clearly visible"
         in comfy.CASTING_PROMPT
     )
-    lowered = comfy.CASTING_PROMPT.lower()
     for trap in ("pink", "white", "pale", "tattoo", "ink marking", "glasses"):
         assert trap not in lowered, f"casting prompt must not contain {trap!r}"
 

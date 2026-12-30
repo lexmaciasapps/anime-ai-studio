@@ -1952,6 +1952,49 @@ def test_render_body_sheet_gating_and_failure_tolerance(tmp_path, monkeypatch) -
         )
 
 
+def test_body_sheet_prompt_has_no_armor_trap() -> None:
+    """Itachi rendered in samurai armor / Gojo with spiked pauldrons because
+    BODY_SHEET_PROMPT named 'armor' in the wardrobe list. The headless sheet
+    must describe the wardrobe neutrally: it copies whatever the Director
+    profile says (now fed via the profile clause), never a default armor token
+    Qwen Edit could dress a human body in."""
+    assert "armor" not in comfy.BODY_SHEET_PROMPT.lower()
+
+
+def test_render_body_sheet_appends_profile_costume(tmp_path) -> None:
+    """_render_body_sheet(profile=...) tells Qwen Edit the canonical costume
+    (Akatsuki cloak, Jujutsu uniform, ...) instead of inventing clothing from
+    a headshot. The clause rides at the end of the sheet prompt; an empty or
+    missing profile keeps the plain headless contract (backward compatible)."""
+    project = tmp_path / "proj"
+    refs.ensure_refs_dir(project)
+    (project / "00_refs" / "levi_real.png").write_bytes(png_bytes())
+
+    # With a profile: the canonical-costume clause rides at the end.
+    client, state = make_comfy_mock(view_content=png_bytes())
+    out = comfy._render_body_sheet(
+        project, "levi", client, DEAD_COMFYUI_URL, "cid", force=False,
+        profile="black jujutsu uniform with a high collar",
+    )
+    assert out is not None
+    sheet_prompt = json.dumps(state["workflows"][0])
+    assert (
+        "Canonical costume to depict accurately: "
+        "black jujutsu uniform with a high collar." in sheet_prompt
+    )
+    assert "HEADLESS full-body costume reference sheet" in sheet_prompt
+
+    # Backward compat: no profile -> the plain headless contract, no clause.
+    (project / "00_refs" / "levi_body.png").unlink()
+    client2, state2 = make_comfy_mock(view_content=png_bytes())
+    comfy._render_body_sheet(
+        project, "levi", client2, DEAD_COMFYUI_URL, "cid", force=False,
+    )
+    plain_prompt = json.dumps(state2["workflows"][0])
+    assert "Canonical costume to depict accurately" not in plain_prompt
+    assert "HEADLESS full-body costume reference sheet" in plain_prompt
+
+
 def test_casting_prompt_is_fully_neutral() -> None:
     """The universal casting prompt is 100% neutral (verbatim contract): no trap
     words the model could paint onto characters that lack them (hair colors,
@@ -1962,18 +2005,15 @@ def test_casting_prompt_is_fully_neutral() -> None:
     composition, never appearance. The levi_vs_beast_v3 audit also dropped the
     "pose," token: it contradicted that clean studio framing (a pose cannot be
     "kept" while the framing is reset); expression/accessories/clothing
-    fidelity stays. Cinema v7 added the surface/headgear clause from
-    adult_gon_vs_meruem, where Qwen Edit grew human hair over Meruem's head
-    carapace and dressed Pitou in fabric: it names the creature/bald/helmeted
-    SURFACES and forbids inventing hair or clothing picture 1 does not draw.
-    The v7 cleanup removed the two self-contradictions: the generic "skin
-    pores / hair strands / fabric texture" sentence (it told the model to
-    GROW human surfaces over creature ones) and the "(no hood covering the
-    hair)" parenthetical (it contradicted the canonical-headgear clause) —
-    one clean non-destructive wording remains. Cinema v7.1 (adult_gon_vs_meruem
-    v2) added the age/skin-color preservation clauses (a youthful cast aged
-    into wrinkles; green alien skin shifted to peach human skin) and the
-    background-hair ban inside the canonical-headgear parenthetical."""
+    fidelity stays. Cinema v7 added a surface/headgear clause and v7.1 the
+    age/skin-color preservation clauses (a youthful cast aged into wrinkles;
+    green alien skin shifted to peach human skin). The Gojo/Itachi audit then
+    replaced the v7 creature/armor surface wording (chitin, fur, armor,
+    helmets, head carapaces, crowns, horns — it painted horns and armor
+    pauldrons onto human heads) with a 100% neutral clause: it preserves the
+    exact head silhouette, hairstyle, skin color, eye covering and clothing
+    collar shown in picture 1 and forbids adding any unshown element, working
+    for humans and creatures alike without naming a single object."""
     assert comfy.CASTING_PROMPT == (
         "Convert the 2D anime illustration in picture 1 into an ultra-photorealistic "
         "live-action film photograph. Strictly preserve every exact visual detail "
@@ -1984,12 +2024,11 @@ def test_casting_prompt_is_fully_neutral() -> None:
         "aging), and exact non-human or human skin color uniformly across face, "
         "neck, and body (never shift colored skin to peach human skin) exactly as "
         "drawn in picture 1. Only replace the 2D flat "
-        "cel-shaded drawing style with realistic live-action skin, chitin, fur, "
-        "armor, hair, and fabric surface textures matching picture 1 exactly "
-        "(keep canonical helmets, head carapaces, crowns, horns, or bald heads "
-        "intact — never invent human hair or fabric clothing that is not drawn "
-        "in picture 1; never add background hair behind helmets, carapaces, or "
-        "bald heads), shot on 85mm cinema lens with crisp neutral lighting. "
+        "cel-shaded drawing style with realistic live-action surface textures "
+        "matching picture 1 verbatim (preserve the exact head silhouette, "
+        "hairstyle, skin color, eye covering, and clothing collar shown in "
+        "picture 1 without adding any unshown elements), shot on 85mm cinema "
+        "lens with crisp neutral lighting. "
         "Frame as a clean forward-facing head-and-shoulders casting portrait "
         "with the full head and canonical headgear or hairstyle clearly visible, "
         "no hands blocking the face, and no weapons or blades held in front of "

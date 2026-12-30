@@ -243,12 +243,11 @@ CASTING_PROMPT = (
     "aging), and exact non-human or human skin color uniformly across face, "
     "neck, and body (never shift colored skin to peach human skin) exactly as "
     "drawn in picture 1. Only replace the 2D flat "
-    "cel-shaded drawing style with realistic live-action skin, chitin, fur, "
-    "armor, hair, and fabric surface textures matching picture 1 exactly "
-    "(keep canonical helmets, head carapaces, crowns, horns, or bald heads "
-    "intact — never invent human hair or fabric clothing that is not drawn "
-    "in picture 1; never add background hair behind helmets, carapaces, or "
-    "bald heads), shot on 85mm cinema lens with crisp neutral lighting. "
+    "cel-shaded drawing style with realistic live-action surface textures "
+    "matching picture 1 verbatim (preserve the exact head silhouette, "
+    "hairstyle, skin color, eye covering, and clothing collar shown in "
+    "picture 1 without adding any unshown elements), shot on 85mm cinema "
+    "lens with crisp neutral lighting. "
     "Frame as a clean forward-facing head-and-shoulders casting portrait "
     "with the full head and canonical headgear or hairstyle clearly visible, "
     "no hands blocking the face, and no weapons or blades held in front of "
@@ -2133,7 +2132,7 @@ def _no_clear_face_skip(name: str) -> CastResult:
 BODY_SHEET_PROMPT = (
     "Using the exact live-action actor shown in picture 1, generate a "
     "HEADLESS full-body costume reference sheet of the same character: "
-    "canonical wardrobe, materials, armor, clothing details, footwear and "
+    "canonical wardrobe, materials, clothing details, footwear and "
     "silhouette, framed full body head-to-toe on a plain neutral gray "
     "studio background. The head and face must be completely absent — the "
     "neck is the topmost element (never draw a head, a face, hair on top "
@@ -2152,6 +2151,7 @@ def _render_body_sheet(
     client_id: str,
     *,
     force: bool,
+    profile: str = "",
 ) -> Path | None:
     """Render ``00_refs/<slug>_body.png`` from the cast portrait; None on skip.
 
@@ -2162,6 +2162,12 @@ def _render_body_sheet(
     existing sheet is kept unless ``force`` (same idempotency discipline as
     the portraits). Body sheets are an optional extra: any render failure
     warns and returns None instead of failing the cast.
+
+    ``profile`` is the Director's costume sheet for the character: when it
+    carries text its canonical costume is appended to the sheet prompt so
+    Qwen Edit depicts the real wardrobe (Akatsuki cloak, Jujutsu uniform,
+    ...) instead of inventing one from a headshot (Itachi rendered in
+    samurai armor / Gojo with spiked pauldrons without it).
     """
     real_path = project_dir / "00_refs" / f"{slug}_real.png"
     if not real_path.is_file():
@@ -2169,11 +2175,17 @@ def _render_body_sheet(
     body_path = project_dir / "00_refs" / f"{slug}_body.png"
     if body_path.is_file() and not force:
         return None
+    body_prompt = BODY_SHEET_PROMPT
+    if profile.strip():
+        body_prompt = (
+            f"{BODY_SHEET_PROMPT} Canonical costume to depict accurately: "
+            f"{profile.strip()}."
+        )
     try:
         workflow = patch_qwen_edit_workflow(
             load_workflow(QWEN_WORKFLOW),
             uploaded_images=[upload_image(client, base_url, real_path)],
-            prompt=BODY_SHEET_PROMPT,
+            prompt=body_prompt,
             # Portrait-only sheet: no negative tokens (same discipline as
             # classic casting — a negative could erase wardrobe details).
             negative_prompt="",
@@ -2273,6 +2285,9 @@ def cast_characters(
     try:
         for name in characters:
             slug = slugify_name(name)
+            # The Director's costume sheet for this character: feeds the
+            # body-sheet canonical-costume clause (see _render_body_sheet).
+            profile = (character_profiles or {}).get(slug, "")
             real_path = project_dir / "00_refs" / f"{slug}_real.png"
             refs = find_character_refs(project_dir / "00_refs", slug)
             # Auto-refresh: when ANY reference (settei sheet, numbered
@@ -2286,7 +2301,8 @@ def cast_characters(
             if real_path.is_file() and not force and not stale:
                 body_note = ""
                 if with_body_sheets and _render_body_sheet(
-                    project_dir, slug, client, base_url, client_id, force=force
+                    project_dir, slug, client, base_url, client_id, force=force,
+                    profile=profile,
                 ) is not None:
                     body_note = " + headless body sheet"
                 results.append(
@@ -2306,7 +2322,6 @@ def cast_characters(
             # The portrait becomes picture 1/2 of every keyframe that
             # references the character (v2v_mode=False routes keyframes
             # through the classic Qwen Edit character path).
-            profile = (character_profiles or {}).get(slug, "")
             if not refs and profile and not erase_overlays:
                 try:
                     workflow = patch_z_image_workflow(
@@ -2338,7 +2353,8 @@ def cast_characters(
                     continue
                 body_note = ""
                 if with_body_sheets and _render_body_sheet(
-                    project_dir, slug, client, base_url, client_id, force=force
+                    project_dir, slug, client, base_url, client_id, force=force,
+                    profile=profile,
                 ) is not None:
                     body_note = " + headless body sheet"
                 results.append(
@@ -2499,7 +2515,8 @@ def cast_characters(
                 continue
             body_note = ""
             if with_body_sheets and _render_body_sheet(
-                project_dir, slug, client, base_url, client_id, force=force
+                project_dir, slug, client, base_url, client_id, force=force,
+                profile=profile,
             ) is not None:
                 body_note = " + headless body sheet"
             results.append(
