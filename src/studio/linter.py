@@ -867,44 +867,55 @@ def _lint_h3_dialogue_shot_duration(manifest: ProjectManifest) -> list[LintIssue
     return issues
 
 
-def _lint_h3_missing_env_subject(manifest: ProjectManifest) -> list[LintIssue]:
-    """h3_native script with a location but no environment-plate subject.
+#: Angle-bracketed ``<Picture N>`` reference slot inside an h3_script.
+_H3_PICTURE_REF_RE = re.compile(r"<Picture\s+(\d+)>")
 
-    A native scene bound to a ``location_id`` grounds its continuity on the
-    environment anchor plate, which the renderer resolves to a ``<Picture
-    N>`` slot AFTER the cast portraits. A Director-written ``h3_script``
-    that defines only the cast subjects leaves that slot with no
-    ``<Subject N>`` definition and no ``fully_preserved`` retention line, so
-    H3 invents the environment instead of matching the plate. Warning
-    severity: the render ships, the anchor is just uncontracted.
+
+def _lint_h3_script_picture_range(manifest: ProjectManifest) -> list[LintIssue]:
+    """h3_native script referencing ``<Picture N>`` slots the renderer cannot resolve.
+
+    The Director contract (prompts.py) tells the model to reference ONLY its
+    own cast pictures because the renderer appends headless body sheets and
+    the environment plate MECHANICALLY after the cast portraits. The old
+    ``h3_missing_env_subject`` check contradicted that contract: it fired on
+    exactly the well-formed cast-only scripts the contract demands. It is
+    gone. What still breaks the render is a script that references
+    ``<Picture N>`` BEYOND the slots that actually exist — cast portraits
+    plus the environment plate when the scene declares a ``location_id``
+    (body sheets are disk-dependent and the linter cannot see them, but the
+    contract forbids mentioning them anyway). Warning severity: the render
+    ships, but H3 invents the identity of a picture that was never uploaded.
     """
     if manifest.dialogue_engine != "h3_native":
         return []
     issues: list[LintIssue] = []
     for scene in manifest.scenes:
-        if not scene.location_id:
-            continue
         script = (scene.h3_script or "").strip()
-        if not script or "subject_definitions:" not in script:
+        if not script:
             continue
-        pictures = [int(num) for num in re.findall(r"<Picture (\d+)>", script)]
-        cast_count = len(scene.character_refs)
-        if pictures and max(pictures) > cast_count:
-            continue
-        issues.append(
-            LintIssue(
-                scene_id=scene.scene_id,
-                severity="warning",
-                code="h3_missing_env_subject",
-                message=(
-                    f"scene {scene.scene_id:02d}: h3_script defines no "
-                    f"<Picture N> beyond the {cast_count} cast portrait(s) — "
-                    "add the environment-plate subject definition and its "
-                    "fully_preserved retention line, or the location anchor "
-                    "rides without an identity contract"
-                ),
-            )
-        )
+        available = len(scene.character_refs) + (1 if scene.location_id else 0)
+        for match in _H3_PICTURE_REF_RE.finditer(script):
+            ref_number = int(match.group(1))
+            if ref_number > available:
+                issues.append(
+                    LintIssue(
+                        scene_id=scene.scene_id,
+                        severity="warning",
+                        code="h3_picture_ref_out_of_range",
+                        message=(
+                            f"scene {scene.scene_id:02d}: h3_script references "
+                            f"{match.group(0)} but the scene only resolves "
+                            f"{available} reference slot(s) "
+                            f"({len(scene.character_refs)} cast portrait(s)"
+                            + (
+                                " + environment plate)"
+                                if scene.location_id
+                                else ")")
+                            + " — H3 will invent the missing picture"
+                        ),
+                    )
+                )
+                break  # one issue per scene is enough to flag the defect
     return issues
 
 
@@ -1136,7 +1147,7 @@ def lint_manifest(manifest: ProjectManifest) -> list[LintIssue]:
     issues.extend(_lint_trailer_two_char_pacing(manifest))
     issues.extend(_lint_h3_native_blocks(manifest))
     issues.extend(_lint_h3_dialogue_shot_duration(manifest))
-    issues.extend(_lint_h3_missing_env_subject(manifest))
+    issues.extend(_lint_h3_script_picture_range(manifest))
     issues.extend(_lint_location_negative_traps(manifest))
     issues.extend(_lint_combat_rules(manifest))
     issues.extend(_lint_vocal_tokens_in_audio_fields(manifest))

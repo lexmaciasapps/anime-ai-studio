@@ -18,6 +18,7 @@ twice and, if still too long, accepted with a warning.
 
 from __future__ import annotations
 
+import gc
 import warnings
 from pathlib import Path
 
@@ -93,9 +94,17 @@ def render_audio(
         for item in selected:
             _render_one(project_dir, manifest, item, language, model)
     finally:
+        # gc.collect() FIRST: empty_cache() only frees blocks the allocator
+        # already owns, so a live Python reference keeps the model's tensors
+        # pinned and the VRAM never comes back; ipc_collect() releases stale
+        # CUDA IPC handles when the installed torch exposes it.
         del model
         if uses_cuda:
+            gc.collect()
             torch.cuda.empty_cache()
+            ipc_collect = getattr(torch.cuda, "ipc_collect", None)
+            if ipc_collect is not None:
+                ipc_collect()
     return manifest
 
 

@@ -341,10 +341,12 @@ def test_patch_ref2va_wires_duration_seed_and_fast_route_switches() -> None:
     assert patched[duration_ids[0]]["inputs"]["value"] == 3.5
     noise_id = comfy._require_single(patched, "RandomNoise")
     assert patched[noise_id]["inputs"]["noise_seed"] == 42
-    # Fast route: turbo LoRA ON (4 steps), latent upscale OFF, factor 1.0.
+    # Fast route on the PRISM checkpoint: the turbo LoRA stays OFF (the PRISM
+    # distillation is incompatible with it regardless of ``hq``), latent
+    # upscale OFF, factor 1.0.
     turbo = comfy.find_nodes_by_title(patched, "Boolean (Turbo mode)")
     assert len(turbo) == 1
-    assert patched[turbo[0]]["inputs"]["value"] is True
+    assert patched[turbo[0]]["inputs"]["value"] is False
     upscale = comfy.find_nodes_by_title(patched, "Boolean (enable latent upscale)")
     assert len(upscale) == 1
     assert patched[upscale[0]]["inputs"]["value"] is False
@@ -365,11 +367,12 @@ def test_patch_ref2va_hq_disables_turbo_and_enables_the_latent_upscale() -> None
 
 def test_patch_ref2va_upscale_decouples_latent_upscale_from_hq() -> None:
     """``upscale=True`` forces the 1.5x refine pass ON even on the fast route
-    (turbo stays ON); ``upscale=False`` forces it OFF even on the full-quality
-    route (turbo stays OFF, factor flattened to 1.0)."""
+    (on the PRISM checkpoint the turbo LoRA stays OFF either way);
+    ``upscale=False`` forces it OFF even on the full-quality route (factor
+    flattened to 1.0)."""
     fast_up = _patch_ref2va(hq=False, upscale=True)
     turbo = comfy.find_nodes_by_title(fast_up, "Boolean (Turbo mode)")
-    assert fast_up[turbo[0]]["inputs"]["value"] is True
+    assert fast_up[turbo[0]]["inputs"]["value"] is False
     upscale = comfy.find_nodes_by_title(fast_up, "Boolean (enable latent upscale)")
     assert fast_up[upscale[0]]["inputs"]["value"] is True
     factor = comfy.find_nodes_by_title(fast_up, "Float (upscale factor)")

@@ -165,6 +165,10 @@ class _ScenePlan:
     audio: Path | None
     clip_dur: float
     eff_dur: float
+    #: Scene number in the manifest (1-based): the assembly warnings below
+    #: report THIS number instead of the 0-based plan index, so the operator
+    #: gets the scene id they see in ``manifest.json``.
+    scene_id: int = 0
     #: Bloque 4: impact/climax keyword in sfx_cue/motion_prompt, or no narration.
     impact: bool = False
     #: Bloque 6: per-clip MMAudio foley on disk, or None.
@@ -415,6 +419,15 @@ def plan_scenes(manifest: ProjectManifest, project_dir: Path) -> list[_ScenePlan
             if upscaled.is_file():
                 clip = upscaled
         if clip is None:
+            # A scene with NO clip_path at all (never rendered, or a manifest
+            # edited by hand) used to crash on ``project_dir / None`` with a
+            # bare TypeError; fail with the actionable render hint instead.
+            if not scene.clip_path:
+                msg = (
+                    f"scene {scene.scene_id} has no clip_path set — render it "
+                    "first (studio render projects/<slug> --stage clips)"
+                )
+                raise RuntimeError(msg)
             clip = project_dir / scene.clip_path
         if not clip.is_file():
             msg = f"missing clip for scene {scene.scene_id}: {clip} (run studio render --stage clips)"
@@ -456,6 +469,7 @@ def plan_scenes(manifest: ProjectManifest, project_dir: Path) -> list[_ScenePlan
                     clip_dur=clip_dur,
                     raw_clip_dur=raw_clip_dur,
                     eff_dur=max(clip_dur, TAIL_PAD),
+                    scene_id=scene.scene_id,
                     trim_start_sec=trim_start_sec,
                     audio_bleed_sec=float(scene.audio_bleed_sec),
                     impact_timestamps_sec=list(scene.impact_timestamps_sec),
@@ -486,6 +500,7 @@ def plan_scenes(manifest: ProjectManifest, project_dir: Path) -> list[_ScenePlan
                     clip_dur=clip_dur,
                     raw_clip_dur=raw_clip_dur,
                     eff_dur=eff_dur,
+                    scene_id=scene.scene_id,
                     trim_start_sec=trim_start_sec,
                     audio_bleed_sec=float(scene.audio_bleed_sec),
                     impact_timestamps_sec=list(scene.impact_timestamps_sec),
@@ -514,6 +529,7 @@ def plan_scenes(manifest: ProjectManifest, project_dir: Path) -> list[_ScenePlan
                     clip_dur=clip_dur,
                     raw_clip_dur=raw_clip_dur,
                     eff_dur=max(clip_dur, TAIL_PAD),
+                    scene_id=scene.scene_id,
                     trim_start_sec=trim_start_sec,
                     audio_bleed_sec=float(scene.audio_bleed_sec),
                     impact_timestamps_sec=list(scene.impact_timestamps_sec),
@@ -841,8 +857,12 @@ def _build_graph(
                 # A tts take much longer than its clip forces the video into
                 # slow motion to keep the narration intact — flag it so the
                 # operator re-records instead of shipping stretched footage.
+                # Report the MANIFEST scene id (1-based), not the 0-based
+                # plan index: ``scene_id`` falls back to index+1 for plans
+                # built without it.
+                sid = item.scene_id or (index + 1)
                 warnings.warn(
-                    f"scene {index} narration stretches its clip to "
+                    f"scene {sid} narration stretches its clip to "
                     f"{ratio:.2f}x (>{TTS_STRETCH_WARN_RATIO:.2f}x); the video "
                     "will play in slow motion — re-record a shorter take "
                     "(studio tts --force) or trim narration_text.",
@@ -920,12 +940,14 @@ def _build_graph(
             # [idx:a] pad: warn and substitute stereo silence for the full
             # scene window instead (the rest of the reel still assembles).
             # The silence rides the L-cut shared timeline like every native
-            # track: delayed to the scene's content start.
+            # track: delayed to the scene's content start. Report the
+            # MANIFEST scene id (1-based), not the 0-based plan index.
+            sid = item.scene_id or (index + 1)
             warnings.warn(
-                f"scene {index}: the h3_native clip has no audio stream "
+                f"scene {sid}: the h3_native clip has no audio stream "
                 f"({item.clip.name}); substituting silence for this scene "
                 "(re-render the clip: studio render --stage clips --scene "
-                f"{index} --force)",
+                f"{sid} --force)",
                 UserWarning,
                 stacklevel=2,
             )

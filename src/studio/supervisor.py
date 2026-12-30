@@ -726,14 +726,20 @@ def _apply_fixes(
 
     Per fix: re-stamp the ``Color atmosphere:`` suffix, clear ``seed`` and
     ``end_image_path`` (a rewritten prompt must draw a fresh frame), delete
-    the stale ``*_end.png`` when the issue carries NO corrected ending
-    prompt (otherwise the next render regenerates the same broken end
+    the stale ``*_end.png`` whenever the issue does NOT carry a corrected
+    ending prompt (otherwise the next render regenerates the same broken end
     frame), flip ``image_status`` to ``needs_redo``, persist the manifest
     once, then re-render scene by scene so only the flagged scenes spend
-    GPU time. An issue carrying ONLY ``fixed_motion_prompt`` (the keyframe
-    itself is fine, the clip direction is defective) skips the image
-    rewrite entirely: it sets ``motion_prompt`` + ``clip_status =
-    "needs_redo"`` so the next clip stage re-animates the scene.
+    GPU time. An issue carrying ONLY ``fixed_end_image_prompt`` (the opening
+    keyframe is fine, the ENDING moment is defective) still re-renders: it
+    updates ``end_image_prompt``, drops the stale end frame and marks the
+    scene ``needs_redo`` so Auto-FLF2V draws the corrected ending. An issue
+    carrying ONLY ``fixed_motion_prompt`` (the keyframe itself is fine, the
+    clip direction is defective) skips the image rewrite entirely: it sets
+    ``motion_prompt`` + ``clip_status = "needs_redo"`` so the next clip
+    stage re-animates the scene. Whenever a keyframe IS re-rendered, an
+    already-``rendered`` clip is invalidated (``clip_status =
+    "needs_redo"``): it was animated from the old frame.
     Returns ``(fixed_scene_ids, retried_results)``.
     """
     fixed_scenes: list[int] = []
@@ -750,28 +756,36 @@ def _apply_fixes(
             continue
         new_prompt = issue.fixed_image_prompt.strip()
         new_motion = issue.fixed_motion_prompt.strip()
-        if not new_prompt and not new_motion:
+        new_end = issue.fixed_end_image_prompt.strip()
+        if not new_prompt and not new_motion and not new_end:
             continue  # defect flagged but no corrected prompt: nothing to rewrite
-        if new_prompt:
-            scene.image_prompt = _apply_color_atmosphere(new_prompt, atmosphere)
-            if issue.fixed_end_image_prompt.strip():
-                scene.end_image_prompt = _apply_color_atmosphere(
-                    issue.fixed_end_image_prompt.strip(), atmosphere
-                )
-            else:
-                # No corrected ending prompt: the stale *_end.png would be
-                # regenerated from the broken prompt on the next render —
-                # discard it so Auto-FLF2V degrades cleanly to the plain I2V
-                # route instead of reproducing the same defect.
+        if new_prompt or new_end:
+            if new_prompt:
+                scene.image_prompt = _apply_color_atmosphere(new_prompt, atmosphere)
+                scene.seed = None
+            if new_end:
+                scene.end_image_prompt = _apply_color_atmosphere(new_end, atmosphere)
+            elif new_prompt:
+                # No corrected ending prompt and the keyframe is being
+                # rewritten: the old ending prompt produced the broken end
+                # frame — discard it so Auto-FLF2V degrades cleanly to the
+                # plain I2V route instead of reproducing the same defect.
                 scene.end_image_prompt = ""
-                if scene.end_image_path:
-                    declared = Path(scene.end_image_path)
-                    stale = declared if declared.is_absolute() else project_dir / declared
-                    if stale.is_file():
-                        stale.unlink(missing_ok=True)
-            scene.seed = None
+            # The stale *_end.png was drawn from a defective prompt: delete
+            # it so a failed re-render can never leave it on disk for the
+            # next render (or Auto-FLF2V) to pick up.
+            if scene.end_image_path:
+                declared = Path(scene.end_image_path)
+                stale = declared if declared.is_absolute() else project_dir / declared
+                if stale.is_file():
+                    stale.unlink(missing_ok=True)
             scene.end_image_path = None
             scene.image_status = "needs_redo"
+            # The rendered clip was animated FROM the old keyframe (and old
+            # ending frame): a fresh frame invalidates it, so the clip stage
+            # must re-animate the scene instead of shipping the stale clip.
+            if scene.clip_status == "rendered":
+                scene.clip_status = "needs_redo"
             fixed_scenes.append(issue.scene_id)
         if new_motion:
             # Clip-direction fix (ghost cut, wrong screen direction,

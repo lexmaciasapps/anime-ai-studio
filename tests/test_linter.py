@@ -1352,10 +1352,12 @@ def test_lint_location_negative_traps_clean_description_is_silent() -> None:
     assert ("warning", "negative_noun_trap_in_location") not in lint_codes(data)
 
 
-def test_lint_h3_missing_env_subject_is_warning() -> None:
-    """An h3_native scene bound to a location whose script defines no
-    <Picture N> beyond the cast portraits rides the environment anchor
-    without an identity contract: warning (the render ships)."""
+def test_lint_h3_script_cast_only_subjects_is_silent_by_contract() -> None:
+    """The renderer appends body sheets and the environment plate
+    MECHANICALLY after the cast portraits (prompts.py contract), so an
+    h3_native script that defines only its cast subjects is CORRECT — the
+    old ``h3_missing_env_subject`` warning contradicted the contract and
+    must never fire on a cast-only script again."""
     script = _native_script([(0.0, "wide shot of the arena")])
     data = _h3_native_data(
         [
@@ -1370,17 +1372,14 @@ def test_lint_h3_missing_env_subject_is_warning() -> None:
         ]
     )
     data["locations"] = {"arena": "a cracked arena of red sand, overcast sky"}
-    issues = lint_manifest(ProjectManifest.model_validate(data))
-    codes = [(i.severity, i.code) for i in issues]
-    assert ("warning", "h3_missing_env_subject") in codes
-    issue = next(i for i in issues if i.code == "h3_missing_env_subject")
-    assert issue.scene_id == 1
-    assert "environment-plate" in issue.message
+    codes = [code for _severity, code in lint_codes(data)]
+    assert "h3_missing_env_subject" not in codes
+    assert "h3_picture_ref_out_of_range" not in codes
 
 
-def test_lint_h3_missing_env_subject_silent_when_env_picture_defined() -> None:
-    """A script that already contracts the environment anchor slot (a
-    <Picture N> beyond the cast portraits) never fires."""
+def test_lint_h3_script_env_picture_in_range_is_silent() -> None:
+    """A script that explicitly contracts the environment anchor slot (a
+    <Picture N> within cast + plate budget) never fires."""
     script = _native_script(
         [(0.0, "wide shot of the arena")],
         subject=(
@@ -1401,15 +1400,70 @@ def test_lint_h3_missing_env_subject_silent_when_env_picture_defined() -> None:
         ]
     )
     data["locations"] = {"arena": "a cracked arena of red sand, overcast sky"}
-    assert ("warning", "h3_missing_env_subject") not in lint_codes(data)
+    codes = [code for _severity, code in lint_codes(data)]
+    assert "h3_picture_ref_out_of_range" not in codes
 
 
-def test_lint_h3_missing_env_subject_ignores_tts() -> None:
-    """The rule is h3_native-exclusive: the tts route never resolves an
-    environment-plate <Picture> slot inside h3_script."""
+def test_lint_h3_script_picture_ref_out_of_range_is_warning() -> None:
+    """A script referencing <Picture N> beyond the resolvable slots (cast
+    portraits + environment plate) is a hallucination magnet: warning."""
+    script = _native_script(
+        [(0.0, "wide shot of the arena, <Picture 3> looms over <Subject 1>")],
+        subject="<Subject 1> is the character from <Picture 3>.",
+    )
+    data = _h3_native_data(
+        [
+            make_scene(
+                scene_id=1,
+                duration_sec=8.0,
+                character_refs=["levi_ackerman"],
+                location_id="arena",
+                h3_script=script,
+            ),
+            make_scene(scene_id=2, duration_sec=7.0),
+        ]
+    )
+    data["locations"] = {"arena": "a cracked arena of red sand, overcast sky"}
+    issues = lint_manifest(ProjectManifest.model_validate(data))
+    codes = [(i.severity, i.code) for i in issues]
+    assert ("warning", "h3_picture_ref_out_of_range") in codes
+    issue = next(i for i in issues if i.code == "h3_picture_ref_out_of_range")
+    assert issue.scene_id == 1
+    assert "<Picture 3>" in issue.message
+
+
+def test_lint_h3_script_picture_ref_at_cast_boundary_is_silent() -> None:
+    """References inside the cast budget (2 characters, <Picture 2>, no
+    location) never fire — the boundary itself is valid."""
+    script = _native_script(
+        [(0.0, "the two fighters face off, <Picture 1> against <Picture 2>")],
+        subject=(
+            "<Subject 1> is the character from <Picture 1>. "
+            "<Subject 2> is the character from <Picture 2>."
+        ),
+    )
+    data = _h3_native_data(
+        [
+            make_scene(
+                scene_id=1,
+                duration_sec=8.0,
+                character_refs=["levi_ackerman", "erwin_smith"],
+                h3_script=script,
+            ),
+            make_scene(scene_id=2, duration_sec=7.0),
+        ]
+    )
+    codes = [code for _severity, code in lint_codes(data)]
+    assert "h3_picture_ref_out_of_range" not in codes
+
+
+def test_lint_h3_script_picture_range_ignores_tts() -> None:
+    """The rule is h3_native-exclusive: the tts route never resolves
+    <Picture> slots inside h3_script."""
     script = _native_script([(0.0, "wide shot of the arena")])
     data = make_manifest()
     data["scenes"][0]["location_id"] = "arena"
     data["scenes"][0]["h3_script"] = script
     data["locations"] = {"arena": "a cracked arena of red sand, overcast sky"}
-    assert ("warning", "h3_missing_env_subject") not in lint_codes(data)
+    codes = [code for _severity, code in lint_codes(data)]
+    assert "h3_picture_ref_out_of_range" not in codes

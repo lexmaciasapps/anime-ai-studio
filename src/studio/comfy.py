@@ -1314,8 +1314,19 @@ def patch_minimax_h3_ref2va_workflow(
         raise ValueError(
             f"expected exactly one 'Boolean (Turbo mode)' node, found {len(turbo_ids)}"
         )
+    # The installed PRISM distillation checkpoint is INCOMPATIBLE with the
+    # turbo LoRA (the two-step accelerator collapses the PRISM sampler):
+    # when the UNETLoader loads a PRISM checkpoint the turbo switch stays
+    # OFF regardless of ``hq`` — on PRISM the fast route differs only in
+    # the latent upscale (decoupled above). Any other UNet keeps the
+    # fast/HQ contract.
+    prism_unet = any(
+        "prism"
+        in str(patched[node_id]["inputs"].get("unet_name", "")).lower()
+        for node_id in find_nodes_by_class(patched, "UNETLoader")
+    )
     # Fast route keeps the turbo LoRA ON; HQ runs the full 20-step base.
-    patched[turbo_ids[0]]["inputs"]["value"] = not hq
+    patched[turbo_ids[0]]["inputs"]["value"] = (not hq) and not prism_unet
 
     # Reference wiring: clean the validated JSON's stale ref slots, then feed
     # the existing LoadImages first and clone only for a third reference.

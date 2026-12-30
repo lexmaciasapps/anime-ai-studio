@@ -41,6 +41,29 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from studio.config import Settings
     from studio.schemas import ProjectManifest, Scene
 
+
+def _release_vram(uses_cuda: bool) -> None:
+    """Hand the VRAM back to the driver before the next GPU stage allocates.
+
+    ``gc.collect()`` runs FIRST: ``torch.cuda.empty_cache()`` only frees
+    blocks the allocator already owns, so model/processor Python references
+    that are still alive keep their tensors pinned and the cache "refuses"
+    to shrink (the real-RTX-5090 OOM race). ``torch.cuda.ipc_collect()``
+    then releases any stale CUDA IPC handles when the installed torch
+    exposes it. No-op on non-CUDA devices.
+    """
+    if not uses_cuda:
+        return
+    import gc
+
+    import torch
+
+    gc.collect()
+    torch.cuda.empty_cache()
+    ipc_collect = getattr(torch.cuda, "ipc_collect", None)
+    if ipc_collect is not None:
+        ipc_collect()
+
 #: Strict analytical prompt for the VLM: literal visibility only, subtitle
 #: text ignored, 2-3 short factual sentences (~100-120 generated tokens
 #: maximum). Glowing eyes are reported ONLY when bright white orbs are
@@ -328,12 +351,10 @@ def describe_frames(
         return descriptions
     finally:
         # Drop our references (injected objects survive for the caller) and
-        # hand the VRAM back before the next GPU stage allocates.
+        # hand the VRAM back before the next GPU stage allocates: gc.collect()
+        # first so the deleted references actually free their tensors.
         del model, processor
-        if uses_cuda:
-            import torch
-
-            torch.cuda.empty_cache()
+        _release_vram(uses_cuda)
 
 
 # ---------------------------------------------------------------------------
@@ -449,6 +470,7 @@ def validate_character_ref(
     settings: Settings | None = None,
     model: Any | None = None,
     processor: Any | None = None,
+    no_unload: bool = False,
 ) -> tuple[bool, str]:
     """VLM gate for one downloaded casting reference: ``(usable, reason)``.
 
@@ -464,9 +486,10 @@ def validate_character_ref(
     model; ``VISION_ENABLED=false`` -> ``(True, ...)`` (validation skipped,
     the reference is accepted unvalidated). Otherwise the same VRAM handshake
     and release discipline as :func:`describe_frames` apply: on CUDA Strata
-    is unloaded and ComfyUI freed before the load, and the model, the
-    processor and the CUDA cache are always released — even when generation
-    raises. ``model`` and ``processor`` may be injected as a pair (tests).
+    is unloaded (``no_unload=True`` skips that step) and ComfyUI freed before
+    the load, and the model, the processor and the CUDA cache are always
+    released — even when generation raises. ``model`` and ``processor`` may
+    be injected as a pair (tests).
     """
     from studio.config import get_settings
 
@@ -479,7 +502,8 @@ def validate_character_ref(
 
     uses_cuda = settings.vision_device.startswith("cuda")
     if uses_cuda:
-        unload_strata(settings=settings)
+        if not no_unload:
+            unload_strata(settings=settings)
         free_comfyui(settings=settings)
 
     if model is None or processor is None:
@@ -493,10 +517,7 @@ def validate_character_ref(
         return _parse_validation_response(text)
     finally:
         del model, processor
-        if uses_cuda:
-            import torch
-
-            torch.cuda.empty_cache()
+        _release_vram(uses_cuda)
 
 
 # ---------------------------------------------------------------------------
@@ -1007,12 +1028,10 @@ def audit_keyframes(
             persist_manifest(project_dir, manifest)
     finally:
         # Drop our references (injected objects survive for the caller) and
-        # hand the VRAM back before the next GPU stage allocates.
+        # hand the VRAM back before the next GPU stage allocates: gc.collect()
+        # first so the deleted references actually free their tensors.
         del model, processor
-        if uses_cuda:
-            import torch
-
-            torch.cuda.empty_cache()
+        _release_vram(uses_cuda)
     return results
 
 
@@ -1272,12 +1291,10 @@ def audit_clips(
                 persist_manifest(project_dir, manifest)
     finally:
         # Drop our references (injected objects survive for the caller) and
-        # hand the VRAM back before the next GPU stage allocates.
+        # hand the VRAM back before the next GPU stage allocates: gc.collect()
+        # first so the deleted references actually free their tensors.
         del model, processor
-        if uses_cuda:
-            import torch
-
-            torch.cuda.empty_cache()
+        _release_vram(uses_cuda)
     return results
 
 
@@ -1375,6 +1392,7 @@ def reconcile_character_profiles(
     model: Any | None = None,
     processor: Any | None = None,
     force: bool = False,
+    no_unload: bool = False,
 ) -> dict[str, dict[str, str]]:
     """Validate every profile sheet against the official references on disk.
 
@@ -1383,8 +1401,9 @@ def reconcile_character_profiles(
     checked the sheets against them (the levi_vs_beast run cast the Beast
     Titan from a "gorilla" sheet while the real settei sheet sat unused).
     One VLM load (single VRAM handshake, same discipline as
-    :func:`audit_keyframes`) describes every reference of every character
-    that HAS refs on disk and compares it with the sheet: a discrepancy
+    :func:`audit_keyframes`; ``no_unload=True`` skips the Strata unload
+    step) describes every reference of every character that HAS refs on
+    disk and compares it with the sheet: a discrepancy
     with a non-empty ``corrected_profile`` rewrites
     ``manifest.character_profiles[slug]`` in place and persists the
     manifest exactly once.
@@ -1431,7 +1450,8 @@ def reconcile_character_profiles(
 
     uses_cuda = settings.vision_device.startswith("cuda")
     if uses_cuda:
-        unload_strata(settings=settings)
+        if not no_unload:
+            unload_strata(settings=settings)
         free_comfyui(settings=settings)
 
     if model is None or processor is None:
@@ -1526,10 +1546,8 @@ def reconcile_character_profiles(
             persist_manifest(project_dir, manifest)
     finally:
         # Drop our references (injected objects survive for the caller) and
-        # hand the VRAM back before the next GPU stage allocates.
+        # hand the VRAM back before the next GPU stage allocates: gc.collect()
+        # first so the deleted references actually free their tensors.
         del model, processor
-        if uses_cuda:
-            import torch
-
-            torch.cuda.empty_cache()
+        _release_vram(uses_cuda)
     return report

@@ -62,9 +62,9 @@ def make_settings(**overrides: Any) -> Settings:
 
 
 def test_default_gemini_model_is_the_stable_video_model() -> None:
-    """gemini-3.7-flash answered the video path stably in the gon_vs_pitou
-    live run; gemini-3.8-flash sustained 503s under demand."""
-    assert make_settings().gemini_model == "gemini-3.7-flash"
+    """User-directed default: gemini-3.8-flash (the 3.7 default predated the
+    3.8 video-path GA; the model is an env-overridable default either way)."""
+    assert make_settings().gemini_model == "gemini-3.8-flash"
 
 
 def test_env_example_ships_the_stable_default_model() -> None:

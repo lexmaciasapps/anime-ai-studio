@@ -826,6 +826,28 @@ def generate_v2v_manifest(
                 }
             )
         else:
+            # Anti-hallucination contract (mirrors generate_manifest): the
+            # v2v route used to return the stamped manifest immediately, so
+            # a schema-valid but contract-violating plan (profile
+            # contradictions, I2V poison, off-canon attacks) shipped without
+            # ever entering the self-correction loop.
+            lint_errors = _format_lint_errors(manifest)
+            if lint_errors:
+                last_error = lint_errors
+                messages.append({"role": "assistant", "content": raw})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Your previous JSON passed schema validation but violates the "
+                            "anti-hallucination contract with these exact errors:\n"
+                            f"{last_error}\n\n"
+                            "Fix every reported problem and reply again with the corrected "
+                            "JSON object only."
+                        ),
+                    }
+                )
+                continue
             _stamp_cinematic_look(
                 manifest,
                 grade_preset=grade_preset,
@@ -871,6 +893,15 @@ def _build_revise_user_prompt(
         "CURRENT EPISODE (JSON):\n" + json.dumps(current, indent=2, ensure_ascii=False),
         f"FEEDBACK: {feedback}",
     ]
+    # The episode's style bible (when it has one) must ride along: a revision
+    # written without it drifts away from the quantitative look contract the
+    # original prompts honored (focal lengths, light temperatures, grades).
+    try:
+        bible_block = style_bible_prompt_block(manifest.style_bible)
+    except ValueError as exc:
+        raise DirectorError(str(exc)) from exc
+    if bible_block:
+        lines.append(bible_block)
     if scene_ids is not None:
         lines.append(
             "The human only allowed changes to these scene_id values: "
@@ -977,8 +1008,21 @@ def revise_scenes(
     settings = settings or get_settings()
     client = client or OpenAI(base_url=settings.llm_base_url, api_key=settings.llm_api_key)
     manifest = load_manifest(project_dir)
+    # Engine-aware prompt assembly (mirrors generate_manifest): an h3_native
+    # revision WITHOUT H3_MULTISHOT_RULES lets the model rewrite the native
+    # multi-shot blocks as tts-style micro-cuts, and a trailer revision
+    # without the trailer rules loses the 35mm aesthetic contract the
+    # original episode was built on.
+    system_prompt = DIRECTOR_SYSTEM_PROMPT
+    if manifest.style_mode == "trailer":
+        if manifest.dialogue_engine == "h3_native":
+            system_prompt = system_prompt + "\n" + H3_TRAILER_AESTHETIC_NOTE
+        else:
+            system_prompt = system_prompt + "\n" + TRAILER_STYLE_RULES
+    if manifest.dialogue_engine == "h3_native":
+        system_prompt = system_prompt + "\n" + H3_MULTISHOT_RULES
     messages: list[dict[str, str]] = [
-        {"role": "system", "content": DIRECTOR_SYSTEM_PROMPT + _REVISE_SYSTEM_SUFFIX},
+        {"role": "system", "content": system_prompt + _REVISE_SYSTEM_SUFFIX},
         {
             "role": "user",
             "content": _build_revise_user_prompt(manifest, feedback, scene_ids),

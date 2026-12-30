@@ -1163,7 +1163,7 @@ def cast(
     from studio.vision import reconcile_character_profiles
 
     reconcile_report = reconcile_character_profiles(
-        project_dir, manifest, settings=settings
+        project_dir, manifest, settings=settings, no_unload=no_unload
     )
     # adult_gon_vs_meruem v2 fix 4b: one visible line per character — an
     # unparseable reconcile verdict must never pass silently as OK.
@@ -1486,7 +1486,7 @@ def render(
                 from studio.vision import reconcile_character_profiles
 
                 reconcile_report = reconcile_character_profiles(
-                    project_dir, manifest, settings=settings
+                    project_dir, manifest, settings=settings, no_unload=no_unload
                 )
                 # adult_gon_vs_meruem v2 fix 4b: one visible line per
                 # character (OK / corrected / parse_error + observed traits).
@@ -1726,7 +1726,16 @@ def render(
                 "clips", _result_rows(clip_results, lambda r: f"scene {r.scene_id:02d}")
             )
             if candidates > 1:
+                # Best-of-N: the winning candidate among N is a HUMAN decision
+                # (open review_candidates.html, compare, `studio pick`), so the
+                # automatic VLM clip-QA below is skipped — it would audit N
+                # candidates and "smart-retry" away the very variety the user
+                # asked for.
                 review_page = project_dir / "02_clips" / "review_candidates.html"
+                console.print(
+                    "[yellow]Best-of-N: clip auto-QA is skipped — selecting "
+                    "the winning candidate is a human decision.[/yellow]"
+                )
                 if review_page.is_file():
                     console.print(
                         f"[green]Candidates review: {review_page}[/green] — "
@@ -1737,10 +1746,17 @@ def render(
             # smart-retry the failures ONCE (fresh seed; aggressive eye/mouth
             # motion clauses stripped for eye/physics defects) BEFORE the clip
             # feeds the assembly. Single --scene runs skip it: a targeted
-            # re-render is already deliberate. Runs that rendered nothing new
-            # skip it too: clips already approved on disk are never
-            # re-audited, so no VLM is loaded.
-            if not no_clip_qa and scene is None and settings.vision_enabled:
+            # re-render is already deliberate. Best-of-N runs (candidates > 1)
+            # skip it too: picking the winner among N is a human decision
+            # (review_candidates.html + `studio pick`), announced above. Runs
+            # that rendered nothing new skip it too: clips already approved on
+            # disk are never re-audited, so no VLM is loaded.
+            if (
+                not no_clip_qa
+                and scene is None
+                and candidates <= 1
+                and settings.vision_enabled
+            ):
                 if any(r.status == "rendered" for r in clip_results):
                     console.print("Clip auto-QA: auditing clips (one VLM load) ...")
                     verdicts, retries = comfy.run_clip_qa(
