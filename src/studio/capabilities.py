@@ -49,6 +49,7 @@ from studio.comfy import (
 from studio.config import Settings, get_settings
 from studio.styles import list_style_bibles
 from studio.subtitles import SUBTITLE_STYLES
+from studio.vram import _strata_server_root
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from pathlib import Path
@@ -702,18 +703,21 @@ def _service_report(settings: Settings) -> dict[str, dict[str, Any]]:
     except Exception as exc:  # noqa: BLE001 -- fail-soft service probe
         services["comfyui"] = {"url": settings.comfyui_url, "reachable": False, "error": str(exc)}
 
+    # ``LLM_BASE_URL`` points at the OpenAI-compatible API (``.../v1``) but
+    # Strata's control plane lives at the SERVER ROOT: probe the root
+    # ``/health`` first (the canonical probe), then the API ``/v1/models``,
+    # then the bare root. A non-2xx/3xx answer falls through to the next.
     strata_base = settings.llm_base_url.rstrip("/")
-    # /health first (the canonical probe), root as fallback: some OpenAI-
-    # compatible servers only answer / and /v1/models. A non-2xx/3xx answer
-    # on /health falls through to root too.
+    strata_root = _strata_server_root(settings.llm_base_url)
     strata_report: dict[str, Any] | None = None
     strata_error = ""
-    for probe in (f"{strata_base}/health", strata_base):
+    for probe in (f"{strata_root}/health", f"{strata_base}/models", strata_root):
         try:
             response = httpx.get(probe, timeout=_SERVICE_TIMEOUT_SEC)
             if response.status_code < 400:
                 strata_report = {
                     "url": settings.llm_base_url,
+                    "root": strata_root,
                     "reachable": True,
                     "status_code": response.status_code,
                 }
@@ -749,9 +753,11 @@ def get_studio_capabilities(
 
     Returns a dict with the option categories (dialogue_engines,
     video_backends, scene_routes, visual_presets, framing_and_subtitles,
-    casting_and_continuity, quality_and_selection, audio_and_pacing), plus
+    casting_and_continuity, quality_and_selection, audio_and_pacing),
+    ``grade_looks`` (the human description of every ``grade_preset``),
     ``workflows`` (installed/missing per JSON), ``commands`` and — when
-    ``check_services`` — ``services``.
+    ``check_services`` — ``services`` (Strata is probed at the SERVER ROOT,
+    not under ``/v1``: the control plane lives there).
     """
     settings = settings or get_settings()
     catalog = _static_catalog()
@@ -773,6 +779,7 @@ def get_studio_capabilities(
 
     result: dict[str, Any] = {
         **catalog,
+        "grade_looks": dict(_GRADE_LOOKS),
         "workflows": _workflow_report(),
         "commands": dict(_COMMANDS),
     }
