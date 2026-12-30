@@ -37,6 +37,9 @@ agentic pipeline that produces vertical 9:16 "Anime Live-Action / Dark Fantasy" 
 │   ├── assemble.py        # Studio-style FFmpeg assembly (ducking + loudnorm + NVENC)
 │   ├── tiktok.py          # TikTok Content Posting API v2 draft upload (Bloque 4)
 │   ├── mcp_server.py      # Native MCP server for OpenCode (`studio-mcp`)
+│   ├── edits.py           # Shared manifest-edit contract (MCP + Web UI API)
+│   ├── jobs.py            # Single-GPU job queue for the Web UI (JobManager)
+│   ├── api.py             # Local FastAPI backend for the Studio Web UI (`studio ui`)
 │   └── cli.py             # Typer + Rich CLI (`studio`)
 ├── assets/music/          # Optional royalty-free music beds (gitignored)
 ├── opencode.json          # Registers the local `anime-studio` MCP server
@@ -336,6 +339,38 @@ Before the v2v Director writes the manifest, every representative source frame
    `no_vision=true`, or `VISION_ENABLED=false` in `.env` skips the VLM pass
    entirely (no `visual_hint` anywhere; everything else is unchanged).
 
+## Studio Web UI backend (Fase 2A)
+
+`studio ui` launches a LOCAL FastAPI backend (`src/studio/api.py`, bound to
+127.0.0.1 by default) that fronts the whole pipeline for the browser UI (the
+frontend itself lands in Fase 2B under `web/`):
+
+- **One GPU job at a time**: every GPU stage (cast, render, upscale, tts,
+  foley, music, subtitles, assemble, build, continuum, previs, TikTok draft)
+  is a job submitted to `src/studio/jobs.py::JobManager` — a single daemon
+  worker thread consuming a `queue.Queue`, so N button clicks become N
+  strictly sequential jobs and never race for the shared RTX 5090 VRAM (the
+  AGENTS.md VRAM rule, enforced in code). Job endpoints return `202 +
+  JobRecord`; `GET /api/jobs` polls and `GET /api/jobs/{id}/events` streams
+  `log`/`status`/`done` events over SSE. Candidate pick (`scenes/{id}/pick`)
+  is synchronous: it is a file swap.
+- **One edit contract**: project/scene edits go through `src/studio/edits.py`
+  (field whitelists, immutable-field rejection, `needs_redo` auto-marking
+  with the keyframe->clip cascade, Pydantic re-validation). The MCP tools and
+  the API both call it, so the two surfaces can never drift.
+- **Boundary + uploads**: every project/file path resolves INSIDE
+  `projects/` (traversal and symlink escapes are rejected); the file server
+  answers HTTP `Range` with `206 Partial Content` (instant `<video>` seeking)
+  and `Cache-Control: no-cache`; reference uploads are Pillow-verified
+  (`base`/`real`/`body`/`env` kinds into `00_refs/`), body sheets copy in one
+  click, and music beds upload into `00_music/` (extension-checked against
+  `assemble.MUSIC_EXTENSIONS`).
+- **Capabilities**: `GET /api/capabilities` serves the same catalog as the
+  MCP tool, including `grade_looks` (the human description of every
+  `grade_preset`); with `check_services=true` Strata is probed at the SERVER
+  ROOT (`{root}/health` -> `{base}/models` -> `{root}`), because
+  `LLM_BASE_URL` points at `/v1` but the control plane lives at the root.
+
 ## MCP server (OpenCode integration)
 
 `opencode.json` registers the local MCP server `anime-studio` (`uv run studio-mcp`).
@@ -490,6 +525,7 @@ uv run studio build projects/<slug> [--stage-all] [--fast-nvenc] [--hq] [--no-ci
 uv run studio auth-tiktok                           # OAuth2 authorize (local server, token stored gitignored)
 uv run studio upload projects/<slug> [--video PATH] # Push draft to TikTok inbox (publish manually)
 uv run studio-mcp                           # Native MCP server for OpenCode (stdio)
+uv run studio ui [--host H] [--port P] [--open/--no-open] [--reload]  # Local Web UI backend
 uv run pytest -v                               # Unit tests
 uv run ruff check .                            # Linter
 ```

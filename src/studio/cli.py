@@ -3187,3 +3187,58 @@ def continuum(
             border_style="green",
         )
     )
+
+
+@app.command()
+def ui(
+    host: Annotated[
+        str,
+        typer.Option("--host", help="Bind address for the local Web UI server."),
+    ] = "127.0.0.1",
+    port: Annotated[
+        int,
+        typer.Option("--port", help="Port for the local Web UI server."),
+    ] = 8000,
+    open_browser: Annotated[
+        bool,
+        typer.Option("--open/--no-open", help="Open the browser once the server is up."),
+    ] = True,
+    reload: Annotated[
+        bool,
+        typer.Option("--reload", help="Auto-reload on source changes (development)."),
+    ] = False,
+) -> None:
+    """Launch the local Studio Web UI (FastAPI backend + single-GPU job queue).
+
+    Serves ``studio.api.create_app`` on http://host:port. Every GPU stage
+    the UI triggers runs through ONE worker thread: jobs queue in order and
+    never compete for the shared RTX 5090 VRAM (the AGENTS.md VRAM rule,
+    enforced by ``studio.jobs.JobManager``). When ``web/dist/`` does not
+    exist yet the root route reports the API is ready (Fase 2B builds the
+    frontend).
+    """
+    import threading
+    import webbrowser
+
+    import uvicorn
+
+    url = f"http://{host}:{port}"
+    if open_browser:
+        # Give uvicorn a moment to bind before pointing the browser at it.
+        threading.Timer(1.5, lambda: webbrowser.open(url)).start()
+    console.print(
+        Panel(
+            f"[green]Studio Web UI starting on [bold]{escape(url)}[/bold][/green]\n"
+            f"GPU jobs run ONE at a time (queue: studio.jobs.JobManager).\n"
+            "Press CTRL+C to stop.",
+            title="studio ui",
+            border_style="green",
+        )
+    )
+    uvicorn.run(
+        "studio.api:create_app",
+        factory=True,
+        host=host,
+        port=port,
+        reload=reload,
+    )
