@@ -523,12 +523,13 @@ def test_grade_preset_constants() -> None:
         "colorbalance=rs=-0.04:gs=-0.01:bs=0.08:rm=-0.05:gm=-0.02:bm=0.07:"
         "rh=-0.03:gh=-0.01:bh=0.04"
     )
-    # Blockbuster VFX: punchy contrast + gentle sharpening, ZERO grain and
-    # ZERO vignette (the Bloque 6 grade's noise/vignette painted over the
-    # generated VFX detail).
+    # Blockbuster VFX: SOFT contrast/saturation + light sharpening, ZERO grain
+    # and ZERO vignette (the Bloque 6 grade's noise/vignette painted over the
+    # generated VFX detail); the old punchy curve pushed AI frames toward
+    # neon/2D-looking VFX, so the curve was softened (1.05/1.06/0.22).
     assert GRADE_PRESETS["blockbuster_vfx"] == (
-        "eq=contrast=1.07:saturation=1.12:gamma=1.02,"
-        "unsharp=5:5:0.45:5:5:0.0"
+        "eq=contrast=1.05:saturation=1.06:gamma=1.01,"
+        "unsharp=5:5:0.22:5:5:0.0"
     )
     assert CINEMA_GRADE_FILTERS == (
         "eq=contrast=1.05:saturation=0.92,vignette=PI/5,noise=alls=2:allf=t+u"

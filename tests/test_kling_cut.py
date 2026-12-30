@@ -161,9 +161,10 @@ def _assemble_project(
 
 
 def test_blockbuster_vfx_preset_pins_the_exact_filter_string() -> None:
-    # Punchy VFX contrast + gentle gamma lift + edge-aware sharpening.
+    # Soft VFX contrast + whisper of gamma + light sharpening (the old
+    # punchy curve pushed AI frames toward neon/2D-looking VFX).
     assert GRADE_PRESETS["blockbuster_vfx"] == (
-        "eq=contrast=1.07:saturation=1.12:gamma=1.02,unsharp=5:5:0.45:5:5:0.0"
+        "eq=contrast=1.05:saturation=1.06:gamma=1.01,unsharp=5:5:0.22:5:5:0.0"
     )
 
 

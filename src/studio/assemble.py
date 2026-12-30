@@ -103,13 +103,15 @@ GRADE_PRESETS: dict[str, str] = {
         "colorbalance=rs=-0.04:gs=-0.01:bs=0.08:rm=-0.05:gm=-0.02:bm=0.07:"
         "rh=-0.03:gh=-0.01:bh=0.04"
     ),
-    # Blockbuster VFX: punchy contrast/saturation with a gentle gamma lift and
-    # edge-aware sharpening — ZERO grain and ZERO vignette, so AI-generated
-    # VFX frames stay crisp instead of film-grainy (the Bloque 6 grade's
-    # noise/vignette painted over generated detail).
+    # Blockbuster VFX: SOFT contrast/saturation with a whisper of gamma and
+    # light sharpening — ZERO grain and ZERO vignette, so AI-generated VFX
+    # frames stay crisp instead of film-grainy (the Bloque 6 grade's
+    # noise/vignette painted over generated detail). The old punchy curve
+    # (1.07/1.12/0.45) pushed AI frames toward neon/2D-looking VFX; the
+    # softened curve keeps photoreal skin/material response on VFX shots.
     "blockbuster_vfx": (
-        "eq=contrast=1.07:saturation=1.12:gamma=1.02,"
-        "unsharp=5:5:0.45:5:5:0.0"
+        "eq=contrast=1.05:saturation=1.06:gamma=1.01,"
+        "unsharp=5:5:0.22:5:5:0.0"
     ),
 }
 #: Music bed gain: 0.70 (with the 3.5:1 duck) crushed both the SFX and the
