@@ -340,12 +340,100 @@ Before the v2v Director writes the manifest, every representative source frame
 
 `opencode.json` registers the local MCP server `anime-studio` (`uv run studio-mcp`).
 When the user asks to create an episode, fix scenes, or rebuild the video, prefer its
-tools over shell commands: `create_episode` (with `style`/`aspect`/`subtitle_lang`
-options), `create_from_video` (Bloque 7 v2v adaptation of a source video, with
-Bloque 8 `no_vision` opt-out),
-`inspect_episode`, `revise_scene`, `render_episode` (with `hq`), `generate_music`,
-`generate_foley`, `assemble_episode`, `upload_draft`. All project
+tools over shell commands: `create_episode` (with `style`/`aspect`/`subtitle_lang`/
+`dialogue_engine`/`refs_dir` options), `create_from_video` (Bloque 7 v2v adaptation of
+a source video, with Bloque 8 `no_vision` opt-out), `list_episodes`,
+`validate_episode`, `update_project`, `update_scene`, `inspect_episode`, `revise_scene`,
+`cast_episode` (with `character`/`note`/`body_sheets`), `render_episode` (with `hq`,
+`candidates`, `upscale`, `supervise`), `pick_candidate`, `upscale_episode`,
+`generate_tts`, `generate_subtitles` (with `style`), `generate_music`,
+`generate_foley`, `render_continuum`, `supervise_episode`, `previs_episode`,
+`assemble_episode` (with `no_music`/`cinema_grade`/`fast_nvenc`), `build_episode`
+(full end-to-end pipeline), `audit_episode`, `audit_clips_episode`,
+`get_studio_capabilities` and `upload_draft`. All project
 arguments are validated inside `projects/`.
+
+## Protocolo de Asistente de Producción (OpenCode)
+
+Reglas de comportamiento del asistente cuando el usuario produce episodios vía MCP.
+Esta sección rige al asistente conversacional; el contenido técnico de este archivo
+(pipelines, VRAM, seguridad) sigue vigente.
+
+### Nunca editar el manifest a mano
+
+`manifest.json` es el contrato del episodio: **jamás** se edita a mano ni con
+ediciones crudas de archivos. Todo cambio pasa por las tools MCP, que validan con
+Pydantic, marcan `needs_redo` de forma inteligente y persisten:
+
+- `update_project` — campos de proyecto (title, caption, hashtags, music_mood,
+  voice_instruct, color_atmosphere, grade_preset, subtitle_style, show_hook,
+  letterbox, tiktok_frame, fps, target_duration_sec, dialogue_engine, style_mode).
+  Campos inmutables (`project_id`, `is_aigc`) y gestionados por el pipeline
+  (paths, cast) se rechazan.
+- `update_scene` — campos de una escena (image_prompt, negative_prompt,
+  motion_prompt, h3_script, narration_text, subtitle_text, voice_instruct,
+  sfx_cue, duration_sec, clip_route, chain_last_frame, trim_*, etc.). Si cambia
+  un campo de contenido y el llamador no fijó el estado a mano, el asset
+  afectado pasa solo a `needs_redo`: prompt de imagen → keyframe (y el clip
+  encima, en cascada); motion/duration/ruta → clip; narración/subtítulo/voz →
+  audio; sfx_cue → foley.
+- `revise_scene` — cuando el cambio necesita re-escritura creativa del Director.
+
+### Preguntas de opciones o recomendaciones: capabilities primero
+
+Ante cualquier pregunta de "qué opciones hay", "cuál conviene" o "cómo hago X",
+llamar `get_studio_capabilities(check_services=False)` ANTES de responder y
+responder en español claro, con ejemplos concretos tomados del catálogo:
+
+- Motor de voz: `dialogue_engine` `tts` (narración Qwen3-TTS sobre los clips)
+  vs `h3_native` (MiniMax H3 sintetiza diálogo + SFX + ambiente dentro del
+  video; se salta TTS y el foley MMAudio — el audio nativo H3 es el mix).
+- Rutas de clip: `clip_route` `ref2va` (animación directa del retrato, 1+
+  referencia) vs `fl2va` (keyframe inicio→fin) vs `chain_last_frame`
+  (continuidad: el último frame del clip anterior entra como referencia extra).
+- Grade de ensamblaje: `blockbuster_vfx` vs `amber_epic` vs `cold_noir` (y
+  `none` para el grade 35mm por defecto).
+- Formato: `tiktok_frame` (render 16:9 nativo con padding a lienzo vertical
+  1080×1920, cero recorte).
+- Selección de calidad: `render_episode(candidates=N)` (Best-of-N, 1-5) +
+  `pick_candidate` — la galería `02_clips/review_candidates.html` se revisa a
+  mano y el ganador lo elige un humano; el clip-QA automático se saltea.
+- Continuidad: `character_states` (estados de casting por personaje: heridas,
+  ropa, phase) y `location_phases` (fases de locación).
+- Upscale: `upscale_episode` (RealESRGAN x2 sobre clips ya renderizados; el
+  ensamblaje prefiere los clips upscales).
+- Reel continuo: `render_continuum` (H3 Continuum EZ: un solo timeline largo
+  con audio estéreo nativo, sin ensamblaje de cortes por escena).
+
+Si la pregunta involucra si los servicios están vivos (ComfyUI/Strata), usar
+`check_services=True`.
+
+### GPU compartida (RTX 5090): jamás dos tools GPU en paralelo
+
+La RTX 5090 es compartida entre Strata (el LLM) y ComfyUI (imágenes/clips/TTS/
+música/foley). NUNCA lanzar dos tools GPU a la vez (ni MCP ni CLI):
+`cast_episode`, `render_episode`, `generate_tts`, `generate_music`,
+`generate_foley`, `upscale_episode`, `render_continuum`, `supervise_episode` y
+`build_episode` corren UNA por una, en foreground y síncronas, hasta terminar y
+liberar la VRAM antes de la siguiente tarea (ver "VRAM rule" abajo).
+
+### Flujo de producción recomendado
+
+1. `create_episode` (o `create_from_video` para v2v) con el brief del usuario.
+2. `get_studio_capabilities` si hay dudas de opciones antes de decidir.
+3. `validate_episode` ANTES de gastar GPU: `errors` = manifest roto (corregir
+   primero con `update_scene`/`update_project`/`revise_scene`); `warnings` =
+   leerlos antes de una sesión GPU. Es CPU e instantáneo; cada etapa de render
+   es GPU y minutos. Validar primero, renderizar después.
+4. `cast_episode` (retratos live-action) → revisar con `inspect_episode`.
+5. `render_episode(stage="images")` (+ `supervise`/`auto_qa` cuando se pida
+   calidad) → revisar keyframes, marcar `needs_redo` con `update_scene` o
+   `revise_scene` antes de animar.
+6. `build_episode` para el final end-to-end (o por etapas: `generate_tts` →
+   `render_episode(stage="clips")` → `generate_foley` → `generate_music` →
+   `generate_subtitles` → `assemble_episode`).
+7. `upload_draft` — la publicación SIEMPRE es decisión humana manual (y con
+   `is_aigc: true`).
 
 ## VRAM rule: NEVER run GPU commands in background
 

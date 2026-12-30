@@ -17,7 +17,8 @@ from pathlib import Path
 from typing import Any
 
 from studio import comfy, supervisor, tiktok, vram
-from studio.assemble import render_final
+from studio.assemble import find_project_music, render_final
+from studio.capabilities import get_studio_capabilities as _get_capabilities
 from studio.comfy import load_manifest
 from studio.config import get_settings
 from studio.director import (
@@ -36,9 +37,12 @@ from studio.gemini_director import (
     save_fallback_plan_prompt,
     timestamp_to_sec,
 )
+from studio.linter import lint_manifest
 from studio.previs import build_previs
 from studio.refs import ensure_character_refs
 from studio.schemas import ProjectManifest, slug_from_idea, slugify_name
+from studio.subtitles import SUBTITLE_STYLES, render_subtitles
+from studio.tts import render_audio
 from studio.v2v import (
     SOURCE_SUBDIR,
     extract_planned_segments,
@@ -92,6 +96,354 @@ def _asset_rows(results: Any) -> list[dict]:
     return rows
 
 
+def _lint_rows(issues: list[Any]) -> list[dict]:
+    """Normalize LintIssue objects to JSON-safe dicts."""
+    return [
+        {
+            "scene_id": issue.scene_id,
+            "severity": issue.severity,
+            "code": issue.code,
+            "message": issue.message,
+        }
+        for issue in issues
+    ]
+
+
+#: Project-level fields ``update_project`` may rewrite. Everything else is
+#: either immutable (project_id, scenes), asset-managed (the *_path fields,
+#: character_profiles reconciled by the VLM pass, character_states /
+#: locations / location_phases cast by the pipeline) or a security invariant
+#: (is_aigc must stay true). Creative rewrites of scene content go through
+#: ``update_scene`` or ``revise_scene`` instead.
+_PROJECT_UPDATABLE_FIELDS: tuple[str, ...] = (
+    "title",
+    "hook_text_overlay",
+    "caption",
+    "hashtags",
+    "cta_comment_question",
+    "music_mood",
+    "music_lyrics",
+    "voice_instruct",
+    "color_atmosphere",
+    "grade_preset",
+    "subtitle_style",
+    "show_hook",
+    "letterbox",
+    "tiktok_frame",
+    "fps",
+    "target_duration_sec",
+    "dialogue_engine",
+    "style_mode",
+)
+
+#: Scene-level fields ``update_scene`` may rewrite. ``scene_id`` and every
+#: asset path (image/clip/audio/foley/upscaled/end/source/previs) are
+#: pipeline-managed and rejected; the four status fields ARE settable (the
+#: auto-marking below only fills the gaps the caller leaves open).
+_SCENE_UPDATABLE_FIELDS: tuple[str, ...] = (
+    "duration_sec",
+    "narration_text",
+    "subtitle_text",
+    "image_prompt",
+    "negative_prompt",
+    "motion_prompt",
+    "camera_movement",
+    "sfx_cue",
+    "h3_script",
+    "character_refs",
+    "seed",
+    "voice_instruct",
+    "end_image_prompt",
+    "location_id",
+    "screen_direction",
+    "damage_state",
+    "continue_from_scene",
+    "trim_start_sec",
+    "trim_end_sec",
+    "clip_route",
+    "chain_last_frame",
+    "shot_type",
+    "has_clear_face",
+    "crop_anchor",
+    "black_lead_sec",
+    "fade_in_sec",
+    "music_volume",
+    "impact_timestamps_sec",
+    "audio_bleed_sec",
+    "image_status",
+    "clip_status",
+    "audio_status",
+    "foley_status",
+)
+
+#: Which content fields force which asset status back to ``needs_redo`` when
+#: ``update_scene`` rewrites them and the caller did NOT set the status
+#: explicitly (the revise_scenes contract: changing the narration re-renders
+#: the voice, changing the image prompt re-renders the keyframe, and a
+#: re-rendered keyframe invalidates the clip over it).
+_STATUS_TRIGGERS: dict[str, tuple[str, ...]] = {
+    "image_status": (
+        "image_prompt",
+        "negative_prompt",
+        "character_refs",
+        "shot_type",
+        "seed",
+        "location_id",
+        "end_image_prompt",
+        "has_clear_face",
+        "crop_anchor",
+    ),
+    "clip_status": (
+        "motion_prompt",
+        "duration_sec",
+        "clip_route",
+        "chain_last_frame",
+        "continue_from_scene",
+        "trim_start_sec",
+        "trim_end_sec",
+        "h3_script",
+        "black_lead_sec",
+        "fade_in_sec",
+    ),
+    "audio_status": ("narration_text", "subtitle_text", "voice_instruct"),
+    "foley_status": ("sfx_cue",),
+}
+
+
+def _status_counts(manifest: ProjectManifest, field: str) -> dict[str, int]:
+    """Per-asset-status scene counts for ``list_episodes``."""
+    counts: dict[str, int] = {}
+    for scene in manifest.scenes:
+        status = getattr(scene, field)
+        counts[status] = counts.get(status, 0) + 1
+    return counts
+
+
+def _music_pending(project_dir: Path, *, stage_all: bool) -> bool:
+    """True when ACE-Step should render the bed (mirrors the CLI helper).
+
+    An operator-provided ``00_music/`` bed wins over everything, a missing
+    ACE-Step workflow means the stage never runs, and an existing bed on disk
+    is only re-rendered with ``stage_all``.
+    """
+    if comfy.music_workflow_path() is None:
+        return False
+    if find_project_music(project_dir) is not None:
+        return False
+    if stage_all:
+        return True
+    manifest = load_manifest(project_dir)
+    return not (manifest.music_path and (project_dir / manifest.music_path).is_file())
+
+
+@server.tool()
+def get_studio_capabilities(check_services: bool = False) -> dict:
+    """The full capability catalog: every option, route and preset THIS studio has.
+
+    Call this FIRST before answering any question about what the studio can
+    do or which option to pick (dialogue engines, clip backends, scene
+    routes, grade/subtitle presets, casting tools, quality selection, audio
+    and pacing) — the catalog is the single source of truth: option values,
+    what each one does, when to use it and when NOT to, plus the installed
+    ComfyUI workflows (installed/missing per JSON) and the CLI commands.
+
+    ``check_services`` (default False) adds a fail-soft live probe of
+    ComfyUI and Strata (a ``services`` block, ~2 s pings); keep it False for
+    pure option/recommendation questions and set it True when about to
+    launch GPU work and the services' liveness matters.
+    """
+    return _get_capabilities(check_services=check_services)
+
+
+@server.tool()
+def list_episodes() -> dict:
+    """Inventory every project under ``projects/`` with its pipeline status.
+
+    One row per project directory holding a ``manifest.json``: identity
+    (project_id, title, language, aspect, dialogue engine, scene count),
+    per-asset status counts (image/clip/audio/foley: pending/needs_redo/
+    rendered/...) and whether a final reel exists. Corrupt or invalid
+    manifests are reported per row (``error``) instead of failing the
+    whole inventory. Read-only: no GPU, no LLM.
+    """
+    settings = get_settings()
+    root = settings.projects_dir
+    episodes: list[dict] = []
+    if root.is_dir():
+        for child in sorted(root.iterdir()):
+            if not child.is_dir() or not (child / "manifest.json").is_file():
+                continue
+            try:
+                manifest = load_manifest(child)
+            except Exception as exc:  # noqa: BLE001 -- inventory must survive corrupt rows
+                episodes.append({"project_id": child.name, "error": str(exc)})
+                continue
+            episodes.append(
+                {
+                    "project_id": manifest.project_id,
+                    "title": manifest.title,
+                    "language": manifest.language,
+                    "aspect_ratio": manifest.aspect_ratio,
+                    "dialogue_engine": manifest.dialogue_engine,
+                    "scene_count": len(manifest.scenes),
+                    "image_status": _status_counts(manifest, "image_status"),
+                    "clip_status": _status_counts(manifest, "clip_status"),
+                    "audio_status": _status_counts(manifest, "audio_status"),
+                    "foley_status": _status_counts(manifest, "foley_status"),
+                    "has_final_video": manifest.final_video_path is not None,
+                }
+            )
+    return {"projects_dir": str(root), "episodes": episodes}
+
+
+@server.tool()
+def validate_episode(project: str) -> dict:
+    """Validate the manifest contract WITHOUT spending GPU or LLM time.
+
+    Loads ``manifest.json`` through the strict Pydantic contract (a malformed
+    manifest raises here) and runs the full studio linter (H3 script picture
+    ranges, continuity references, duration budgets, v2v ground truth, ...).
+    Run this BEFORE any expensive render: ``errors`` must be empty, and
+    ``warnings`` are worth reading before a GPU session. Returns
+    ``{"project_id", "valid", "scene_count", "errors", "warnings"}`` with
+    per-issue ``scene_id``/``severity``/``code``/``message``.
+    """
+    project_dir = _resolve_project_dir(project)
+    manifest = load_manifest(project_dir)
+    issues = lint_manifest(manifest)
+    errors = [issue for issue in issues if issue.severity == "error"]
+    warnings = [issue for issue in issues if issue.severity == "warning"]
+    return {
+        "project_id": manifest.project_id,
+        "valid": not errors,
+        "scene_count": len(manifest.scenes),
+        "errors": _lint_rows(errors),
+        "warnings": _lint_rows(warnings),
+    }
+
+
+@server.tool()
+def update_project(project: str, updates: dict) -> dict:
+    """Update whitelisted PROJECT-level manifest fields (no LLM, no GPU).
+
+    ``updates`` maps field names to new values. Allowed fields: title,
+    hook_text_overlay, caption, hashtags, cta_comment_question, music_mood,
+    music_lyrics, voice_instruct, color_atmosphere, grade_preset,
+    subtitle_style, show_hook, letterbox, tiktok_frame, fps,
+    target_duration_sec, dialogue_engine, style_mode. Everything else is
+    rejected: ``project_id`` and ``is_aigc`` are immutable, asset paths and
+    the cast (character_profiles/character_states/locations/
+    location_phases) are pipeline-managed, and scene content changes go
+    through ``update_scene``/``revise_scene`` instead. The whole manifest is
+    re-validated through Pydantic (an invalid value raises, nothing is
+    persisted) and ``manifest.json`` is saved. Returns the applied fields
+    plus the full lint report.
+    """
+    if not updates:
+        msg = "updates is empty: nothing to change"
+        raise ValueError(msg)
+    if "project_id" in updates:
+        msg = "project_id is immutable: it names the project directory"
+        raise ValueError(msg)
+    unknown = sorted(set(updates) - set(_PROJECT_UPDATABLE_FIELDS))
+    if unknown:
+        msg = (
+            f"unknown project field(s): {', '.join(unknown)}; "
+            f"allowed: {', '.join(_PROJECT_UPDATABLE_FIELDS)}"
+        )
+        raise ValueError(msg)
+    project_dir = _resolve_project_dir(project)
+    manifest = load_manifest(project_dir)
+    for key, value in updates.items():
+        setattr(manifest, key, value)
+    # setattr skips field validators: re-validate the whole contract through
+    # Pydantic before persisting (an invalid value raises, nothing is saved).
+    manifest = ProjectManifest.model_validate(manifest.model_dump(mode="json"))
+    comfy.persist_manifest(project_dir, manifest)
+    return {
+        "project_id": manifest.project_id,
+        "updated": dict(updates),
+        "lint": _lint_rows(lint_manifest(manifest)),
+    }
+
+
+@server.tool()
+def update_scene(project: str, scene_id: int, updates: dict) -> dict:
+    """Update whitelisted SCENE-level fields of one scene (no LLM, no GPU).
+
+    ``updates`` maps field names to new values; ``scene_id`` itself and every
+    asset path are pipeline-managed and rejected. When a CONTENT field is
+    rewritten and the caller did NOT set the corresponding status explicitly,
+    the affected assets flip to ``needs_redo`` so the next render step
+    re-renders exactly what moved: keyframe fields (image_prompt,
+    negative_prompt, character_refs, shot_type, seed, location_id,
+    end_image_prompt, has_clear_face, crop_anchor) -> image_status (and the
+    clip over a re-rendered keyframe cascades to clip_status); clip fields
+    (motion_prompt, duration_sec, clip_route, chain_last_frame,
+    continue_from_scene, trim_start_sec, trim_end_sec, h3_script,
+    black_lead_sec, fade_in_sec) -> clip_status; narration/subtitle_text/
+    voice_instruct -> audio_status; sfx_cue -> foley_status. The whole
+    manifest is re-validated through Pydantic and persisted. Returns the
+    updated scene, the statuses auto-marked and the lint issues for THAT
+    scene only.
+    """
+    if not updates:
+        msg = "updates is empty: nothing to change"
+        raise ValueError(msg)
+    if "scene_id" in updates:
+        msg = "scene_id is immutable: address the scene through the scene_id argument"
+        raise ValueError(msg)
+    unknown = sorted(set(updates) - set(_SCENE_UPDATABLE_FIELDS))
+    if unknown:
+        msg = (
+            f"unknown scene field(s): {', '.join(unknown)}; "
+            f"allowed: {', '.join(_SCENE_UPDATABLE_FIELDS)}"
+        )
+        raise ValueError(msg)
+    project_dir = _resolve_project_dir(project)
+    manifest = load_manifest(project_dir)
+    target = next((scene for scene in manifest.scenes if scene.scene_id == scene_id), None)
+    if target is None:
+        msg = f"scene {scene_id} does not exist in this manifest"
+        raise ValueError(msg)
+    explicit_statuses = set(updates) & {
+        "image_status",
+        "clip_status",
+        "audio_status",
+        "foley_status",
+    }
+    flipped: list[str] = []
+    for key, value in updates.items():
+        setattr(target, key, value)
+    for status_field, trigger_fields in _STATUS_TRIGGERS.items():
+        if status_field in explicit_statuses:
+            continue
+        if any(field in updates for field in trigger_fields):
+            setattr(target, status_field, "needs_redo")
+            flipped.append(status_field)
+    # Cascade: a re-rendered keyframe invalidates the clip animated over it
+    # (the same contract the supervisor's end-image fix applies).
+    if (
+        "image_status" in flipped
+        and "clip_status" not in explicit_statuses
+        and "clip_status" not in flipped
+    ):
+        target.clip_status = "needs_redo"
+        flipped.append("clip_status")
+    # setattr skips field validators: re-validate the whole contract through
+    # Pydantic before persisting (an invalid value raises, nothing is saved).
+    manifest = ProjectManifest.model_validate(manifest.model_dump(mode="json"))
+    comfy.persist_manifest(project_dir, manifest)
+    updated_scene = next(scene for scene in manifest.scenes if scene.scene_id == scene_id)
+    scene_issues = [issue for issue in lint_manifest(manifest) if issue.scene_id == scene_id]
+    return {
+        "project_id": manifest.project_id,
+        "scene": updated_scene.model_dump(mode="json"),
+        "auto_marked_needs_redo": flipped,
+        "lint": _lint_rows(scene_issues),
+    }
+
+
 @server.tool()
 def create_episode(
     idea: str,
@@ -108,6 +460,8 @@ def create_episode(
     tiktok_frame: bool = False,
     color_atmosphere: str = "",
     style_bible: str = "",
+    dialogue_engine: str = "tts",
+    refs_dir: str | None = None,
 ) -> dict:
     """Create a new episode project with the Director agent (manifest + scaffold).
 
@@ -119,16 +473,28 @@ def create_episode(
     subtitle language for "ja" reels (all audience-facing text in that
     language); ignored for en/es reels.
 
-    Cinematic look: ``grade_preset`` ("none", "amber_epic" or "cold_noir"
-    assembly color grade), ``subtitle_style`` ("karaoke", "cinema" or "none"),
-    ``show_hook`` (burn the hook overlay into karaoke subtitles), ``letterbox``
-    (2.39:1/9:16 inner-frame bars), ``tiktok_frame`` (Cinema v7 widescreen-in-
-    vertical format: native 16:9 render padded into a 1080x1920 portrait
-    canvas), ``color_atmosphere`` (global lighting
+    Cinematic look: ``grade_preset`` ("none", "amber_epic", "cold_noir" or
+    "blockbuster_vfx" assembly color grade), ``subtitle_style`` ("karaoke",
+    "cinema" or "none"), ``show_hook`` (burn the hook overlay into karaoke
+    subtitles), ``letterbox`` (2.39:1/9:16 inner-frame bars), ``tiktok_frame``
+    (Cinema v7 widescreen-in-vertical format: native 16:9 render padded into
+    a 1080x1920 portrait canvas), ``color_atmosphere`` (global lighting
     clause woven into every scene image_prompt at generation) and
     ``style_bible`` (numeric style bible: a bundled name like
     "dark_anime_35mm" or a markdown file path; its quantitative rules ride
     the Director prompt and the bible is stamped on the manifest).
+
+    Voice engine: ``dialogue_engine`` "tts" (default) renders Qwen3-TTS
+    narration over the clips; "h3_native" lets MiniMax H3 synthesize
+    dialogue + SFX + ambience inside the video pass (TTS and MMAudio foley
+    are skipped; the choice is persisted in the manifest).
+
+    Casting ground truth: ``refs_dir`` is a directory of casting reference
+    images (00_refs style: <slug>, <slug>_1..3, <slug>_settei, env_<slug>).
+    When vision is enabled the local VLM describes each image ONCE and the
+    Director receives them as CHARACTER VISUAL GROUND TRUTH (traits never
+    contradicted from anime memory). Fail-open: a VLM error continues
+    without hints; with VISION_ENABLED=false the directory is ignored.
     """
     if style not in ("story", "trailer"):
         msg = "style must be one of: story, trailer"
@@ -142,10 +508,31 @@ def create_episode(
     if subtitle_style not in ("karaoke", "cinema", "none"):
         msg = "subtitle_style must be one of: karaoke, cinema, none"
         raise ValueError(msg)
+    if dialogue_engine not in ("tts", "h3_native"):
+        msg = "dialogue_engine must be one of: tts, h3_native"
+        raise ValueError(msg)
     if tiktok_frame:
         # Cinema v7: the widescreen-in-vertical format is produced at native
         # 16:9; assembly pads the content into the 1080x1920 portrait canvas.
         aspect = "16:9"
+    settings = get_settings()
+    reference_hints: dict[str, str] | None = None
+    refs_warning: str | None = None
+    if refs_dir is not None:
+        refs_path = Path(refs_dir)
+        if not settings.vision_enabled:
+            refs_warning = f"refs_dir ignored (VISION_ENABLED=false): {refs_dir}"
+        elif not refs_path.is_dir():
+            refs_warning = f"refs_dir not a directory: {refs_dir}"
+        else:
+            from studio.vision import describe_reference_images
+
+            try:
+                reference_hints = describe_reference_images(refs_path) or None
+            except Exception as exc:  # noqa: BLE001 -- fail-open VLM boundary
+                # Fail-open: a VLM error must never block generation — the
+                # Director simply runs without the reference ground truth.
+                refs_warning = f"VLM reference hints failed ({exc}); continuing without them"
     manifest = generate_manifest(
         idea,
         language=lang,
@@ -161,14 +548,22 @@ def create_episode(
         tiktok_frame=tiktok_frame,
         color_atmosphere=color_atmosphere,
         style_bible=style_bible or None,
+        dialogue_engine=dialogue_engine,
+        reference_hints=reference_hints,
     )
-    project_dir = scaffold_project_dir(get_settings().projects_dir, manifest)
-    return {
+    project_dir = scaffold_project_dir(settings.projects_dir, manifest)
+    result: dict[str, Any] = {
         "project_id": manifest.project_id,
         "project_dir": str(project_dir),
         "title": manifest.title,
         "scene_count": len(manifest.scenes),
+        "dialogue_engine": manifest.dialogue_engine,
     }
+    if reference_hints:
+        result["reference_hints"] = len(reference_hints)
+    if refs_warning:
+        result["refs_warning"] = refs_warning
+    return result
 
 
 @server.tool()
@@ -505,6 +900,9 @@ def render_episode(
     no_refs: bool = False,
     web_refs: bool = True,
     depth_mode: str = "lite",
+    candidates: int = 1,
+    upscale: bool | None = None,
+    supervise: bool = False,
 ) -> dict:
     """Render keyframes and clips through ComfyUI (stage: all|images|clips).
 
@@ -512,7 +910,8 @@ def render_episode(
     ``no_unload`` is set. ``force`` re-renders scenes regardless of status.
     ``scene`` processes exactly one scene even if it is already rendered.
     ``hq`` selects the Bloque 6 cinema-quality clip route (Wan 20 steps,
-    CFG 3.5, no 4-step LoRAs); ``use_vace`` opts a v2v project into the Wan
+    CFG 3.5, no 4-step LoRAs; 720x1280/1280x720 defaults) — False keeps the
+    fast 4-step route; ``use_vace`` opts a v2v project into the Wan
     VACE source-segment route (the safe default is Wan 2.2 I2V).
     ``video_backend`` picks the clip backend: "auto" (default) prefers
     MiniMax H3 when its workflow JSONs are installed — hybrid per-scene
@@ -524,11 +923,25 @@ def render_episode(
     ``auto_qa`` (default True) runs the VLM keyframe audit after the images
     stage and smart-retries each failed keyframe once (targeted positive
     reinforcement + fresh seed) before any clip renders; single-``scene``
-    runs skip it. ``auto_clip_qa`` (default True) runs the clip-level VLM
-    audit after the clips stage (three frames per clip at 20%/55%/85% of the
-    real duration vs the cast portraits) and smart-retries each failed clip
-    once (fresh seed; aggressive eye/mouth motion clauses stripped for
-    eye/physics defects); single-``scene`` runs skip it too. ``no_refs``
+    runs skip it. ``supervise`` (default False) adds the hybrid visual
+    supervisor pass after the images stage (identity vs the cast portraits,
+    story vs the script): mismatched scenes get their image_prompt rewritten,
+    are marked needs_redo and are re-rendered before any clip spends GPU time
+    on them; single-``scene`` runs skip it. ``auto_clip_qa`` (default True)
+    runs the clip-level VLM audit after the clips stage (three frames per
+    clip at 20%/55%/85% of the real duration vs the cast portraits) and
+    smart-retries each failed clip once (fresh seed; aggressive eye/mouth
+    motion clauses stripped for eye/physics defects); single-``scene`` runs
+    skip it, and so do Best-of-N runs (``candidates`` > 1 — selecting the
+    winning candidate is a human decision via ``pick_candidate``).
+    ``candidates`` (1-5) renders Best-of-N takes (fresh seeds) for the HOOK
+    (first) and CLIMAX (last) scenes, or every scene when the reel has <= 4
+    scenes, or exactly ``scene`` when given: candidates park in
+    ``02_clips/candidates/`` with a ``02_clips/review_candidates.html``
+    gallery; candidate 1 is auto-promoted and any winner is swappable with
+    ``pick_candidate``. ``upscale`` decouples the MiniMax H3 native latent
+    upscale from ``hq`` (None follows hq; True/False force the 1.5x/1.0x
+    refine factor). ``no_refs``
     renders keyframes from picture 1 (the source
     frame) only: no 00_refs/*_real.png portraits are uploaded and a v2v
     project with empty 00_refs/ skips the auto-cast preflight.
@@ -541,14 +954,17 @@ def render_episode(
     character-less pre-vis keyframes: "lite" (default, 8-step distilled
     sheet) or "full" (full-quality variant); anything else raises ValueError.
     The summary gains ``qa_audit`` (per-keyframe verdicts) and ``qa_retry``
-    (re-render outcomes) keys when the keyframe audit runs, and
-    ``clip_qa_audit`` / ``clip_qa_retry`` when the clip audit runs.
+    (re-render outcomes) keys when the keyframe audit runs, ``supervisor``
+    when the supervisor pass runs, and ``clip_qa_audit`` / ``clip_qa_retry``
+    when the clip audit runs.
     """
     if stage not in _RENDER_STAGES:
         msg = "stage must be one of: all, images, clips"
         raise ValueError(msg)
     if scene is not None and scene < 1:
         raise ValueError("scene must be >= 1")
+    if not 1 <= candidates <= 5:
+        raise ValueError("candidates must be between 1 and 5")
     if video_backend not in ("auto", "wan", "minimax_h3", "minimax_h3_ref2va"):
         raise ValueError(
             f"unknown video_backend {video_backend!r}: "
@@ -601,7 +1017,7 @@ def render_episode(
             from studio.vision import reconcile_character_profiles
 
             reconcile_report = reconcile_character_profiles(
-                project_dir, manifest, settings=settings
+                project_dir, manifest, settings=settings, no_unload=no_unload
             )
             corrected = [
                 {"label": slug, "status": "corrected"}
@@ -674,7 +1090,11 @@ def render_episode(
                 manifest.character_states,
                 settings=settings,
                 client=client,
-                force=force,
+                # Only the stages that cast re-derive states with force: on
+                # the clips stage the base portraits are already approved, so
+                # a force re-cast would waste GPU on state portraits that
+                # have not changed (mirrors the CLI render command).
+                force=force if stage in ("all", "images") else False,
             )
             existing = summary.get("casting") or []
             summary["casting"] = [*existing, *_asset_rows(state_results)]
@@ -737,6 +1157,26 @@ def render_episode(
                     for verdict in verdicts
                 ]
                 summary["qa_retry"] = _asset_rows(retries)
+            # Hybrid visual supervisor (mirrors the CLI): the second quality
+            # gate — keyframe identity vs the 00_refs cast portraits, story vs
+            # the script ground truth and objective sanity. Mismatched scenes
+            # get their image_prompt rewritten (color atmosphere preserved),
+            # are marked needs_redo and are re-rendered one by one BEFORE any
+            # clip spends GPU time on a defective keyframe. Single-scene runs
+            # skip it: a targeted re-render is already deliberate.
+            if supervise and scene is None:
+                sup_result = supervisor.supervise_keyframes(
+                    project_dir,
+                    manifest,
+                    settings=settings,
+                    client=client,
+                    no_unload=no_unload,
+                )
+                summary["supervisor"] = {
+                    "backend": sup_result.get("backend", "?"),
+                    "fixed_scenes": sup_result.get("fixed_scenes", []),
+                    "issues": sup_result.get("issues", []),
+                }
         # FASE A Continuity Engine: on the clips stage, top up ONLY the plates
         # genuinely missing (force=False — approved anchors are never
         # re-rendered). An "all" run already rendered them in the images
@@ -773,18 +1213,39 @@ def render_episode(
                 scene=scene,
                 force=force,
                 hq=hq,
+                upscale=upscale,
                 use_vace=use_vace,
                 video_backend=video_backend,
+                candidates=candidates,
             )
             summary["clips"] = _asset_rows(raw_clip_results)
+            if candidates > 1:
+                # Best-of-N (mirrors the CLI): the winning candidate among N
+                # is a HUMAN decision (review_candidates.html + pick_candidate),
+                # so the automatic clip-QA below is skipped — it would audit N
+                # candidates and "smart-retry" away the very variety the caller
+                # asked for.
+                summary["best_of_n"] = [
+                    {
+                        "label": "candidates",
+                        "status": "skipped",
+                        "detail": (
+                            "clip auto-QA skipped — selecting the winning "
+                            "candidate is a human decision; review "
+                            "02_clips/review_candidates.html and swap winners "
+                            "with pick_candidate"
+                        ),
+                    }
+                ]
             # Clip-level auto-QA (mirrors the CLI): audit every rendered clip
             # with one VLM load (three frames per clip) and smart-retry the
-            # failures once. Single-scene runs skip it, and so do runs that
-            # rendered nothing new: clips already approved on disk are never
-            # re-audited (no VLM load).
+            # failures once. Single-scene runs skip it, Best-of-N runs skip it
+            # too, and so do runs that rendered nothing new: clips already
+            # approved on disk are never re-audited (no VLM load).
             if (
                 auto_clip_qa
                 and scene is None
+                and candidates <= 1
                 and settings.vision_enabled
                 and any(r.status == "rendered" for r in raw_clip_results)
             ):
@@ -795,6 +1256,7 @@ def render_episode(
                     no_unload=no_unload,
                     client=client,
                     hq=hq,
+                    upscale=upscale,
                     use_vace=use_vace,
                     video_backend=video_backend,
                 )
@@ -816,11 +1278,150 @@ def render_episode(
 
 
 @server.tool()
+def upscale_episode(
+    project: str,
+    scene: int | None = None,
+    force: bool = False,
+    no_unload: bool = False,
+) -> dict:
+    """Neural RealESRGAN x2 upscale for rendered clips (optional stage).
+
+    Disk-driven selection: scenes whose ``clip_path`` is on disk AND whose
+    ``upscaled_clip_path`` is NOT get the x2 refine pass — the result lands
+    in ``02_clips/scene_XX_hq.mp4``, ``upscaled_clip_path`` is stamped and
+    the manifest is persisted after each scene. The assembly then prefers
+    the upscaled clips over the native ones. ``force`` re-upscales every
+    scene with a clip on disk; ``scene=N`` restricts processing to exactly
+    that scene. Skipped with a detail when ``workflows/video_upscale_api.json``
+    is not installed — a pure quality upgrade that NEVER blocks the pipeline.
+    Requires ComfyUI to be running; frees Strata from VRAM first unless
+    ``no_unload`` is set.
+    """
+    project_dir = _resolve_project_dir(project)
+    manifest = load_manifest(project_dir)
+    if comfy.video_upscale_workflow_path() is None:
+        return {
+            "project_id": manifest.project_id,
+            "upscaled": [],
+            "detail": (
+                "video upscale workflow not found "
+                "(workflows/video_upscale_api.json)"
+            ),
+        }
+    settings = get_settings()
+    vram.check_comfyui_health(settings=settings)
+    if not no_unload:
+        vram.unload_strata(settings=settings)
+    client = comfy.default_client()
+    try:
+        results = comfy.upscale_clips(
+            project_dir,
+            manifest,
+            settings=settings,
+            client=client,
+            scene=scene,
+            force=force,
+        )
+    finally:
+        client.close()
+        # Same rule as render_episode/generate_foley: VRAM freed even on
+        # halfway failure.
+        vram.free_comfyui(settings=settings)
+    return {
+        "project_id": manifest.project_id,
+        "upscaled": _asset_rows(results),
+    }
+
+
+@server.tool()
+def pick_candidate(project: str, scene: int, candidate: int) -> dict:
+    """Promote a Best-of-N candidate to the scene's active clip.
+
+    The human half of ``render_episode(candidates=N>1)``: after a Best-of-N
+    run the candidates park in ``02_clips/candidates/`` with a
+    ``02_clips/review_candidates.html`` gallery — review them and swap the
+    winner in here. ``scene``: 1-based scene id; ``candidate``: 1-based
+    candidate number. The scene's old upscale is cleared; re-run
+    ``assemble_episode``/``build_episode`` to rebuild the reel with the new
+    clip. CPU-only (a file swap): no GPU, no VRAM handshake.
+    """
+    if scene < 1:
+        raise ValueError("scene must be >= 1")
+    if candidate < 1:
+        raise ValueError("candidate must be >= 1")
+    project_dir = _resolve_project_dir(project)
+    promoted = comfy.pick_clip_candidate(project_dir, scene, candidate)
+    manifest = load_manifest(project_dir)
+    return {
+        "project_id": manifest.project_id,
+        "scene": scene,
+        "candidate": candidate,
+        "promoted_clip": str(promoted),
+    }
+
+
+@server.tool()
+def render_continuum(
+    project: str,
+    model: str = "fasth3",
+    seed: int | None = None,
+    no_unload: bool = False,
+) -> dict:
+    """Render ONE long continuous reel via H3 Continuum EZ (timeline_json).
+
+    The whole manifest becomes a single timeline: every scene is one shot,
+    cast portraits/body sheets/environment plates share the nine-slot
+    reference registry, and the H3 Continuum EZ engine renders the episode
+    as one long streaming video with native stereo audio (no per-scene
+    clips, no assembly of clip seams). ``model``: "fasth3" (VSA attention,
+    8 steps, default) or "prism" (Sol-Attn attention) — only the UNet and
+    the attention selection change. ``seed``: deterministic seed (default:
+    random per run). Output: ``05_output/continuum.mp4`` plus a best-effort
+    ``continuum_report.txt`` next to it. A missing cast portrait is a hard
+    error. Requires ComfyUI and the continuum workflow JSON; frees Strata
+    from VRAM first unless ``no_unload`` is set.
+    """
+    project_dir = _resolve_project_dir(project)
+    manifest = load_manifest(project_dir)
+    if comfy.continuum_workflow_path() is None:
+        return {
+            "project_id": manifest.project_id,
+            "continuum_path": None,
+            "detail": f"continuum workflow not found (workflows/{comfy.CONTINUUM_WORKFLOW})",
+        }
+    settings = get_settings()
+    vram.check_comfyui_health(settings=settings)
+    if not no_unload:
+        vram.unload_strata(settings=settings)
+    client = comfy.default_client()
+    try:
+        reel = comfy.render_continuum_reel(
+            project_dir,
+            manifest,
+            settings,
+            client,
+            model=model,
+            seed=seed,
+        )
+    finally:
+        client.close()
+        vram.free_comfyui(settings=settings)
+    return {
+        "project_id": manifest.project_id,
+        "continuum_path": str(reel),
+        "model": model,
+        "seed": seed,
+    }
+
+
+@server.tool()
 def cast_episode(
     project: str,
     force: bool = False,
     character: str | None = None,
     no_unload: bool = False,
+    note: str | None = None,
+    body_sheets: bool = False,
 ) -> dict:
     """Turn the project's 00_refs/ references into live-action portraits.
 
@@ -835,16 +1436,38 @@ def cast_episode(
     In v2v projects with an empty ``00_refs/`` the casting route crops each
     character from its own source frames, so keyframes get real portraits
     instead of hallucinated faces. ``force`` re-casts even when a portrait
-    already exists. Requires ComfyUI to be running; frees Strata from VRAM
-    first unless ``no_unload`` is set and frees ComfyUI afterwards.
+    already exists. ``character`` narrows the cast to one character (display
+    name or slug, matched against manifest.characters); ``note`` is a puntual
+    casting note appended LAST to that character's casting prompt (strongest
+    recency over the fidelity anchors) and requires ``character``;
+    ``body_sheets`` also derives full-body turnaround sheets per character
+    state. Requires ComfyUI to be running; frees Strata from VRAM first
+    unless ``no_unload`` is set and frees ComfyUI afterwards.
     """
+    # A puntual casting note only makes sense narrowed to one character
+    # (validated before the manifest loads, mirroring the CLI).
+    if note is not None and not character:
+        msg = "note requires character: a puntual casting note only makes sense for a single character"
+        raise ValueError(msg)
     project_dir = _resolve_project_dir(project)
     manifest = load_manifest(project_dir)
     settings = get_settings()
     vram.check_comfyui_health(settings=settings)
     if not no_unload:
         vram.unload_strata(settings=settings)
-    targets = [character] if character else manifest.characters
+    # Resolve the target against manifest.characters by slug (mirrors the
+    # CLI: a display name or slug both work; an unknown character is an
+    # error, never a silent no-op).
+    targets = manifest.characters
+    if character:
+        target = slugify_name(character)
+        targets = [c for c in targets if slugify_name(c) == target]
+        if not targets:
+            msg = (
+                f"no character matching '{character}' in manifest.characters "
+                f"(available: {', '.join(manifest.characters)})"
+            )
+            raise ValueError(msg)
     references: list[dict] = []
     if targets:
         # Fetch first, reconcile second, cast third — the order the
@@ -859,7 +1482,9 @@ def cast_episode(
         )
         from studio.vision import reconcile_character_profiles
 
-        reconcile_character_profiles(project_dir, manifest, settings=settings)
+        reconcile_character_profiles(
+            project_dir, manifest, settings=settings, no_unload=no_unload
+        )
     client = comfy.default_client()
     try:
         results = comfy.cast_characters(
@@ -869,6 +1494,8 @@ def cast_episode(
             client=client,
             force=force,
             character_profiles=manifest.character_profiles,
+            note=note,
+            with_body_sheets=body_sheets,
         )
         # Multi-state casting: derive the manifest's casting states from the
         # just-cast base portraits (same client, same VRAM session). When a
@@ -889,6 +1516,7 @@ def cast_episode(
                         settings=settings,
                         client=client,
                         force=force,
+                        with_body_sheets=body_sheets,
                     ),
                 ]
     finally:
@@ -1075,6 +1703,71 @@ def supervise_episode(
 
 
 @server.tool()
+def generate_tts(
+    project: str,
+    scene: int | None = None,
+    force: bool = False,
+    no_unload: bool = False,
+) -> dict:
+    """Render Qwen3-TTS narration for the episode's scenes (Bloque 3).
+
+    Batch mode selects scenes whose ``audio_status`` is pending/needs_redo;
+    ``force`` re-renders every scene; ``scene=N`` renders exactly scene N
+    regardless of status. Scenes with empty ``narration_text`` are always
+    skipped (pure SFX/visual scenes get silent audio at assembly). Each take
+    lands in ``03_audio/scene_0X.wav`` (excessive silence trimmed, runaway
+    loop takes retried) and the manifest is saved after every scene. On CUDA
+    the VRAM handshake runs inside the model load (Strata unloaded unless
+    ``no_unload``). h3_native episodes skip this stage entirely: the H3
+    native audio track owns the dialogue. Returns every scene's
+    ``audio_path``/``audio_status``.
+    """
+    project_dir = _resolve_project_dir(project)
+    manifest = render_audio(
+        project_dir,
+        settings=get_settings(),
+        scene=scene,
+        force=force,
+        no_unload=no_unload,
+    )
+    return {
+        "project_id": manifest.project_id,
+        "scenes": [
+            {
+                "scene_id": item.scene_id,
+                "audio_path": item.audio_path,
+                "audio_status": item.audio_status,
+            }
+            for item in manifest.scenes
+        ],
+    }
+
+
+@server.tool()
+def generate_subtitles(project: str, style: str | None = None) -> dict:
+    """Align narration word-by-word into ``04_subtitles/captions.ass``.
+
+    faster-whisper (CPU) aligns every narration word into karaoke blocks
+    (hook overlay + 2-4 word blocks); scenes with ``subtitle_text`` set
+    (Japanese reels) spread the translation inside the real speech window.
+    ``style`` overrides ``manifest.subtitle_style``: "karaoke" (word-level
+    highlight), "cinema" (one static line per scene, no whisper pass) or
+    "none" (remove subtitles). Returns the captions path. CPU-only: no GPU,
+    no VRAM handshake.
+    """
+    if style is not None and style not in SUBTITLE_STYLES:
+        msg = f"style must be one of: {', '.join(SUBTITLE_STYLES)}"
+        raise ValueError(msg)
+    project_dir = _resolve_project_dir(project)
+    manifest = load_manifest(project_dir)
+    captions = render_subtitles(project_dir, settings=get_settings(), style=style)
+    return {
+        "project_id": manifest.project_id,
+        "captions_path": str(captions),
+    }
+
+
+@server.tool()
 def generate_music(
     project: str,
     tags: str | None = None,
@@ -1176,14 +1869,21 @@ def assemble_episode(
     grade_preset: str | None = None,
     letterbox: bool | None = None,
     tiktok_frame: bool | None = None,
+    no_music: bool = False,
+    cinema_grade: bool = True,
+    fast_nvenc: bool = False,
 ) -> dict:
     """Assemble the draft reel ``05_output/draft.mp4`` with FFmpeg.
 
     Uses the clips, narration audio and karaoke subtitles on disk; ``music``
     optionally overrides the deterministic ``assets/music/`` selection.
-    ``grade_preset`` ("none", "amber_epic" or "cold_noir"), ``letterbox``
-    and ``tiktok_frame`` override the manifest's cinematic-look choices for
-    this assembly (None keeps the manifest values).
+    ``grade_preset`` ("none", "amber_epic", "cold_noir" or "blockbuster_vfx"),
+    ``letterbox`` and ``tiktok_frame`` override the manifest's cinematic-look
+    choices for this assembly (None keeps the manifest values).
+    ``no_music=True`` skips the music branch entirely (no bed, no drone
+    fallback — audio tracks only). ``cinema_grade=False`` skips the Bloque 6
+    35mm grade (contrast/vignette/grain) before subtitles. ``fast_nvenc=True``
+    encodes with h264_nvenc (GPU) instead of the default libx264 HQ CPU encode.
     """
     project_dir = _resolve_project_dir(project)
     music_path: Path | None = None
@@ -1196,14 +1896,203 @@ def assemble_episode(
         project_dir,
         settings=get_settings(),
         music=music_path,
+        fast_nvenc=fast_nvenc,
+        cinema_grade=cinema_grade,
         grade_preset=grade_preset,
         letterbox=letterbox,
         tiktok_frame=tiktok_frame,
+        no_music=no_music,
     )
     return {
         "project_id": manifest.project_id,
         "final_video_path": manifest.final_video_path,
     }
+
+
+@server.tool()
+def build_episode(
+    project: str,
+    stage_all: bool = False,
+    no_unload: bool = False,
+    fast_nvenc: bool = False,
+    hq: bool = False,
+    upscale: bool | None = None,
+    vace: bool = False,
+    backend: str = "auto",
+    candidates: int = 1,
+    upscale_clips: bool = False,
+    dialogue_engine: str | None = None,
+    foley_source: str = "auto",
+    music: str | None = None,
+    no_music: bool = False,
+    stop_after_images: bool = False,
+    cinema_grade: bool = True,
+    auto_qa: bool = True,
+    auto_clip_qa: bool = True,
+    supervise: bool = False,
+    previs: bool = False,
+    depth_mode: str = "lite",
+) -> dict:
+    """Run everything pending end-to-end (mirrors ``studio build``).
+
+    Pipeline order: images -> tts -> clips -> [neural upscale] -> foley ->
+    music -> subtitles -> assemble, reusing the single-stage tools so every
+    stage keeps its own QA/supervisor behaviour. ``stage_all=True`` forces
+    full re-processing of every scene (default: pending work only).
+    ``dialogue_engine`` ("tts"/"h3_native", default: inherit the manifest):
+    an explicit h3_native choice is persisted FIRST (every downstream stage
+    reads manifest.dialogue_engine); h3_native skips TTS and the MMAudio
+    foley pass — the H3 native audio track owns the full sound design.
+    ``backend``: clip video backend ("auto" prefers MiniMax H3 when its
+    workflows are installed, "wan" pins Wan 2.2/VACE, "minimax_h3" and
+    "minimax_h3_ref2va" force the H3 routes). ``foley_source``: "auto" runs
+    MMAudio when installed and no H3 backend is active, "mmaudio" always
+    runs it, "h3" never does. ``hq``/``upscale``/``vace``/``candidates``/
+    ``depth_mode``/``auto_qa``/``auto_clip_qa``/``supervise`` behave exactly
+    as in ``render_episode``. ``upscale_clips`` adds the optional neural
+    RealESRGAN stage after the clips. ``music``/``no_music`` own the
+    soundtrack (the ACE-Step stage is skipped when either is given).
+    ``stop_after_images=True`` renders ONLY the keyframes and returns:
+    review them with ``inspect_episode``, mark bad scenes needs_redo via
+    ``update_scene``/``revise_scene``, then build again. ``fast_nvenc``/
+    ``cinema_grade`` control the final assembly encode/grade.
+    """
+    if not 1 <= candidates <= 5:
+        raise ValueError("candidates must be between 1 and 5")
+    if backend not in ("auto", "wan", "minimax_h3", "minimax_h3_ref2va"):
+        msg = "backend must be one of: auto, wan, minimax_h3, minimax_h3_ref2va"
+        raise ValueError(msg)
+    if foley_source not in ("auto", "mmaudio", "h3"):
+        msg = "foley_source must be one of: auto, mmaudio, h3"
+        raise ValueError(msg)
+    project_dir = _resolve_project_dir(project)
+    manifest = load_manifest(project_dir)
+    summary: dict[str, Any] = {"project_id": manifest.project_id}
+    if dialogue_engine is None:
+        # No explicit choice: inherit the engine persisted in the manifest
+        # (h3_native reels stay native across rebuilds; tts is the default).
+        dialogue_engine = manifest.dialogue_engine
+    if dialogue_engine == "h3_native" and manifest.dialogue_engine != "h3_native":
+        # Persist the engine choice FIRST: every downstream stage (clip
+        # render, foley gate, assembly plan) reads manifest.dialogue_engine.
+        manifest.dialogue_engine = "h3_native"
+        comfy.persist_manifest(project_dir, manifest)
+    if previs:
+        summary["previs"] = previs_episode(project)
+    summary["images"] = render_episode(
+        project,
+        stage="images",
+        force=stage_all,
+        no_unload=no_unload,
+        hq=hq,
+        use_vace=vace,
+        video_backend=backend,
+        auto_qa=auto_qa,
+        supervise=supervise,
+        depth_mode=depth_mode,
+    )
+    if stop_after_images:
+        summary["stopped_after"] = "images"
+        return summary
+    # Cinema v5 exact TTS -> clip timing: the narration renders BEFORE the
+    # clips so every clip route can size itself to the wav on disk. H3
+    # native A/V mode skips TTS entirely (the dialogue is synthesized
+    # inside the clip's native audio track).
+    if dialogue_engine != "h3_native":
+        summary["tts"] = generate_tts(project, force=stage_all, no_unload=no_unload)
+    # MiniMax H3 renders each clip's NATIVE audio track on BOTH routes:
+    # with either H3 backend active the MMAudio foley pass is redundant.
+    # Exception: the explicit vace opt-in keeps the Wan VACE source-segment
+    # route on v2v projects (clips carry no native audio there), so the
+    # foley pass must still run.
+    vace_route_active = False
+    if vace:
+        current = load_manifest(project_dir)
+        vace_route_active = current.v2v_mode and comfy.vace_workflow_path() is not None
+    h3_active = not vace_route_active and (
+        backend in ("minimax_h3", "minimax_h3_ref2va")
+        or (
+            backend == "auto"
+            and (
+                comfy.minimax_h3_workflow_path() is not None
+                or comfy.minimax_h3_ref2va_workflow_path() is not None
+            )
+        )
+    )
+    if dialogue_engine == "h3_native" and not h3_active:
+        summary["warning"] = (
+            "dialogue_engine=h3_native with no active H3 backend: clips will "
+            "carry NO native audio (the Wan routes are silent) and the "
+            "assembly will ride silent tracks. Install the H3 workflows or "
+            "use backend=minimax_h3[_ref2va] (or plain tts mode)."
+        )
+    summary["clips"] = render_episode(
+        project,
+        stage="clips",
+        force=stage_all,
+        no_unload=no_unload,
+        hq=hq,
+        use_vace=vace,
+        video_backend=backend,
+        auto_clip_qa=auto_clip_qa,
+        upscale=upscale,
+        candidates=candidates,
+    )
+    if upscale_clips:
+        if comfy.video_upscale_workflow_path() is None:
+            summary["upscale_warning"] = (
+                "upscale_clips requested but workflows/video_upscale_api.json "
+                "is not installed - skipping the neural upscale stage"
+            )
+        else:
+            summary["upscale"] = upscale_episode(
+                project, force=stage_all, no_unload=no_unload
+            )
+    # Foley source selection: 'auto' keeps the historical behaviour (MMAudio
+    # runs when installed AND no H3 backend is active); 'mmaudio' always
+    # runs it; 'h3' never does. h3_native NEVER runs MMAudio: the native
+    # track already owns dialogue + foley + ambience.
+    run_foley = False
+    if dialogue_engine == "h3_native":
+        summary["foley"] = (
+            "skipped: dialogue_engine=h3_native — the H3 native audio track "
+            "owns the full sound design"
+        )
+    elif foley_source == "auto":
+        run_foley = comfy.mmaudio_workflow_path() is not None and not h3_active
+    elif foley_source == "mmaudio":
+        run_foley = comfy.mmaudio_workflow_path() is not None
+        if not run_foley:
+            summary["foley_warning"] = (
+                "foley_source=mmaudio requested but workflows/mmaudio_api.json "
+                "is not installed - skipping the foley pass"
+            )
+    # foley_source == "h3": the H3 native audio is the foley source; the
+    # MMAudio pass never runs.
+    if run_foley:
+        # foley_source=mmaudio over an H3-active build must OVERWRITE the
+        # foley bed even without stage_all: the caller explicitly asked for
+        # the MMAudio pass on a run that would otherwise skip it.
+        summary["foley"] = generate_foley(
+            project,
+            force=stage_all or (foley_source == "mmaudio" and h3_active),
+            no_unload=no_unload,
+        )
+    if music is not None or no_music:
+        # An explicit music track or a clean-audio no_music build owns the
+        # soundtrack: the ACE-Step render stage never runs.
+        summary["music"] = "skipped: explicit music track or no_music"
+    elif _music_pending(project_dir, stage_all=stage_all):
+        summary["music"] = generate_music(project, force=stage_all, no_unload=no_unload)
+    summary["subtitles"] = generate_subtitles(project)
+    summary["assemble"] = assemble_episode(
+        project,
+        music=music,
+        fast_nvenc=fast_nvenc,
+        cinema_grade=cinema_grade,
+        no_music=no_music,
+    )
+    return summary
 
 
 @server.tool()

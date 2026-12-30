@@ -1296,9 +1296,12 @@ def test_mcp_assemble_episode_passes_cinematic_overrides(
         {
             "settings": calls[0]["settings"],
             "music": None,
+            "fast_nvenc": False,
+            "cinema_grade": True,
             "grade_preset": "amber_epic",
             "letterbox": True,
             "tiktok_frame": None,
+            "no_music": False,
         }
     ]
     assert calls[0]["settings"].assets_dir is not None
