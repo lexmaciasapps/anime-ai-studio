@@ -256,6 +256,62 @@ class GeminiPlannedScene(BaseModel):
             "plan_to_manifest (this LLM-facing boundary stays lenient)."
         ),
     )
+    clip_route: Literal["auto", "ref2va", "fl2va"] = Field(
+        default="auto",
+        description=(
+            "Per-scene MiniMax H3 route override: 'auto' lets the backend "
+            "resolve Ref2VA vs FL2VA automatically (historical routing); "
+            "'ref2va' forces the direct portrait-animation route; 'fl2va' "
+            "forces the keyframe route. Leave 'auto' unless the shot truly "
+            "demands one route."
+        ),
+    )
+    chain_last_frame: bool = Field(
+        default=False,
+        description=(
+            "Chained hybrid route: set True ONLY together with a backward "
+            "continue_from_scene — the scene skips its own keyframe and the "
+            "clip continues from the PREVIOUS clip's real animated last "
+            "frame. Sanitized to False when continue_from_scene is None."
+        ),
+    )
+    trim_start_sec: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=5.0,
+        description=(
+            "Assembly trim: seconds skipped from the head of this shot's "
+            "clip (dead frames, transition blur). 0.0 keeps the full clip."
+        ),
+    )
+    trim_end_sec: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=5.0,
+        description=(
+            "Assembly trim: seconds cut from the tail of this shot's clip. "
+            "0.0 keeps the full clip."
+        ),
+    )
+    impact_timestamps_sec: list[float] = Field(
+        default_factory=list,
+        description=(
+            "Impact FX: seconds — relative to this shot's content start — "
+            "where the assembly fires a brightness flash plus micro-shake "
+            "(punch landings, blade hits, explosion frames). Empty list "
+            "keeps the zero-overhead path."
+        ),
+    )
+    music_volume: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=2.0,
+        description=(
+            "Reactive score: per-scene music-bed gain override (louder bed "
+            "under the climax, softer under dialogue). None keeps the "
+            "reel-wide bed gain."
+        ),
+    )
 
     @model_validator(mode="after")
     def _validate_window(self) -> GeminiPlannedScene:
@@ -320,6 +376,80 @@ class GeminiLocation(BaseModel):
     )
 
 
+class GeminiCharacterState(BaseModel):
+    """One alternate casting state derived from a cast character portrait.
+
+    Multi-state casting: the state reuses the base character's identity —
+    ``00_refs/<base_slug>_real.png`` is picture 1 of Qwen Edit and ONLY
+    ``prompt`` is applied (battle damage, an armor variant, an aged-up look)
+    while identity, bone structure, apparent age and the 35mm casting style
+    stay locked. A list of structured objects (NOT an open dict) keeps the
+    wire schema Developer-API-safe under Gemini Structured Outputs, exactly
+    like :class:`GeminiCharacterProfile`.
+    """
+
+    state_id: str = Field(
+        min_length=1,
+        description=(
+            "Stable identifier for the state (slugified downstream, e.g. "
+            "'Gon Battle Damaged' -> 'gon_battle_damaged'). Scenes reference "
+            "it through character_refs by its slug once the derived portrait "
+            "00_refs/<state_slug>_real.png exists."
+        ),
+    )
+    base_character: str = Field(
+        min_length=1,
+        description=(
+            "Display name of the already-cast character this state derives "
+            "from (a name listed in `characters` with a profile)."
+        ),
+    )
+    prompt: str = Field(
+        min_length=10,
+        description=(
+            "The ONLY change to apply on top of the base portrait (English, "
+            "min 10 chars): battle damage, an armor variant, an aged-up "
+            "look. Never restate identity traits — they stay locked."
+        ),
+    )
+
+
+class GeminiLocationPhase(BaseModel):
+    """One evolving-state variant of a registered location plate.
+
+    Evolving environments: the phase derives from the base location plate
+    ``00_refs/env_<base>.png`` through Qwen Edit — geography, horizon and
+    architecture stay locked while ONLY sky/lighting/weather/destruction
+    evolve per ``prompt``. Scenes ground on the evolved state with
+    ``location_id`` pointing at the phase slug. Structured objects keep the
+    wire schema Developer-API-safe, exactly like :class:`GeminiLocation`.
+    """
+
+    phase_id: str = Field(
+        min_length=1,
+        description=(
+            "Stable identifier for the phase (slugified downstream, e.g. "
+            "'Dojo Hall Night Rain' -> 'dojo_hall_night_rain'). Scenes "
+            "reference it via location_id by its slug."
+        ),
+    )
+    base_location_id: str = Field(
+        min_length=1,
+        description=(
+            "identifier of the master location this phase evolves (a "
+            "location_id of the plan's `locations` registry)."
+        ),
+    )
+    prompt: str = Field(
+        min_length=10,
+        description=(
+            "The ONLY atmospheric/state change over the base plate (English, "
+            "min 10 chars): e.g. 'night, heavy rain, lightning flashes' or "
+            "'post-battle: fires burning, rubble and smoke'."
+        ),
+    )
+
+
 class GeminiVideoPlan(BaseModel):
     """The full creative plan Gemini returns for one source video."""
 
@@ -342,6 +472,17 @@ class GeminiVideoPlan(BaseModel):
         description="Royalty-free music mood description; never a real song/artist."
     )
     music_lyrics: str = Field(default="[Instrumental]")
+    music_start_sec: float = Field(
+        default=0.0,
+        ge=0.0,
+        description=(
+            "Reactive-score beat-drop: seconds of SILENCE at the head of the "
+            "reel before the music bed starts (the bed is delayed and faded "
+            "in). Set it to the exact moment the score should hit (first "
+            "heavy impact, first line, title reveal); 0.0 starts the bed at "
+            "frame zero."
+        ),
+    )
     cta_comment_question: str = Field(description="Final comment-driving question.")
     voice_instruct: str = Field(description="Manifest-level narration voice direction.")
     characters: list[str] = Field(description="Main character display names.")
@@ -353,6 +494,16 @@ class GeminiVideoPlan(BaseModel):
             "one profile per name."
         ),
     )
+    character_states: list[GeminiCharacterState] = Field(
+        default_factory=list,
+        description=(
+            "Multi-state casting: alternate casting states derived from the "
+            "base portraits (battle damage, armor variant, aged-up look). "
+            "ONLY when the source video visibly shows the character in a "
+            "different canonical state; empty list keeps single-portrait "
+            "casting (historical behavior)."
+        ),
+    )
     locations: list[GeminiLocation] = Field(
         default_factory=list,
         description=(
@@ -360,6 +511,16 @@ class GeminiVideoPlan(BaseModel):
             "an empty environment plate (zero people) that consecutive scenes "
             "in the same location ground their sky/lighting/palette on. Empty "
             "list = no location anchoring (historical behavior)."
+        ),
+    )
+    location_phases: list[GeminiLocationPhase] = Field(
+        default_factory=list,
+        description=(
+            "Evolving environments: atmospheric/state variants of the master "
+            "locations (weather shifts, day-to-night, post-battle "
+            "destruction). ONLY when the source video visibly shows the same "
+            "location evolving; empty list keeps static plates (historical "
+            "behavior)."
         ),
     )
     combat_rules: str = Field(
@@ -371,11 +532,13 @@ class GeminiVideoPlan(BaseModel):
             "(historical behavior)."
         ),
     )
-    grade_preset: Literal["none", "amber_epic", "cold_noir"] = Field(
+    grade_preset: Literal["none", "amber_epic", "cold_noir", "blockbuster_vfx"] = Field(
         default="none",
         description=(
             "Suggested global color grade for the reel (amber_epic: warm "
-            "blockbuster; cold_noir: desaturated teal shadows). 'none' "
+            "blockbuster; cold_noir: desaturated teal shadows; "
+            "blockbuster_vfx: vibrant energy-driven VFX look — saturated "
+            "auras, charged particles, high-contrast impact flashes). 'none' "
             "defers the choice to the caller."
         ),
     )
@@ -481,6 +644,14 @@ object.
   exact face shape and features, exact hair color/style, exact eye color,
   marks/tattoos with colors, and the UPPER-BODY garment only — a full sheet,
   never a one-liner).
+- `character_states` is a LIST of `{state_id, base_character, prompt}` objects
+  for MULTI-STATE CASTING: fill it ONLY when the source video visibly shows a
+  cast character in a different canonical state (battle damage, an armor
+  variant, an aged-up look). `base_character` is the display name of the
+  already-cast character; `prompt` describes ONLY the change on top of the
+  base portrait (identity stays locked). Scenes in that state reference the
+  state via character_refs using its slug. Empty list when every character
+  keeps one portrait (historical behavior).
 - Every profile sheet is UPPER-BODY ONLY: describe the face, the apparent
   gender, the apparent age, the hair, the eyes and the upper-body garment
   (jacket / shirt / armor top). NEVER shorts, legs, pants, boots or socks —
@@ -599,6 +770,14 @@ object.
   ambient light". Luminous eyes, glowing pupils or laser beams shooting FROM a
   normal human face are FORBIDDEN — they belong exclusively to faceless dark
   silhouettes with flat white no-iris eye orbs.
+- CANONICAL POWER-UP EXCEPTION: controlled energetic luminescence INSIDE the
+  eyes IS allowed during canonical transformations/power-ups (Six Eyes,
+  Sharingan, Super Saiyan ascension, Haki awakening): describe the technique's
+  canonical eye state (e.g. "piercing blinding white light flares blazing
+  inside deep shadowed eye sockets", "crimson Sharingan pattern spinning in
+  realistic irises") — ALWAYS with real human proportions: never doll eyes,
+  never flat no-iris orbs on a human face, never beams or light rays shooting
+  OUT of the pupils.
 
 # EXACT HEADCOUNT (ZERO EXTRA BODIES, ZERO DUPLICATED CHARACTERS)
 - Your own visual_hint per shot counts EXACTLY the people literally visible:
@@ -711,6 +890,13 @@ object.
   and canonical (e.g. "dojo_hall", "ruined_street", "forest_clearing").
 - Every shot that lives in one of those places sets `location_id` to that
   location's id; shots with no fixed location leave it null.
+- `location_phases` is a LIST of `{phase_id, base_location_id, prompt}`
+  objects for EVOLVING ENVIRONMENTS: fill it ONLY when the source video
+  visibly shows the same location changing state (weather shift, day to
+  night, post-battle destruction). `base_location_id` is the master location
+  this phase evolves; `prompt` describes ONLY the atmospheric change
+  (geography/architecture stay locked). Later shots in the evolved state set
+  `location_id` to the phase's id. Empty list when locations stay static.
 - `screen_direction` records the 180° axis each shot crosses
   (left_to_right / right_to_left / toward_camera / away_from_camera /
   top_down / static). Consecutive shots of the same action MUST keep the
@@ -730,6 +916,12 @@ object.
   1-based index of that shot. It must be a BACKWARD reference (lower than
   the shot's own index); the renderer chains the previous shot's last frame
   as an extra reference so lighting/wardrobe/damage continue exactly.
+- `chain_last_frame: true` + a backward `continue_from_scene` is the CHAINED
+  hybrid route: the shot skips its own keyframe and its clip continues from
+  the PREVIOUS clip's REAL animated last frame (ideal for one continuous
+  fight exchange). It is sanitized to false without a backward continuation.
+  `clip_route` stays "auto" unless the shot truly demands one route
+  ("ref2va" = direct portrait animation, "fl2va" = keyframe route).
 - FIGHT RHYTHM — ZERO FILLER (trailer/action reels): every exchange is a
   causal chain: attack/preparation -> quick reaction 0.8-1.2 s ->
   impact/block -> physical consequence on a body or on the rocks. No
@@ -772,6 +964,16 @@ object.
   shouted lines), music_lyrics MUST be "[Instrumental]" and music_mood MUST
   describe a purely instrumental score — never a sung/vocal bed over the
   voice.
+- music_start_sec: the reactive-score BEAT-DROP — seconds of SILENCE at the
+  head of the reel before the music bed starts. Set it to the exact moment
+  the score should hit (first heavy impact, first line, title reveal); 0
+  starts the bed at frame zero.
+- Per scene: trim_start_sec / trim_end_sec (0-5 s) cut dead frames from the
+  head/tail of the shot's clip; impact_timestamps_sec lists the seconds —
+  relative to the shot's content start — where a punch/blade/explosion
+  lands so the assembly fires a flash + micro-shake (leave the list EMPTY on
+  calm shots); music_volume (0-2) overrides the bed gain for that scene only
+  (louder under the climax, softer under dialogue).
 - combat_rules: for action/trailer reels, state for EACH character the
   canonical techniques ALLOWED and the attacks FORBIDDEN (off-canon powers,
   weapons, transformations); empty string on non-action reels. Wardrobe is
@@ -804,9 +1006,11 @@ object.
   consecutive scenes.
 
 # CINEMATIC LOOK SUGGESTIONS (OPTIONAL — NEVER FORCED)
-- grade_preset: suggest 'amber_epic' (warm blockbuster grade) or 'cold_noir'
-  (desaturated teal shadows) ONLY when the source's light truly asks for it;
-  'none' is the safe default.
+- grade_preset: suggest 'amber_epic' (warm blockbuster grade), 'cold_noir'
+  (desaturated teal shadows) or 'blockbuster_vfx' (vibrant energy-driven VFX
+  look — saturated auras, charged particles, high-contrast impact flashes;
+  RECOMMENDED for fights with vibrant energy/VFX) ONLY when the source's
+  light truly asks for it; 'none' is the safe default.
 - color_atmosphere: one short global clause describing EXCLUSIVELY lighting,
   sky contrast and tonal palette (e.g. 'stormy overcast light, desaturated
   cold teal shadows, gritty 35mm film grain', 'moonlit teal night'); NEVER
@@ -1566,6 +1770,16 @@ def plan_to_manifest(
         motion_prompt = _reindex_picture_refs(
             scene.motion_prompt, plan.characters, scene.character_refs
         )
+        # FASE A Continuity Engine: strict backward continuation ref (the
+        # manifest Scene validator slugifies location_id; here we only
+        # sanitize continue_from_scene). chain_last_frame is only meaningful
+        # WITH a backward ref: sanitized to False without one.
+        continue_ref = (
+            scene.continue_from_scene
+            if scene.continue_from_scene is not None
+            and 1 <= scene.continue_from_scene < index
+            else None
+        )
         stamped.append(
             {
                 "scene_id": index,
@@ -1595,18 +1809,19 @@ def plan_to_manifest(
                 "has_clear_face": scene.has_clear_face,
                 "crop_anchor": scene.crop_anchor,
                 # FASE A Continuity Engine: location anchor, 180° axis,
-                # cumulative damage and direct-continuation reference. The
-                # manifest Scene validator slugifies location_id; here we only
-                # sanitize continue_from_scene into a strict backward ref.
+                # cumulative damage and direct-continuation reference.
                 "location_id": scene.location_id,
                 "screen_direction": scene.screen_direction,
                 "damage_state": scene.damage_state,
-                "continue_from_scene": (
-                    scene.continue_from_scene
-                    if scene.continue_from_scene is not None
-                    and 1 <= scene.continue_from_scene < index
-                    else None
-                ),
+                "continue_from_scene": continue_ref,
+                # Chained hybrid route + per-scene render/audio overrides:
+                # defaults keep the historical behavior bit-identical.
+                "chain_last_frame": scene.chain_last_frame and continue_ref is not None,
+                "clip_route": scene.clip_route,
+                "trim_start_sec": scene.trim_start_sec,
+                "trim_end_sec": scene.trim_end_sec,
+                "impact_timestamps_sec": scene.impact_timestamps_sec,
+                "music_volume": scene.music_volume,
             }
         )
     # Same total-duration absorption as the local Director finalizer: the
@@ -1633,6 +1848,9 @@ def plan_to_manifest(
         "hashtags": plan.hashtags,
         "music_mood": plan.music_mood,
         "music_lyrics": plan.music_lyrics or "[Instrumental]",
+        # Reactive score: beat-drop silence before the music bed starts
+        # (0.0 = historical bed-from-frame-zero behavior).
+        "music_start_sec": plan.music_start_sec,
         "cta_comment_question": plan.cta_comment_question,
         "voice_instruct": plan.voice_instruct,
         # Ability canon: allowed/forbidden techniques per character (empty on
@@ -1655,6 +1873,29 @@ def plan_to_manifest(
             slugify_name(loc.location_id): loc.description
             for loc in plan.locations
             if slugify_name(loc.location_id)
+        },
+        # Multi-state casting: state slug -> {base slug, prompt}. The
+        # renderer derives 00_refs/<state_slug>_real.png from the base
+        # character's cast portrait; keys slugified here (the ProjectManifest
+        # validator is idempotent and drops empty-slug keys defensively).
+        "character_states": {
+            slugify_name(s.state_id): {
+                "base": slugify_name(s.base_character),
+                "prompt": s.prompt,
+            }
+            for s in plan.character_states
+            if slugify_name(s.state_id)
+        },
+        # Evolving environments: phase slug -> {base slug, prompt}. The
+        # renderer derives 00_refs/env_<phase_slug>.png from the base plate
+        # and scenes ground on it via location_id pointing at the phase slug.
+        "location_phases": {
+            slugify_name(p.phase_id): {
+                "base": slugify_name(p.base_location_id),
+                "prompt": p.prompt,
+            }
+            for p in plan.location_phases
+            if slugify_name(p.phase_id)
         },
         # Live-Action Actor-First default (False): keyframes route through the
         # classic Qwen Edit character path with the cast portraits. True is

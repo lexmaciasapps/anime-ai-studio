@@ -2216,3 +2216,232 @@ def test_mcp_create_from_video_plan_json_from_file(
     assert result["director"] == "plan_json"
     assert result["project_id"] == "gon_vs_pitou"
     assert captured["plan_calls"] == []
+
+
+# ---------------------------------------------------------------------------
+# Blockbuster sync: new plan fields, manifest stamping, Developer-API schema
+# ---------------------------------------------------------------------------
+
+
+def _blockbuster_scene_payload(index: int) -> dict[str, Any]:
+    """A scene payload carrying EVERY new blockbuster field."""
+    payload = _scene_payload(index)
+    payload["clip_route"] = "ref2va"
+    payload["chain_last_frame"] = True
+    if index > 1:
+        payload["continue_from_scene"] = 1  # valid backward ref
+    payload["trim_start_sec"] = 0.25
+    payload["trim_end_sec"] = 0.5
+    payload["impact_timestamps_sec"] = [1.2, 2.4]
+    payload["music_volume"] = 1.5
+    return payload
+
+
+def test_legacy_plan_blockbuster_fields_default_safely() -> None:
+    """100% backward compatibility: a plan JSON written BEFORE the blockbuster
+    sync (zero new keys, old `_plan_dict` shape) still validates, and every
+    new field lands on its safe historical default — both on the plan contract
+    and on the stamped manifest."""
+    plan = _plan()  # _plan_dict carries NONE of the new fields
+    # Plan-level defaults.
+    assert plan.grade_preset == "none"
+    assert plan.music_start_sec == 0.0
+    assert plan.character_states == []
+    assert plan.location_phases == []
+    # Scene-level defaults.
+    for scene in plan.scenes:
+        assert scene.clip_route == "auto"
+        assert scene.chain_last_frame is False
+        assert scene.trim_start_sec == 0.0
+        assert scene.trim_end_sec == 0.0
+        assert scene.impact_timestamps_sec == []
+        assert scene.music_volume is None
+    # The stamped manifest keeps the historical behavior bit-identical.
+    manifest = plan_to_manifest(
+        plan,
+        _planned_segments(plan),
+        project_slug="gon_vs_pitou_final",
+        language="ja",
+        aspect_ratio="9:16",
+        style_mode="trailer",
+        subtitle_language="es",
+        source_video_path="00_source/source.mp4",
+    )
+    assert manifest.grade_preset == "none"
+    assert manifest.music_start_sec == 0.0
+    assert manifest.character_states == {}
+    assert manifest.location_phases == {}
+    for scene in manifest.scenes:
+        assert scene.clip_route == "auto"
+        assert scene.chain_last_frame is False
+        assert scene.trim_start_sec == 0.0
+        assert scene.trim_end_sec == 0.0
+        assert scene.impact_timestamps_sec == []
+        assert scene.music_volume is None
+
+
+def test_blockbuster_plan_stamps_all_new_fields() -> None:
+    """A plan WITH the new fields stamps every one of them onto the manifest:
+    grade_preset (caller default "none" defers to the plan), music_start_sec,
+    slugified character_states/location_phases dicts, and the per-scene
+    clip_route / chain_last_frame / trims / impact FX / music_volume."""
+    plan = _plan(
+        grade_preset="blockbuster_vfx",
+        music_start_sec=12.5,
+        character_states=[
+            {
+                "state_id": "Gon Battle Damaged",
+                "base_character": "Gon Freecss",
+                "prompt": (
+                    "battle damage: blood streak on the left cheek, torn "
+                    "green vest, exhausted intense eyes"
+                ),
+            }
+        ],
+        location_phases=[
+            {
+                "phase_id": "Ruined Street Night Rain",
+                "base_location_id": "ruined_street",
+                "prompt": "night, heavy rain, lightning flashes, wet reflective asphalt",
+            }
+        ],
+        scenes=[_blockbuster_scene_payload(i) for i in range(1, 9)],
+    )
+    manifest = plan_to_manifest(
+        plan,
+        _planned_segments(plan),
+        project_slug="gon_blockbuster",
+        language="ja",
+        aspect_ratio="9:16",
+        style_mode="trailer",
+        subtitle_language="es",
+        source_video_path="00_source/source.mp4",
+    )
+    # Plan-level fields.
+    assert manifest.grade_preset == "blockbuster_vfx"
+    assert manifest.music_start_sec == 12.5
+    assert manifest.character_states["gon_battle_damaged"].base == "gon_freecss"
+    assert manifest.character_states["gon_battle_damaged"].prompt.startswith(
+        "battle damage:"
+    )
+    assert manifest.location_phases["ruined_street_night_rain"].base == "ruined_street"
+    assert manifest.location_phases["ruined_street_night_rain"].prompt.startswith(
+        "night, heavy rain"
+    )
+    # Per-scene fields: scene 1 has NO backward ref -> chain_last_frame False;
+    # scenes 2+ carry continue_from_scene=1 -> chain stays True.
+    first, second = manifest.scenes[0], manifest.scenes[1]
+    assert first.chain_last_frame is False
+    assert first.continue_from_scene is None
+    assert second.chain_last_frame is True
+    assert second.continue_from_scene == 1
+    for scene in manifest.scenes:
+        assert scene.clip_route == "ref2va"
+        assert scene.trim_start_sec == 0.25
+        assert scene.trim_end_sec == 0.5
+        assert scene.impact_timestamps_sec == [1.2, 2.4]
+        assert scene.music_volume == 1.5
+
+
+def test_chain_last_frame_sanitized_without_backward_continue() -> None:
+    """chain_last_frame is only meaningful WITH a backward continuation ref:
+    missing / explicit-None / self / forward references all sanitize to False,
+    a valid backward ref keeps it True."""
+    scenes: list[dict[str, Any]] = []
+    for index in range(1, 9):
+        payload = _scene_payload(index)
+        payload["chain_last_frame"] = True
+        if index == 2:
+            payload["continue_from_scene"] = None  # explicit None
+        elif index == 3:
+            payload["continue_from_scene"] = 3  # self reference
+        elif index == 4:
+            payload["continue_from_scene"] = 5  # forward reference
+        elif index == 5:
+            payload["continue_from_scene"] = 4  # valid backward ref
+        scenes.append(payload)
+    plan = _plan(scenes=scenes)
+    manifest = plan_to_manifest(
+        plan,
+        _planned_segments(plan),
+        project_slug="chain_sanitize",
+        language="ja",
+        aspect_ratio="9:16",
+        style_mode="trailer",
+        subtitle_language="es",
+        source_video_path="00_source/source.mp4",
+    )
+    assert manifest.scenes[0].chain_last_frame is False  # no ref at all
+    assert manifest.scenes[1].chain_last_frame is False  # explicit None
+    assert manifest.scenes[2].chain_last_frame is False  # self
+    assert manifest.scenes[3].chain_last_frame is False  # forward
+    assert manifest.scenes[4].chain_last_frame is True  # valid backward
+
+
+def test_plan_json_schema_exposes_new_models_and_fields() -> None:
+    """The Developer-API wire schema grows the new models as STRUCTURED
+    OBJECTS (never open dicts — Structured Outputs rejects additionalProperties
+    on free-form maps) and keeps every sanitizer guarantee intact."""
+    schema = _plan_json_schema()
+    raw = json.dumps(schema)
+    for unsupported in ("additionalProperties", "exclusiveMinimum", "exclusiveMaximum"):
+        assert unsupported not in raw
+    defs = schema["$defs"]
+    assert sorted(defs["GeminiCharacterState"]["properties"]) == [
+        "base_character",
+        "prompt",
+        "state_id",
+    ]
+    assert sorted(defs["GeminiLocationPhase"]["properties"]) == [
+        "base_location_id",
+        "phase_id",
+        "prompt",
+    ]
+    assert defs["GeminiCharacterState"]["type"] == "object"
+    assert defs["GeminiLocationPhase"]["type"] == "object"
+    plan_props = schema["properties"]
+    assert {"music_start_sec", "character_states", "location_phases"} <= set(plan_props)
+    assert "blockbuster_vfx" in plan_props["grade_preset"]["enum"]
+    # character_states / location_phases are arrays of $ref'd objects.
+    for field, def_name in (
+        ("character_states", "GeminiCharacterState"),
+        ("location_phases", "GeminiLocationPhase"),
+    ):
+        assert plan_props[field]["type"] == "array"
+        assert def_name in plan_props[field]["items"]["$ref"]
+    scene_props = defs["GeminiPlannedScene"]["properties"]
+    assert {
+        "clip_route",
+        "chain_last_frame",
+        "trim_start_sec",
+        "trim_end_sec",
+        "impact_timestamps_sec",
+        "music_volume",
+    } <= set(scene_props)
+    # The SDK must still accept the enriched schema in Developer API mode.
+    from google.genai import _transformers
+
+    class _DeveloperApiClient:
+        vertexai = False
+
+    assert _transformers.t_schema(_DeveloperApiClient(), schema) is not None
+
+
+def test_system_prompt_and_manual_prompt_document_blockbuster_fields() -> None:
+    """The system prompt (and the AI Studio manual-plan prompt built from it)
+    documents the new fields so Gemini/plan-prompt actually fills them: the
+    blockbuster_vfx grade, the canonical power-up eye exception, multi-state
+    casting, evolving locations, the beat-drop and the impact FX."""
+    for token in (
+        "blockbuster_vfx",
+        "CANONICAL POWER-UP EXCEPTION",
+        "character_states",
+        "location_phases",
+        "music_start_sec",
+        "impact_timestamps_sec",
+        "chain_last_frame",
+    ):
+        assert token in GEMINI_SYSTEM_PROMPT, token
+    manual = build_manual_plan_prompt(idea="gon vs pitou final clash")
+    for token in ("blockbuster_vfx", "character_states", "location_phases"):
+        assert token in manual, token
