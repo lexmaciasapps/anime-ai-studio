@@ -218,6 +218,22 @@ _VOCAL_SFX_TOKENS = (
     "giggle",
 )
 
+#: h3_native exception set: the speech traps that STILL error in native
+#: mode. MiniMax H3 renders video, dialogue and foley in a single native
+#: pass, and physical combat vocalizations (grunts, growls, pants, roars,
+#: battle cries) are BY DESIGN part of the native soundscape the
+#: BLOCKBUSTER prompt rules ask for in pure-action shots — so in h3_native
+#: only the words that make the native audio hallucinate SPOKEN dialogue
+#: (speech/talking/whisper/mutter/singing) fire vocal_word_in_sfx_cue.
+#: The tts rule set (_VOCAL_SFX_TOKENS) is untouched.
+_H3_NATIVE_VOCAL_SFX_TOKENS = (
+    "speech",
+    "talking",
+    "whisper",
+    "mutter",
+    "singing",
+)
+
 #: Aura/dread roars that MMAudio resolves into a literal ENGINE roar: the
 #: cue describes energy, not a machine, so the foley pass would render a
 #: car engine over a dark-fantasy shot. Warning severity: the render still
@@ -311,6 +327,17 @@ def _outer_wardrobe_owned_by_castmates(others: list[str]) -> bool:
     )
 
 
+def _state_declares(state_prompt: str, token: str) -> bool:
+    """True when a casting state's own prompt positively declares ``token``.
+
+    A ``character_states`` slug inherits its base character's profile, so a
+    trait the state explicitly introduces (the mane, the jacket) is not a
+    contradiction with the base profile. The scan is negation-aware: a state
+    prompt saying "no mane" does NOT declare a mane.
+    """
+    return _find_positive_token(state_prompt, (token,)) is not None
+
+
 # ---------------------------------------------------------------------------
 # Rules
 # ---------------------------------------------------------------------------
@@ -319,12 +346,15 @@ def _outer_wardrobe_owned_by_castmates(others: list[str]) -> bool:
 def _lint_profile_contradictions(manifest: ProjectManifest) -> list[LintIssue]:
     """Profile-vs-prompt contradictions (the mane-on-a-bald-head class).
 
-    Two guards keep shared 2-character prompts from false-flagging: a trait
-    the prompt explicitly DENIES ("no jacket") is not a hit
-    (``_find_positive_token``), and in a 2+ character scene a trait another
-    cast member legitimately owns (the coat on the second fighter, the mane
-    on the non-bald one) belongs to that cast member, not to the profile the
-    token was flagged against.
+    Three guards keep legitimate prompts from false-flagging: a trait the
+    prompt explicitly DENIES ("no jacket") is not a hit
+    (``_find_positive_token``), in a 2+ character scene a trait another cast
+    member legitimately owns (the coat on the second fighter, the mane on the
+    non-bald one) belongs to that cast member, and a ``character_states``
+    slug inherits its BASE character's profile while the state's own prompt
+    declares the ONLY trait change — so a trait the state explicitly
+    introduces (battle-damage mane, armor jacket) never contradicts the base
+    profile it derives from.
     """
     issues: list[LintIssue] = []
     for scene in manifest.scenes:
@@ -332,9 +362,13 @@ def _lint_profile_contradictions(manifest: ProjectManifest) -> list[LintIssue]:
             slug: _profile_of(manifest, slug).lower() for slug in scene.character_refs
         }
         for slug in scene.character_refs:
-            profile = _profile_of(manifest, slug)
+            state = manifest.character_states.get(slug)
+            # A state slug has no profile of its own: it inherits the base
+            # character's profile, and its prompt is the ONLY declared change.
+            profile = _profile_of(manifest, state.base if state else slug)
             if not profile:
                 continue
+            state_prompt = state.prompt.lower() if state else ""
             lowered_profile = profile.lower()
             # The scene's OTHER cast members; an empty list (single-character
             # scene) simply never suppresses.
@@ -350,7 +384,7 @@ def _lint_profile_contradictions(manifest: ProjectManifest) -> list[LintIssue]:
             ):
                 for text in texts:
                     hit = _find_positive_token(text, _HAIR_CONTRADICTION_TOKENS)
-                    if hit:
+                    if hit and not _state_declares(state_prompt, hit):
                         issues.append(
                             LintIssue(
                                 scene_id=scene.scene_id,
@@ -376,7 +410,7 @@ def _lint_profile_contradictions(manifest: ProjectManifest) -> list[LintIssue]:
             ):
                 for text in texts:
                     hit = _find_positive_token(text, _JACKET_CONTRADICTION_TOKENS)
-                    if hit:
+                    if hit and not _state_declares(state_prompt, hit):
                         issues.append(
                             LintIssue(
                                 scene_id=scene.scene_id,
@@ -553,6 +587,11 @@ def _lint_character_ref_order(manifest: ProjectManifest) -> list[LintIssue]:
     breaks the screen-direction continuity of the exchange, so it fires at
     ``error`` severity. Only judged when the manifest declares 2+ characters
     (with one character there is no order to violate).
+
+    A ``character_states`` slug occupies its BASE character's canonical
+    position: a battle-damaged variant of fighter 2 still IS fighter 2, so
+    the position resolves through ``character_states[slug].base`` and a
+    state reference never trips a false ``reversed_character_refs``.
     """
     if len(manifest.characters) < 2:
         return []
@@ -562,7 +601,15 @@ def _lint_character_ref_order(manifest: ProjectManifest) -> list[LintIssue]:
         refs = scene.character_refs
         if len(refs) < 2:
             continue
-        positions = [order.get(slug, -1) for slug in refs]
+        positions = [
+            order.get(
+                manifest.character_states[slug].base
+                if slug in manifest.character_states
+                else slug,
+                -1,
+            )
+            for slug in refs
+        ]
         if any(
             positions[index] > positions[index + 1]
             for index in range(len(positions) - 1)
@@ -579,6 +626,79 @@ def _lint_character_ref_order(manifest: ProjectManifest) -> list[LintIssue]:
                         "exactly (or reorder manifest.characters so the first "
                         "fighter matches): picture 1 must be the first listed "
                         "fighter (framed left, picture 2 right)"
+                    ),
+                )
+            )
+    return issues
+
+
+def _lint_state_and_phase_refs(manifest: ProjectManifest) -> list[LintIssue]:
+    """Dangling state/phase bases and orphan chain_last_frame scenes.
+
+    Multi-state casting and evolving environments hang derived portraits and
+    plates off base slugs:
+
+    * a ``character_states`` entry whose ``base`` matches no character in
+      ``manifest.characters`` can never be cast (``00_refs/<base>_real.png``
+      does not exist) — ``unknown_character_state_base``;
+    * a ``location_phases`` entry whose ``base`` matches no registered
+      ``locations`` key has no ``00_refs/env_<base>.png`` plate to evolve —
+      ``unknown_location_phase_base``;
+    * a ``chain_last_frame`` scene WITHOUT ``continue_from_scene`` has no
+      previous clip to chain from — the renderer would fail the chain
+      mid-pipeline — ``invalid_chain_last_frame`` (scene-level).
+
+    All three are errors riding the Director self-correction loop.
+    """
+    issues: list[LintIssue] = []
+    cast_slugs = {slugify_name(name) for name in manifest.characters}
+    for state_slug, spec in manifest.character_states.items():
+        if spec.base not in cast_slugs:
+            issues.append(
+                LintIssue(
+                    scene_id=None,
+                    severity="error",
+                    code="unknown_character_state_base",
+                    message=(
+                        f"manifest: character_states['{state_slug}'].base "
+                        f"'{spec.base}' matches no character in "
+                        f"manifest.characters (known slugs: "
+                        f"{sorted(cast_slugs) if cast_slugs else 'none'}) — add "
+                        "the base character to the cast or fix the state's base "
+                        "slug"
+                    ),
+                )
+            )
+    for phase_slug, spec in manifest.location_phases.items():
+        if spec.base not in manifest.locations:
+            issues.append(
+                LintIssue(
+                    scene_id=None,
+                    severity="error",
+                    code="unknown_location_phase_base",
+                    message=(
+                        f"manifest: location_phases['{phase_slug}'].base "
+                        f"'{spec.base}' matches no registered location "
+                        f"(known: "
+                        f"{sorted(manifest.locations) if manifest.locations else 'none'}) "
+                        "— declare the base location in 'locations' or fix the "
+                        "phase's base slug"
+                    ),
+                )
+            )
+    for scene in manifest.scenes:
+        if scene.chain_last_frame and scene.continue_from_scene is None:
+            issues.append(
+                LintIssue(
+                    scene_id=scene.scene_id,
+                    severity="error",
+                    code="invalid_chain_last_frame",
+                    message=(
+                        f"scene {scene.scene_id:02d}: chain_last_frame is True "
+                        "but continue_from_scene is None — a chained FL2VA clip "
+                        "has no previous clip to chain its last frame from; set "
+                        "continue_from_scene to the scene it continues or clear "
+                        "chain_last_frame"
                     ),
                 )
             )
@@ -836,25 +956,44 @@ def _lint_vocal_tokens_in_audio_fields(manifest: ProjectManifest) -> list[LintIs
     dialogue belongs in ``narration_text`` (tts) or the ``<d>[...]</d>`` tag
     (h3_native). Aura/dread roars are a warning: MMAudio resolves them into
     a literal engine roar over a dark-fantasy shot.
+
+    h3_native exception: the native A/V pass renders physical combat
+    vocalizations (grunts, growls, pants, roars, battle cries) well and the
+    BLOCKBUSTER prompt rules ASK for them in pure-action shots, so only the
+    speech traps (:data:`_H3_NATIVE_VOCAL_SFX_TOKENS`) fire there; combat
+    vocalizations never do. The tts rule set is untouched.
     """
+    native = manifest.dialogue_engine == "h3_native"
+    vocal_tokens = _H3_NATIVE_VOCAL_SFX_TOKENS if native else _VOCAL_SFX_TOKENS
     issues: list[LintIssue] = []
     for scene in manifest.scenes:
         cue = scene.sfx_cue
         if not cue.strip():
             continue
-        hit = _any_token(cue, _VOCAL_SFX_TOKENS)
+        hit = _any_token(cue, vocal_tokens)
         if hit:
+            if native:
+                message = (
+                    f"scene {scene.scene_id:02d}: sfx_cue carries the speech "
+                    f"word '{hit}' — H3 native audio hallucinates spoken "
+                    "dialogue over the foley bed; physical combat "
+                    "vocalizations (grunts, roars, battle cries) are allowed "
+                    "in sfx_cue, but speech belongs in the <d>[Language] "
+                    "...</d> tag inside h3_script"
+                )
+            else:
+                message = (
+                    f"scene {scene.scene_id:02d}: sfx_cue carries the vocal "
+                    f"word '{hit}' — MMAudio hallucinates speech over the "
+                    "foley bed; move the line to narration_text (tts) or "
+                    "the <d>[...]</d> dialogue tag (h3_native)"
+                )
             issues.append(
                 LintIssue(
                     scene_id=scene.scene_id,
                     severity="error",
                     code="vocal_word_in_sfx_cue",
-                    message=(
-                        f"scene {scene.scene_id:02d}: sfx_cue carries the vocal "
-                        f"word '{hit}' — MMAudio hallucinates speech over the "
-                        "foley bed; move the line to narration_text (tts) or "
-                        "the <d>[...]</d> dialogue tag (h3_native)"
-                    ),
+                    message=message,
                 )
             )
             continue
@@ -975,6 +1114,7 @@ def lint_manifest(manifest: ProjectManifest) -> list[LintIssue]:
     issues.extend(_lint_ragdoll_poses(manifest))
     issues.extend(_lint_picture_refs(manifest))
     issues.extend(_lint_character_ref_order(manifest))
+    issues.extend(_lint_state_and_phase_refs(manifest))
     issues.extend(_lint_trailer_two_char_pacing(manifest))
     issues.extend(_lint_h3_native_blocks(manifest))
     issues.extend(_lint_h3_dialogue_shot_duration(manifest))

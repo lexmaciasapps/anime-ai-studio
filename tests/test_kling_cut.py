@@ -1,14 +1,19 @@
 """Kling 4.5 cut-quality suite: blockbuster preset, assembly trims, native
 L-cut audio, reactive score, impact FX and subtitle trim alignment.
 
-Every test is fully mocked (no GPU, no network, no LLM, no real ffmpeg): the
-filtergraph is asserted as exact filter strings. Helpers are self-contained
-on purpose (the suite has no conftest.py and no cross-file test imports).
+Every test is fully mocked (no GPU, no network, no LLM): the filtergraph is
+asserted as exact filter strings. The single exception is the end-to-end
+encode at the bottom — real ffmpeg compiles the generated filtergraph and
+writes a real mp4 (skipped automatically when ffmpeg is not on PATH).
+Helpers are self-contained on purpose (the suite has no conftest.py and no
+cross-file test imports).
 """
 
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -433,6 +438,38 @@ def test_music_branch_default_is_byte_identical_to_the_historical_form(
     )
 
 
+def test_delayed_bed_hard_caps_the_stream_and_skips_the_second_fade_in(
+    tmp_path: Path,
+) -> None:
+    # A delayed bed (music_start_sec > 0) fades itself in BEFORE adelay, so
+    # the shared fades must NOT stack a second afade=t=in, and the padded
+    # stub must hard-cap at the reel length (atrim right after apad) so
+    # [mixout] never outlives the video.
+    inputs: list[str] = []
+    filters: list[str] = []
+    bed = tmp_path / "bed.mp3"
+    bed.write_bytes(b"bed")
+    assemble._append_music_branch(inputs, filters, 0, 20.0, bed, music_start_sec=5.0)
+    graph = filters[-1]
+    assert "adelay=5000:all=1,apad=whole_dur=20.000,atrim=duration=20.000" in graph
+    # Exactly ONE fade-in: the head's own, never the shared one.
+    assert graph.count("afade=t=in") == 1
+    assert "afade=t=in:st=0:d=0.35,adelay=5000" in graph
+    assert graph.endswith(f"volume={MUSIC_VOLUME}[msc]")
+
+
+def test_delayed_fallback_bed_hard_caps_the_stream_too() -> None:
+    # The FFmpeg drone/rain fallback gets the same treatment: head fade-in
+    # before adelay, shared fades skip their own fade-in, hard cap at total.
+    inputs: list[str] = []
+    filters: list[str] = []
+    assemble._append_music_branch(inputs, filters, 0, 20.0, None, music_start_sec=5.0)
+    graph = filters[-1]
+    assert "adelay=5000:all=1,apad=whole_dur=20.000,atrim=duration=20.000" in graph
+    assert graph.count("afade=t=in") == 1
+    assert graph.endswith(f"volume={MUSIC_VOLUME}[msc]")
+
+
 def test_render_final_wires_the_reactive_score(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -455,6 +492,30 @@ def test_render_final_wires_the_reactive_score(
     assert f"volume={MUSIC_VOLUME}[msc]" in graph
 
 
+def test_music_window_does_not_double_count_a_preceding_black_lead(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Scene 1 carries a 1 s black lead; scene 2 swells the bed. The window
+    # offset must advance to the END OF CONTENT (eff_dur), not past the black
+    # lead twice: scene 2's window starts at 6.0 (= 5 s content + 1 s lead),
+    # never at the historical 7.0 double-count.
+    project_dir = _assemble_project(
+        tmp_path,
+        scene_overrides={
+            1: {"black_lead_sec": 1.0},
+            2: {"music_volume": 0.84},
+        },
+    )
+    (project_dir / "00_music" / "bed.mp3").write_bytes(b"bed")
+    env = _assemble_env(monkeypatch)
+    render_final(project_dir)
+    graph = _graph_of(env)
+    # 0.84 / 0.42 = 2.0 relative gain over scene 2's content [6.0, 11.0).
+    assert "volume=2.0000:enable='between(t,6.000,11.000)'" in graph
+    # The old double-count would have pushed it to [7.0, 12.0).
+    assert "between(t,7.000,12.000)" not in graph
+
+
 # ---------------------------------------------------------------------------
 # 5. Impact FX: flash + micro-shake
 # ---------------------------------------------------------------------------
@@ -470,10 +531,19 @@ def test_impact_timestamps_fire_flash_and_micro_shake(
         "eq=brightness=0.28:contrast=1.18:enable='between(t,1.500,1.585)'"
         in graph
     )
-    # 220 ms overscan micro-shake: 4% Lanczos upscale, sine-offset crop back.
-    assert "scale=iw*1.04:ih*1.04:flags=lanczos" in graph
-    shake = "sin(t*75)*10*(between(t,1.500,1.720))"
-    assert f"crop=1080:1920:(iw-ow)/2+{shake}:(ih-oh)/2+{shake}" in graph
+    # 220 ms overscan micro-shake: 4% Lanczos upscale rounded to EVEN
+    # dimensions, setsar=1 (scale compensates the off-ratio overscan with a
+    # SAR tweak that would desync concat), detuned sin/cos offsets gated by
+    # the active window, crop offsets QUOTED so between() commas never split
+    # the filtergraph.
+    active = "gt(between(t,1.500,1.720),0)"
+    assert f"sin(t*75)*10*{active}" in graph
+    assert f"cos(t*97)*10*{active}" in graph
+    assert (
+        "scale=trunc(iw*1.04/2)*2:trunc(ih*1.04/2)*2:flags=lanczos,setsar=1,"
+        f"crop=1080:1920:'(iw-ow)/2+sin(t*75)*10*{active}':"
+        f"'(ih-oh)/2+cos(t*97)*10*{active}'" in graph
+    )
 
 
 def test_multiple_impact_timestamps_sum_their_windows(
@@ -483,10 +553,11 @@ def test_multiple_impact_timestamps_sum_their_windows(
         tmp_path, 0, clip_dur=5.0, impact_timestamps_sec=[1.0, 3.0]
     )
     graph = _native_graph(tmp_path, [item], total=5.0, monkeypatch=monkeypatch)
-    assert "enable='(between(t,1.000,1.085)+between(t,3.000,3.085))>0'" in graph
-    assert (
-        "sin(t*75)*10*(between(t,1.000,1.220)+between(t,3.000,3.220))" in graph
-    )
+    # gt() gate (a bare "sum)>0" suffix is rejected by ffmpeg's enable parser)
+    assert "enable='gt(between(t,1.000,1.085)+between(t,3.000,3.085),0)'" in graph
+    active = "gt(between(t,1.000,1.220)+between(t,3.000,3.220),0)"
+    assert f"sin(t*75)*10*{active}" in graph
+    assert f"cos(t*97)*10*{active}" in graph
 
 
 def test_empty_impact_list_adds_zero_overhead(
@@ -497,6 +568,23 @@ def test_empty_impact_list_adds_zero_overhead(
     assert "eq=brightness=0.28" not in graph
     assert "sin(t*75)" not in graph
     assert "iw*1.04" not in graph
+
+
+def test_impact_timestamps_outside_the_content_window_never_fire(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Dead-head/tail timestamps (negative, or at/past eff_dur) are dropped
+    # before the graph: only 2.0 survives inside [0, 3.0), so exactly ONE
+    # flash + shake window fires.
+    item = _native_item(
+        tmp_path, 0, clip_dur=3.0, impact_timestamps_sec=[-1.0, 2.0, 3.0, 9.9]
+    )
+    graph = _native_graph(tmp_path, [item], total=3.0, monkeypatch=monkeypatch)
+    assert "enable='between(t,2.000,2.085)'" in graph
+    assert "gt(between(t,2.000,2.220),0)" in graph
+    assert "between(t,-1.000" not in graph
+    assert "between(t,3.000,3.085)" not in graph
+    assert "between(t,9.900" not in graph
 
 
 # ---------------------------------------------------------------------------
@@ -575,3 +663,143 @@ def test_resolve_native_audio_trims_the_clip_demux(
     assert cmd[cmd.index("-ss") + 1] == "0.500"
     assert cmd[cmd.index("-t") + 1] == "3.500"
     wav.unlink()
+
+
+def test_resolve_native_audio_tail_trim_alone_still_cuts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # trim_end_sec alone (no head trim) must STILL cut the source: the old
+    # trigger only watched trim_start_sec, so tail-trimmed scenes fed whisper
+    # the dead tail frames. The cut rides OUTPUT-side (-ss/-t AFTER -i,
+    # sample-exact) and -t {eff_dur} already encodes the trimmed window.
+    calls: list[list[str]] = []
+    _fake_ffmpeg(monkeypatch, calls)
+    foley = tmp_path / "03_audio" / "scene_01_foley.wav"
+    foley.parent.mkdir(parents=True)
+    foley.write_bytes(b"foley")
+    scene = Scene.model_validate(
+        scene_dict(1, foley_path="03_audio/scene_01_foley.wav", trim_end_sec=1.5)
+    )
+    wav, temporary = subtitles._resolve_native_audio(
+        tmp_path, scene, tmp_path / "c1.mp4", trim_start_sec=0.0, eff_dur=4.0
+    )
+    assert temporary is True
+    cmd = calls[0]
+    assert str(foley) in cmd  # the foley track is the source, never skipped
+    assert "-ss" not in cmd  # no head trim -> no -ss at all
+    assert cmd.index("-i") < cmd.index("-t")  # output-side cut, after -i
+    assert cmd[cmd.index("-t") + 1] == "4.000"
+    wav.unlink()
+
+
+def test_resolve_native_audio_untrimmed_foley_with_tail_trim_only_is_not_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The zero-cost shortcut (return the foley as-is) is ONLY for scenes with
+    # no trims at all: a tail-trimmed scene must demux, not ride the dead tail.
+    calls: list[list[str]] = []
+    _fake_ffmpeg(monkeypatch, calls)
+    foley = tmp_path / "03_audio" / "scene_01_foley.wav"
+    foley.parent.mkdir(parents=True)
+    foley.write_bytes(b"foley")
+    scene = Scene.model_validate(
+        scene_dict(1, foley_path="03_audio/scene_01_foley.wav", trim_end_sec=0.8)
+    )
+    wav, temporary = subtitles._resolve_native_audio(
+        tmp_path, scene, tmp_path / "c1.mp4", trim_start_sec=0.0, eff_dur=4.2
+    )
+    assert (wav, temporary) != (foley, False)
+    assert temporary is True
+    assert calls != []  # a demux ran at all
+    wav.unlink()
+
+
+# ---------------------------------------------------------------------------
+# 7. End-to-end: the generated filtergraph must RUN under real ffmpeg
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None, reason="real ffmpeg not available on PATH"
+)
+def test_native_reel_encodes_end_to_end_with_real_ffmpeg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Every other test in this suite pins filter STRINGS; this one proves the
+    # strings actually COMPILE and encode. Two synthetic lavfi clips (video +
+    # tone audio) flow through the full h3_native graph: assembly trims, the
+    # L-cut bleed, the quoted overscan micro-shake crop, the blockbuster
+    # grade and the delayed reactive bed — real ffmpeg, real mp4 out.
+    monkeypatch.setattr(
+        assemble,
+        "get_settings",
+        lambda: Settings(_env_file=None, assets_dir=tmp_path / "no-assets"),
+    )
+    project_dir = tmp_path / "native_proj"
+    (project_dir / "00_music").mkdir(parents=True)
+    (project_dir / "02_clips").mkdir()
+
+    def run_ffmpeg(args: list[str]) -> None:
+        result = subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", *args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr[-500:]
+
+    for name in ("scene_01.mp4", "scene_02.mp4"):
+        run_ffmpeg(
+            [
+                "-f", "lavfi", "-i", "testsrc2=size=540x960:rate=24:duration=8",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=8",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-shortest", str(project_dir / "02_clips" / name),
+            ]
+        )
+    run_ffmpeg(
+        [
+            "-f", "lavfi", "-i", "sine=frequency=220:sample_rate=48000:duration=25",
+            "-c:a", "pcm_s16le", str(project_dir / "00_music" / "bed.wav"),
+        ]
+    )
+    data = manifest_dict(
+        scenes=[
+            scene_dict(
+                1,
+                duration_sec=8.0,
+                clip_path="02_clips/scene_01.mp4",
+                trim_start_sec=1.0,
+                trim_end_sec=1.0,
+                impact_timestamps_sec=[1.5, 5.0],
+                audio_bleed_sec=0.08,
+            ),
+            scene_dict(2, duration_sec=8.0, clip_path="02_clips/scene_02.mp4"),
+        ],
+        dialogue_engine="h3_native",
+        grade_preset="blockbuster_vfx",
+        music_start_sec=1.0,
+    )
+    (project_dir / "manifest.json").write_text(
+        json.dumps(data), encoding="utf-8"
+    )
+
+    # Unmocked: real ffprobe durations, real filtergraph, real encode.
+    render_final(project_dir, burn_subtitles=False)
+
+    out = project_dir / "05_output" / "draft.mp4"
+    assert out.is_file() and out.stat().st_size > 0
+    probe = subprocess.run(
+        [
+            "ffprobe", "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "default=nw=1:nk=1", str(out),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    duration = float(probe.stdout.strip())
+    # total = (8 - 1 - 1) + 8 = 14 s of content; the delayed bed, the L-cut
+    # bleed and loudnorm must not stretch the reel past the container.
+    assert 13.5 <= duration <= 14.5

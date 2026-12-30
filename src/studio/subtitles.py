@@ -311,32 +311,35 @@ def _resolve_native_audio(
     subtitles instead of crashing). The temporary wav MUST be unlinked by
     the caller once transcribed.
 
-    Assembly trims: when the scene trims its clip head (``trim_start_sec``),
-    whisper must hear EXACTLY what the reel plays — the source (foley track
-    included, never skipped) is cut to ``-ss {trim_start_sec} -t {eff_dur}``
-    into a temporary wav, so the karaoke window aligns with the trimmed
-    audio instead of the dead head frames.
+    Assembly trims: when the scene trims its clip (``trim_start_sec`` head
+    and/or ``trim_end_sec`` tail), whisper must hear EXACTLY what the reel
+    plays — the source (foley track included, never skipped) is cut to the
+    audible window with OUTPUT-side ``-ss``/``-t`` (placed AFTER ``-i``:
+    output seeking decodes from the head, so the cut is sample-exact instead
+    of keyframe-snapped) into a temporary wav, keeping the karaoke window
+    aligned with the trimmed audio instead of the dead head/tail frames.
     """
     source: Path = clip
     if scene.foley_path is not None:
         foley = project_dir / scene.foley_path
         if foley.is_file():
-            if trim_start_sec <= 0:
+            if trim_start_sec <= 0 and scene.trim_end_sec <= 0:
                 return foley, False
             # A trimmed scene cuts the foley track too: whisper aligns with
-            # the audible window, not the dead head.
+            # the audible window, not the dead head or tail.
             source = foley
     fd, name = tempfile.mkstemp(prefix="studio_native_audio_", suffix=".wav")
     os.close(fd)
     tmp = Path(name)
-    cmd = ["ffmpeg", "-y", "-v", "error"]
+    # -ss/-t ride AFTER -i (output side): ffmpeg decodes the whole source and
+    # discards everything outside the audible window — sample-exact for any
+    # codec, never snapped to keyframes the way an input-side -ss can be.
+    cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(source)]
     if trim_start_sec > 0:
         cmd += ["-ss", f"{trim_start_sec:.3f}"]
-        if eff_dur is not None:
-            cmd += ["-t", f"{eff_dur:.3f}"]
+    if eff_dur is not None:
+        cmd += ["-t", f"{eff_dur:.3f}"]
     cmd += [
-        "-i",
-        str(source),
         "-vn",
         "-ac",
         "1",

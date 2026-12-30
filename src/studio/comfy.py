@@ -49,7 +49,7 @@ from websockets.exceptions import WebSocketException
 
 from studio.config import Settings, get_settings
 from studio.refs import ensure_character_refs, find_character_refs
-from studio.schemas import ProjectManifest, Scene, slugify_name
+from studio.schemas import CharacterStateSpec, ProjectManifest, Scene, slugify_name
 
 QWEN_WORKFLOW = "qwen_edit_api.json"
 Z_IMAGE_WORKFLOW = "z_image_turbo_api.json"
@@ -71,6 +71,12 @@ MINIMAX_H3_REF2VA_WORKFLOW = "minimax_h3_ref2va_api.json"
 #: spatial condition. NEVER mandatory: when the JSON is not installed the
 #: keyframe render proceeds on the numeric Framing directives alone.
 DEPTH_CONTROL_WORKFLOW = "depth_control_api.json"
+#: Neural clip upscale: OPTIONAL RealESRGAN x2 pass over rendered clips
+#: (LoadVideo -> GetVideoComponents -> UpscaleModelLoader ->
+#: ImageUpscaleWithModel -> CreateVideo -> SaveVideo). NEVER mandatory: when
+#: the JSON is not installed ``upscale_clips`` returns [] and the assembly
+#: rides the native-resolution clips unchanged.
+VIDEO_UPSCALE_WORKFLOW = "video_upscale_api.json"
 
 #: FASE B depth-ControlNet model patches (Z-Image-Turbo-Fun-Controlnet-Union
 #: 2.1, 8-step route): ``depth_mode`` selects one for the workflow's
@@ -304,6 +310,24 @@ PROFILE_CASTING_PROMPT = (
     "real hair strands. Character: {profile}"
 )
 
+# Multi-state casting prompt: picture 1 is the base character's cast portrait
+# (00_refs/<base>_real.png) and ONLY {state_prompt} is applied — the identity,
+# bone structure, apparent age and the 35mm casting style of picture 1 are
+# preserved verbatim (a state that re-cast the whole face would desync every
+# keyframe referencing the same character). Rendered through Qwen Edit at the
+# fixed portrait framing with V2V_SAFE_NEGATIVE (the portrait must stay
+# photorealistic; see :func:`cast_character_states`).
+STATE_CASTING_PROMPT = (
+    "Apply ONLY this state change to the character portrait in picture 1: "
+    "{state_prompt}. Preserve the exact facial identity, bone structure, "
+    "apparent age, skin tone and the ultra-photorealistic 35mm casting "
+    "style of picture 1 — do NOT alter anything the state change does not "
+    "explicitly mention. Ultra-photorealistic 35mm cinema casting headshot "
+    "portrait, head and shoulders only, facing forward, neutral dark "
+    "studio background, crisp soft studio key light, natural realistic "
+    "human proportions."
+)
+
 
 @dataclass(frozen=True)
 class CastResult:
@@ -390,6 +414,17 @@ def depth_control_workflow_path() -> Path | None:
     so a missing file is never an error: callers simply skip the depth pass.
     """
     path = _workflow_dir() / DEPTH_CONTROL_WORKFLOW
+    return path if path.is_file() else None
+
+
+def video_upscale_workflow_path() -> Path | None:
+    """Path to the optional RealESRGAN clip-upscale workflow JSON, or None.
+
+    The neural upscale is a pure quality upgrade: when the JSON is not
+    installed the pipeline keeps the native-resolution clips and the
+    assembly is unchanged, so a missing file is never an error.
+    """
+    path = _workflow_dir() / VIDEO_UPSCALE_WORKFLOW
     return path if path.is_file() else None
 
 
@@ -1340,6 +1375,75 @@ def patch_mmaudio_workflow(
         patched[sampler]["inputs"]["duration"] = duration_sec
     if seed is not None:
         patched[sampler]["inputs"]["seed"] = seed
+    return patched
+
+
+#: Node class types whose fps-ish input ``patch_video_upscale_workflow`` may
+#: retarget when ``target_fps`` is given (CreateVideo carries ``fps``,
+#: VHS_VideoCombine carries ``frame_rate``; RIFE-family nodes are matched by
+#: substring so custom interpolation nodes join when they expose either name).
+_VIDEO_UPSCALE_FPS_EXACT_NODES = ("CreateVideo", "VHS_VideoCombine")
+_VIDEO_UPSCALE_FPS_INPUTS = ("fps", "frame_rate")
+
+
+def _patch_upscale_fps(workflow: dict[str, Any], target_fps: float) -> None:
+    """Point every fps-ish input of the upscale chain at ``target_fps``.
+
+    Fail-soft by design: a workflow without ANY fps-bearing node (no RIFE
+    interpolation node, no CreateVideo/VHS_VideoCombine) is left untouched —
+    the clip simply keeps whatever cadence its encoder produces.
+    """
+    for node in workflow.values():
+        if not isinstance(node, dict):
+            continue
+        class_type = str(node.get("class_type", ""))
+        if (
+            class_type not in _VIDEO_UPSCALE_FPS_EXACT_NODES
+            and "RIFE" not in class_type.upper()
+        ):
+            continue
+        inputs = node.get("inputs")
+        if not isinstance(inputs, dict):
+            continue
+        for name in _VIDEO_UPSCALE_FPS_INPUTS:
+            if name in inputs:
+                inputs[name] = target_fps
+
+
+def patch_video_upscale_workflow(
+    workflow: dict[str, Any],
+    *,
+    video: str,
+    target_fps: float | None = None,
+) -> dict[str, Any]:
+    """Patch the RealESRGAN clip-upscale workflow for one rendered clip.
+
+    ``video`` is the server-side name of the uploaded clip. Discovery is
+    100% structural (no hardcoded node ids): the VideoHelperSuite loader
+    (``VHS_LoadVideo`` -> ``inputs["video"]``) wins when present, otherwise
+    the ComfyUI core loader (``LoadVideo`` -> ``inputs["file"]``) is wired;
+    a workflow with neither raises ``ValueError``. ``target_fps`` retargets
+    the chain's cadence (``fps`` on ``CreateVideo``, ``frame_rate`` on
+    ``VHS_VideoCombine`` or any RIFE-family node) and NEVER fails when no
+    such node exists. The input dict is deep-copied: the on-disk workflow is
+    never mutated.
+    """
+    patched = copy.deepcopy(workflow)
+    vhs_loaders = find_nodes_by_class(patched, "VHS_LoadVideo")
+    core_loaders = find_nodes_by_class(patched, "LoadVideo")
+    if vhs_loaders:
+        for node_id in vhs_loaders:
+            patched[node_id]["inputs"]["video"] = video
+    elif core_loaders:
+        for node_id in core_loaders:
+            patched[node_id]["inputs"]["file"] = video
+    else:
+        raise ValueError(
+            "video upscale workflow has no VHS_LoadVideo or LoadVideo node "
+            "to receive the uploaded clip"
+        )
+    if target_fps is not None:
+        _patch_upscale_fps(patched, target_fps)
     return patched
 
 
@@ -2412,6 +2516,149 @@ def cast_characters(
     return results
 
 
+def _find_state_base_image(project_dir: Path, base_slug: str) -> Path | None:
+    """The base character's CAST portrait (``<base>_real.png``/``.jpg``), or None.
+
+    States derive from the cast live-action portrait ONLY — never from the raw
+    anime reference: :data:`STATE_CASTING_PROMPT` preserves the portrait's
+    identity, bone structure, apparent age and 35mm casting style, so an
+    uncast base has nothing to derive from and the state FAILS with a detail
+    naming the missing portrait instead of hallucinating a new identity.
+    """
+    refs_dir = project_dir / "00_refs"
+    for suffix in (".png", ".jpg"):
+        candidate = refs_dir / f"{base_slug}_real{suffix}"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def cast_character_states(
+    project_dir: Path,
+    character_states: dict[str, CharacterStateSpec],
+    *,
+    settings: Settings | None = None,
+    client: httpx.Client | None = None,
+    force: bool = False,
+    with_body_sheets: bool = False,
+) -> list[CastResult]:
+    """Derive alternate casting states from already-cast character portraits.
+
+    Multi-state casting: each ``(state_slug, spec)`` entry of
+    ``manifest.character_states`` uploads the base character's cast portrait
+    ``00_refs/<base>_real.png`` as picture 1 of Qwen Edit with
+    :data:`STATE_CASTING_PROMPT` — identity, bone structure, apparent age and
+    the 35mm casting style are preserved and ONLY ``spec.prompt`` is applied
+    (battle damage, an armor variant, an aged-up look) — and saves the result
+    to ``00_refs/<state_slug>_real.png`` at the fixed portrait framing
+    (``Z_IMAGE_WIDTH``x``Z_IMAGE_HEIGHT``, :data:`V2V_SAFE_NEGATIVE`). The
+    state portrait is found automatically by every downstream consumer once
+    it exists (``_find_character_image`` probes ``<slug>_real.png``), so
+    scenes referencing the state slug through ``character_refs`` cast from it
+    with zero extra wiring.
+
+    Idempotency mirrors :func:`cast_characters`: an existing state portrait is
+    skipped unless ``force`` or the base portrait is NEWER than it (a re-cast
+    base auto-refreshes its states). A state whose base has no cast portrait
+    FAILS with a detail naming the missing base (cast the character first).
+    ``with_body_sheets=True`` additionally renders the headless
+    ``00_refs/<state_slug>_body.png`` sheet for every state portrait (an
+    existing sheet is kept unless ``force``; failures never fail the state).
+    """
+    settings = settings or get_settings()
+    base_url = settings.comfyui_url
+    owns_client = client is None
+    client = client or default_client()
+    client_id = uuid.uuid4().hex
+    results: list[CastResult] = []
+    try:
+        for state_slug, spec in character_states.items():
+            if not state_slug:
+                continue
+            base_image = _find_state_base_image(project_dir, spec.base)
+            dest = project_dir / "00_refs" / f"{state_slug}_real.png"
+            # Auto-refresh: a re-cast base portrait (newer mtime) invalidates
+            # the derived states — same discipline as cast_characters.
+            stale = (
+                base_image is not None
+                and dest.is_file()
+                and base_image.stat().st_mtime > dest.stat().st_mtime
+            )
+            if dest.is_file() and not force and not stale:
+                body_note = ""
+                if with_body_sheets and _render_body_sheet(
+                    project_dir, state_slug, client, base_url, client_id, force=force
+                ) is not None:
+                    body_note = " + headless body sheet"
+                results.append(
+                    CastResult(
+                        state_slug,
+                        "skipped",
+                        path=dest,
+                        detail=f"state portrait exists{body_note}",
+                    )
+                )
+                continue
+            if base_image is None:
+                results.append(
+                    CastResult(
+                        state_slug,
+                        "failed",
+                        detail=(
+                            f"no cast portrait 00_refs/{spec.base}_real.png for "
+                            f"state '{state_slug}' (cast the base character first)"
+                        ),
+                    )
+                )
+                continue
+            try:
+                uploaded = upload_image(client, base_url, base_image)
+                workflow = patch_qwen_edit_workflow(
+                    load_workflow(QWEN_WORKFLOW),
+                    uploaded_images=[uploaded],
+                    prompt=STATE_CASTING_PROMPT.format(
+                        state_prompt=spec.prompt.strip()
+                    ),
+                    negative_prompt=V2V_SAFE_NEGATIVE,
+                    # Fixed portrait framing, never the reel aspect (same
+                    # contract as the base casting portraits).
+                    width=Z_IMAGE_WIDTH,
+                    height=Z_IMAGE_HEIGHT,
+                    seed=_new_seed(),
+                )
+                prompt_id = queue_prompt(client, base_url, workflow, client_id)
+                entry = wait_for_completion(
+                    client, base_url, prompt_id, client_id=client_id
+                )
+                items = extract_output_items(entry)
+                if not items:
+                    raise RuntimeError(
+                        "ComfyUI returned no output for the state casting prompt"
+                    )
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                download_view(client, base_url, items[0], dest)
+            except _RENDER_ERRORS as exc:
+                results.append(CastResult(state_slug, "failed", detail=str(exc)))
+                continue
+            body_note = ""
+            if with_body_sheets and _render_body_sheet(
+                project_dir, state_slug, client, base_url, client_id, force=force
+            ) is not None:
+                body_note = " + headless body sheet"
+            results.append(
+                CastResult(
+                    state_slug,
+                    "cast",
+                    path=dest,
+                    detail=f"casting state derived from {spec.base}{body_note}",
+                )
+            )
+    finally:
+        if owns_client:
+            client.close()
+    return results
+
+
 # ---------------------------------------------------------------------------
 # Stage B: keyframes (Qwen Edit multi-character / Z-Image-Turbo environment)
 # ---------------------------------------------------------------------------
@@ -2536,6 +2783,22 @@ ENV_SAFE_NEGATIVE = (
     "shack, sign, signboard, hut, bush, shrub"
 )
 
+# Evolving environment phases: picture 1 is the BASE location plate
+# (00_refs/env_<base>.png) and the phase changes ONLY sky/lighting/weather/
+# destruction — geography, horizon, architecture and camera framing stay
+# locked, so scenes grounding on the phase plate still read as the SAME
+# location (the Continuity Engine contract). {phase_prompt} carries the
+# state change (already through _strip_negative_noun_clauses). Rendered
+# through Qwen Edit at the project aspect with ENV_SAFE_NEGATIVE.
+LOCATION_PHASE_PROMPT = (
+    "Transform the empty 35mm cinema location plate in picture 1 into a new "
+    "state of the SAME location: keep the exact geography, horizon line, "
+    "architecture, ground layout and camera framing of picture 1 UNCHANGED, "
+    "and change ONLY the following: {phase_prompt}. Ultra-photorealistic "
+    "35mm cinema empty location plate, completely uninhabited setting with "
+    "zero people and zero characters."
+)
+
 # Negated scene nouns are word-traps for the image models: "zero buildings"
 # or "no trees" in a location description paints the negated noun as a
 # positive prompt token (the adult_gon_vs_meruem v5 plates grew shacks and
@@ -2634,6 +2897,17 @@ def render_environments(
     are skipped unless ``force``. Cast portraits (``*_real.png``) are NEVER
     touched, and the ``env_`` prefix is invisible to
     ``refs.find_character_refs`` / ``supervisor._ref_portraits``.
+
+    Evolving environments: AFTER the base plates, each
+    ``(phase_slug, spec)`` entry of ``manifest.location_phases`` derives
+    ``00_refs/env_<phase_slug>.png`` from its base plate
+    ``00_refs/env_<spec.base>.png`` through Qwen Edit
+    (:data:`LOCATION_PHASE_PROMPT` + ``ENV_SAFE_NEGATIVE``): geography,
+    horizon and architecture stay locked while ONLY sky/lighting/weather/
+    destruction evolve per ``spec.prompt`` (negated-noun clauses stripped).
+    A phase whose base plate is missing FAILS with a detail naming it; an
+    existing phase plate is skipped unless ``force`` or the base plate is
+    newer (a re-rendered base auto-refreshes its phases).
     """
     settings = settings or get_settings()
     base_url = settings.comfyui_url
@@ -2698,6 +2972,87 @@ def render_environments(
                     detail="environment anchor plate (Z-Image-Turbo)",
                 )
             )
+        # Evolving environments: derive each phase plate from its base plate
+        # (rendered above in this same call, so the base is always fresh on
+        # disk). Qwen Edit keeps the geography locked and evolves ONLY the
+        # requested sky/lighting/weather/destruction state.
+        for phase_slug, spec in manifest.location_phases.items():
+            if not phase_slug:
+                continue
+            base_plate = _find_environment_image(project_dir, spec.base)
+            dest = project_dir / "00_refs" / f"env_{phase_slug}.png"
+            # Auto-refresh: a re-rendered base plate (newer mtime) invalidates
+            # the derived phases — same discipline as the casting states.
+            stale = (
+                base_plate is not None
+                and dest.is_file()
+                and base_plate.stat().st_mtime > dest.stat().st_mtime
+            )
+            if dest.is_file() and not force and not stale:
+                results.append(
+                    CastResult(
+                        phase_slug,
+                        "skipped",
+                        path=dest,
+                        detail="environment phase exists",
+                    )
+                )
+                continue
+            if base_plate is None:
+                results.append(
+                    CastResult(
+                        phase_slug,
+                        "failed",
+                        detail=(
+                            f"no base environment plate "
+                            f"00_refs/env_{slugify_name(spec.base)}.png for phase "
+                            f"'{phase_slug}' (render the base location first)"
+                        ),
+                    )
+                )
+                continue
+            try:
+                client_id = uuid.uuid4().hex
+                prompt = LOCATION_PHASE_PROMPT.format(
+                    # Word-trap fix (same as the base plates): negated scene
+                    # nouns never reach the image model.
+                    phase_prompt=_strip_negative_noun_clauses(spec.prompt)
+                )
+                atmosphere = (manifest.color_atmosphere or "").strip()
+                if atmosphere:
+                    prompt = f"{prompt} Color atmosphere: {atmosphere}."
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                uploaded = upload_image(client, base_url, base_plate)
+                workflow = patch_qwen_edit_workflow(
+                    load_workflow(QWEN_WORKFLOW),
+                    uploaded_images=[uploaded],
+                    prompt=prompt,
+                    negative_prompt=ENV_SAFE_NEGATIVE,
+                    width=width,
+                    height=height,
+                    seed=_new_seed(),
+                )
+                prompt_id = queue_prompt(client, base_url, workflow, client_id)
+                entry = wait_for_completion(
+                    client, base_url, prompt_id, client_id=client_id
+                )
+                items = extract_output_items(entry)
+                if not items:
+                    raise RuntimeError(
+                        "ComfyUI returned no output for the environment phase"
+                    )
+                download_view(client, base_url, items[0], dest)
+            except _RENDER_ERRORS as exc:
+                results.append(CastResult(phase_slug, "failed", detail=str(exc)))
+                continue
+            results.append(
+                CastResult(
+                    phase_slug,
+                    "rendered",
+                    path=dest,
+                    detail="environment phase plate (Qwen Edit over base plate)",
+                )
+            )
     finally:
         if owns_client:
             client.close()
@@ -2736,6 +3091,51 @@ def _extract_last_frame(clip_path: Path, dest: Path) -> Path | None:
     if not dest.is_file() or dest.stat().st_size == 0:
         return None
     return dest
+
+
+def _chain_reference_valid(manifest: ProjectManifest, scene: Scene) -> bool:
+    """True when the scene declares a valid backward chain reference.
+
+    ``chain_last_frame`` scenes chain from ``continue_from_scene``; the schema
+    validator already rejects self/forward references, but both render stages
+    re-check defensively (a hand-edited manifest must never chain into the
+    future) and require the referenced scene to exist.
+    """
+    if scene.continue_from_scene is None:
+        return False
+    if scene.continue_from_scene >= scene.scene_id:
+        return False
+    return any(s.scene_id == scene.continue_from_scene for s in manifest.scenes)
+
+
+def _resolve_chained_keyframe(
+    project_dir: Path,
+    manifest: ProjectManifest,
+    scene: Scene,
+) -> Path | None:
+    """The previous clip's last frame as this scene's FL2VA start keyframe.
+
+    Chained hybrid route (``chain_last_frame``): when the previous scene's
+    rendered clip is on disk, its exact final frame is extracted with
+    :func:`_extract_last_frame` into ``01_images/scene_<id>_chained.png`` and
+    fed to MiniMax H3 FL2VA as the start keyframe — the chain continues from
+    the real animated end-state (pose/lighting the previous clip actually
+    landed on) instead of a fresh Qwen Edit keyframe. None when the scene has
+    no valid backward ``continue_from_scene`` reference or the previous clip
+    cannot be read; the caller falls back to the scene keyframe (or skips)
+    instead of failing the render.
+    """
+    if not _chain_reference_valid(manifest, scene):
+        return None
+    prev = next(
+        s for s in manifest.scenes if s.scene_id == scene.continue_from_scene
+    )
+    if not prev.clip_path:
+        return None
+    clip = project_dir / prev.clip_path
+    dest = project_dir / "01_images" / f"scene_{scene.scene_id:02d}_chained.png"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    return _extract_last_frame(clip, dest)
 
 
 def _resolve_continuity_frame(
@@ -3683,6 +4083,13 @@ def render_images(
     portrait on disk), the scene is SKIPPED without a keyframe — Ref2VA
     animates the ``00_refs`` portraits directly, so no Qwen Edit face-fusion
     keyframe (and no Auto-QA/Supervisor pass on a Ref2VA prompt) is needed.
+
+    Chained hybrid route: a ``chain_last_frame`` scene with a valid backward
+    ``continue_from_scene`` is SKIPPED without a keyframe too (outside
+    ``v2v_mode``, on any non-Wan backend with the H3 workflow installed) —
+    :func:`render_clips` extracts the previous clip's last frame and feeds it
+    to MiniMax H3 FL2VA as the start keyframe. ``clip_route="fl2va"`` scenes
+    ALWAYS keep their keyframe, even on h3_native auto.
     """
     if depth_mode not in DEPTH_MODEL_PATCHES:
         raise ValueError(
@@ -3708,6 +4115,25 @@ def render_images(
                 results.append(
                     SceneRenderResult(
                         target.scene_id, "skipped", detail="image already rendered"
+                    )
+                )
+                continue
+            if (
+                not manifest.v2v_mode
+                and target.chain_last_frame
+                and _chain_reference_valid(manifest, target)
+                and video_backend != "wan"
+                and minimax_h3_workflow_path() is not None
+            ):
+                # Chained hybrid route: this scene needs NO keyframe of its
+                # own — render_clips extracts the previous clip's last frame
+                # and feeds it to MiniMax H3 FL2VA as the start keyframe, so
+                # the chain continues from the real animated end-state.
+                results.append(
+                    SceneRenderResult(
+                        target.scene_id,
+                        "skipped",
+                        detail="chained from previous clip last frame (FL2VA)",
                     )
                 )
                 continue
@@ -3909,6 +4335,173 @@ def write_storyboard_review(project_dir: Path, manifest: ProjectManifest) -> Pat
     review_path = images_dir / "review.html"
     review_path.write_text(page, encoding="utf-8")
     return review_path
+
+
+def write_candidates_review(project_dir: Path, manifest: ProjectManifest) -> Path:
+    """Write the Best-of-N comparison gallery to ``02_clips/review_candidates.html``.
+
+    One card per parked candidate: an inline ``<video controls muted loop
+    preload="metadata">`` player pointing at the relative
+    ``candidates/scene_XX_cand_0Y.mp4`` path, the candidate number and its
+    seed (read from ``candidates/scene_XX_meta.json``) and the EXACT
+    ``uv run studio pick projects/<id> --scene <N> --candidate <K>`` command
+    that promotes it. Self-contained dark page (no server, no CDN) mirroring
+    the storyboard gallery: open it with ``xdg-open`` and pick the winner.
+    """
+    clips_dir = project_dir / "02_clips"
+    clips_dir.mkdir(parents=True, exist_ok=True)
+    cand_dir = clips_dir / "candidates"
+    ratio = "16 / 9" if manifest.aspect_ratio == "16:9" else "9 / 16"
+    cards: list[str] = []
+    total = 0
+    for scene in manifest.scenes:
+        meta_path = cand_dir / f"scene_{scene.scene_id:02d}_meta.json"
+        if not meta_path.is_file():
+            continue
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        for entry in meta.get("candidates") or []:
+            number = entry.get("candidate")
+            name = Path(str(entry.get("file", ""))).name
+            if number is None or not name or not (cand_dir / name).is_file():
+                continue
+            total += 1
+            seed = entry.get("seed")
+            seed_html = f" &middot; seed {seed}" if seed is not None else ""
+            pick_cmd = (
+                f"uv run studio pick projects/{manifest.project_id} "
+                f"--scene {scene.scene_id} --candidate {number}"
+            )
+            speech = (scene.narration_text or "").strip()
+            cards.append(
+                "\n".join(
+                    (
+                        '<figure class="card">',
+                        (
+                            '<video controls muted loop preload="metadata" '
+                            f'src="candidates/{html.escape(name)}"></video>'
+                        ),
+                        "<figcaption>",
+                        (
+                            '<div class="meta">'
+                            f"#&nbsp;{scene.scene_id:02d} &middot; candidate {number}"
+                            f"{seed_html}"
+                            "</div>"
+                        ),
+                        (
+                            f'<p class="speech">&ldquo;{html.escape(speech)}&rdquo;</p>'
+                            if speech
+                            else ""
+                        ),
+                        f'<code class="pick">{html.escape(pick_cmd)}</code>',
+                        "</figcaption>",
+                        "</figure>",
+                    )
+                )
+            )
+
+    page = f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Candidates review — {html.escape(manifest.title)}</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  * {{ box-sizing: border-box; }}
+  body {{ margin: 0; background: #0d0d10; color: #e8e6e1;
+         font-family: system-ui, -apple-system, sans-serif; }}
+  header {{ padding: 20px 24px 6px; }}
+  h1 {{ margin: 0 0 4px; font-size: 20px; }}
+  header p {{ margin: 0; color: #9a968e; font-size: 13px; }}
+  .grid {{ display: grid; gap: 16px; padding: 16px 24px 32px;
+           grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); }}
+  .card {{ margin: 0; background: #17171c; border: 1px solid #2a2a32;
+           border-radius: 10px; overflow: hidden;
+           display: flex; flex-direction: column; }}
+  .card video {{ width: 100%; display: block; background: #000;
+                 aspect-ratio: {ratio}; object-fit: contain; }}
+  figcaption {{ padding: 10px 12px 12px; display: flex; flex-direction: column;
+                gap: 6px; }}
+  .meta {{ font-family: ui-monospace, monospace; font-size: 12px; color: #8fd4a0; }}
+  .speech {{ margin: 0; font-style: italic; color: #d8cfa8; font-size: 13px; }}
+  .pick {{ display: block; font-family: ui-monospace, monospace; font-size: 11.5px;
+           color: #7fb2e5; background: #101014; border: 1px solid #2a2a32;
+           border-radius: 6px; padding: 6px 8px; word-break: break-all; }}
+  .empty {{ padding: 48px 24px; text-align: center; color: #6c6860; }}
+</style>
+</head>
+<body>
+<header>
+  <h1>Candidates review — {html.escape(manifest.title)}</h1>
+  <p>{total} candidate(s) &middot; Best-of-N comparison
+     &middot; promote the winner with the pick command on each card</p>
+</header>
+<main class="grid">
+{chr(10).join(cards) if cards else '<p class="empty">no candidates on disk</p>'}
+</main>
+</body>
+</html>
+"""
+    review_path = clips_dir / "review_candidates.html"
+    review_path.write_text(page, encoding="utf-8")
+    return review_path
+
+
+def pick_clip_candidate(project_dir: Path, scene_id: int, candidate: int) -> Path:
+    """Promote one Best-of-N candidate to the scene's active clip.
+
+    Copies ``candidates/scene_XX_cand_0Y.mp4`` over ``02_clips/scene_XX.mp4``,
+    restores the candidate's seed on the scene (from
+    ``candidates/scene_XX_meta.json``), re-extracts the H3 native foley for
+    ``dialogue_engine="h3_native"`` projects, clears ``upscaled_clip_path``
+    (the upscale was computed for the OLD clip — the new winner must be
+    upscaled again) and marks the scene rendered. Returns the promoted path.
+    """
+    manifest = load_manifest(project_dir)
+    scene = next((s for s in manifest.scenes if s.scene_id == scene_id), None)
+    if scene is None:
+        raise ValueError(f"scene {scene_id} does not exist in this manifest")
+    if candidate < 1:
+        raise ValueError(f"candidate must be >= 1 (got {candidate})")
+    cand_dir = project_dir / "02_clips" / "candidates"
+    meta_path = cand_dir / f"scene_{scene_id:02d}_meta.json"
+    if not meta_path.is_file():
+        raise FileNotFoundError(
+            f"scene {scene_id} has no candidates on disk — run "
+            "studio render --candidates N first"
+        )
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise ValueError(f"corrupt candidate meta {meta_path}: {exc}") from exc
+    entries = meta.get("candidates") or []
+    entry = next((e for e in entries if e.get("candidate") == candidate), None)
+    if entry is None:
+        available = sorted(
+            e.get("candidate") for e in entries if e.get("candidate") is not None
+        )
+        raise ValueError(
+            f"scene {scene_id} has no candidate {candidate} (available: {available})"
+        )
+    src = project_dir / str(entry.get("file", ""))
+    if not src.is_file():
+        raise FileNotFoundError(f"candidate file missing on disk: {src}")
+    dest = project_dir / "02_clips" / scene_asset_filename(scene_id, "mp4")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dest)
+    seed = entry.get("seed")
+    if seed is not None:
+        scene.seed = int(seed)
+    if manifest.dialogue_engine == "h3_native":
+        _extract_clip_foley(project_dir, scene, dest)
+    scene.upscaled_clip_path = None
+    scene.clip_status = "rendered"
+    scene.clip_path = f"02_clips/{dest.name}"
+    persist_manifest(project_dir, manifest)
+    return dest
 
 
 # ---------------------------------------------------------------------------
@@ -5090,12 +5683,31 @@ def _ref2va_scene_refs(
     fallback via :func:`_find_character_image`): a single missing one
     returns None and the scene falls back to the keyframe routes instead of
     half-casting.
+
+    Per-scene ``clip_route`` overrides the routing: ``"fl2va"`` and
+    ``chain_last_frame`` scenes NEVER ride Ref2VA (the chained route needs
+    the previous clip's real end-state as its FL2VA start keyframe; the
+    explicit FL2VA route always keeps its keyframe), while
+    ``clip_route="ref2va"`` forces the direct portrait route with the bar
+    at >= 1 reference and WITHOUT the auto/tts body-sheet gate (the
+    director's explicit override supersedes it) on any backend except
+    ``"wan"``.
     """
-    if video_backend not in ("auto", "minimax_h3_ref2va"):
+    # Chained hybrid + explicit route overrides: a scene that chains from
+    # the previous clip's last frame (chain_last_frame) or explicitly pins
+    # the FL2VA keyframe route (clip_route="fl2va") NEVER rides Ref2VA.
+    if scene.chain_last_frame or scene.clip_route == "fl2va":
+        return None
+    explicit_ref2va = scene.clip_route == "ref2va"
+    if video_backend == "wan":
+        return None
+    if not explicit_ref2va and video_backend not in ("auto", "minimax_h3_ref2va"):
         return None
     refs = list(scene.character_refs)
     h3_native_auto = video_backend == "auto" and dialogue_engine == "h3_native"
-    minimum = 1 if (video_backend == "minimax_h3_ref2va" or h3_native_auto) else 2
+    minimum = 1 if (
+        explicit_ref2va or video_backend == "minimax_h3_ref2va" or h3_native_auto
+    ) else 2
     if len(refs) < minimum:
         return None
     if len(refs) > REF2VA_MAX_REFS:
@@ -5103,10 +5715,13 @@ def _ref2va_scene_refs(
     # Auto routing gate (tts): Ref2VA copies wardrobe/materials/silhouette
     # from the headless body sheet; without one, tts auto must NOT bypass
     # the keyframe route. h3_native auto already lowered the bar to
-    # portraits alone above, so it skips this gate.
+    # portraits alone above, so it skips this gate — as does an explicit
+    # clip_route="ref2va" (the director's override supersedes the body-sheet
+    # requirement).
     if (
         video_backend == "auto"
         and not h3_native_auto
+        and not explicit_ref2va
         and _ref2va_body_sheet(project_dir, refs) is None
     ):
         return None
@@ -5406,6 +6021,7 @@ def render_clips(
     upscale: bool | None = None,
     use_vace: bool = False,
     video_backend: str = "auto",
+    candidates: int = 1,
 ) -> list[SceneRenderResult]:
     """Render Wan 2.2 I2V clips for scenes that already have a keyframe.
 
@@ -5448,6 +6064,15 @@ def render_clips(
     (with ``wan22_flf2v_api.json`` installed) animates from the start keyframe
     to the end keyframe through ``WanFirstLastFrameToVideo`` instead of drifting
     freely; this route only applies when the VACE route is not active.
+
+    Best-of-N (``candidates``): ``1`` (default) is the historical single-take
+    behavior. ``>1`` renders that many INDEPENDENT takes (fresh seeds) for the
+    HOOK (first) and CLIMAX (last) scenes — or every scene when the manifest
+    has <= 4 scenes, or exactly scene ``N`` when ``scene=N`` is given —
+    parking them in ``02_clips/candidates/`` with a per-scene seed manifest
+    (``scene_XX_meta.json``) and promoting candidate 1 as the active clip;
+    ``02_clips/review_candidates.html`` is written at the end so the operator
+    can swap the winner with ``studio pick``.
     """
     settings = settings or get_settings()
     if video_backend not in ("auto", "wan", "minimax_h3", "minimax_h3_ref2va"):
@@ -5455,6 +6080,10 @@ def render_clips(
             f"unknown video_backend {video_backend!r}: "
             "expected 'auto', 'wan', 'minimax_h3' or 'minimax_h3_ref2va'"
         )
+    if candidates < 1:
+        raise ValueError(f"candidates must be >= 1 (got {candidates})")
+    if candidates > 5:
+        raise ValueError(f"candidates must be <= 5 (got {candidates})")
     # Backend resolution: "auto" prefers MiniMax H3 when its workflow JSON is
     # installed; an explicit "minimax_h3" without the JSON warns and degrades
     # to Wan instead of failing the whole render. The Bloque 7 VACE route is
@@ -5490,6 +6119,20 @@ def render_clips(
             manifest, status_field="clip_status", scene=scene, force=force
         )
     }
+    # Best-of-N targets: an explicit --scene takes exactly that scene; small
+    # reels (<= 4 scenes) get every scene; larger ones only the HOOK (first)
+    # and CLIMAX (last) — the middles keep the single-take route below.
+    candidate_ids: set[int] = set()
+    if candidates > 1:
+        if scene is not None:
+            candidate_ids = {scene}
+        elif len(manifest.scenes) <= 4:
+            candidate_ids = {s.scene_id for s in manifest.scenes}
+        elif manifest.scenes:
+            candidate_ids = {
+                manifest.scenes[0].scene_id,
+                manifest.scenes[-1].scene_id,
+            }
     clip_width, clip_height = _resolve_clip_size(manifest, width, height, hq)
     # H3 has its own size contract: native ~0.41 MP defaults (480x864 / 864x480),
     # any explicit value normalized to a multiple of 32.
@@ -5507,6 +6150,226 @@ def render_clips(
     owns_client = client is None
     client = client or default_client()
     results: list[SceneRenderResult] = []
+
+    def _render_one_take(target: Scene) -> SceneRenderResult:
+        """Render exactly ONE take of ``target`` through the winning route.
+
+        Every terminal path appends its :class:`SceneRenderResult` to the
+        local ``_sink`` and breaks out; the closure returns that single
+        result. The dispatch below is the historical inline loop body
+        verbatim, so the single-take behavior is unchanged and Best-of-N
+        can re-run this closure per take with a fresh seed.
+        """
+        _sink: list[SceneRenderResult] = []
+        keyframe = _resolve_keyframe(project_dir, target)
+        segment = _resolve_source_segment(project_dir, target) if route_vace else None
+        if segment is not None and keyframe is not None:
+            try:
+                path, seed = _render_one_vace_clip(
+                    project_dir,
+                    target,
+                    segment,
+                    keyframe,
+                    settings,
+                    client,
+                    vace_width,
+                    vace_height,
+                    hq,
+                )
+            except _RENDER_ERRORS as exc:
+                _sink.append(
+                    SceneRenderResult(target.scene_id, "failed", detail=str(exc))
+                )
+                return _sink[-1]
+            target.clip_status = "rendered"
+            target.clip_path = f"02_clips/{path.name}"
+            persist_manifest(project_dir, manifest)
+            _sink.append(
+                SceneRenderResult(
+                    target.scene_id, "rendered", path=path, detail=f"seed {seed} (vace)"
+                )
+            )
+            return _sink[-1]
+        if route_ref2va:
+            # MiniMax H3 Ref2VA: scenes whose character portraits are ALL
+            # on disk animate the cast DIRECTLY (1-3 <Picture N> slots) —
+            # no keyframe required and no Qwen Edit face-fusion for
+            # multi-character combat. Scenes without complete portraits
+            # fall through to the keyframe routes below.
+            ref_paths = _ref2va_scene_refs(
+                project_dir,
+                target,
+                video_backend=video_backend,
+                dialogue_engine=manifest.dialogue_engine,
+            )
+            if ref_paths is not None:
+                try:
+                    path, seed = _render_one_clip_h3_ref2va(
+                        project_dir,
+                        target,
+                        list(target.character_refs),
+                        ref_paths,
+                        manifest.character_profiles or {},
+                        settings,
+                        client,
+                        h3_width,
+                        h3_height,
+                        landscape=manifest.aspect_ratio == "16:9",
+                        hq=hq,
+                        upscale=upscale,
+                        manifest=manifest,
+                        dialogue_engine=manifest.dialogue_engine,
+                        language=manifest.language,
+                    )
+                except _RENDER_ERRORS as exc:
+                    _sink.append(
+                        SceneRenderResult(target.scene_id, "failed", detail=str(exc))
+                    )
+                    return _sink[-1]
+                _extract_clip_foley(project_dir, target, path)
+                target.clip_status = "rendered"
+                target.clip_path = f"02_clips/{path.name}"
+                persist_manifest(project_dir, manifest)
+                _sink.append(
+                    SceneRenderResult(
+                        target.scene_id,
+                        "rendered",
+                        path=path,
+                        detail=f"seed {seed} (minimax h3 ref2va)",
+                    )
+                )
+                return _sink[-1]
+        chained_route = False
+        if (
+            route_h3
+            and not manifest.v2v_mode
+            and target.chain_last_frame
+            and _chain_reference_valid(manifest, target)
+        ):
+            # Chained hybrid route: the previous clip's LAST frame is this
+            # scene's FL2VA start keyframe — the chain continues from the
+            # real animated end-state (pose/lighting the previous clip
+            # actually landed on) instead of a fresh Qwen Edit keyframe.
+            # Fail-soft: no readable previous clip falls back to the
+            # scene keyframe (warning) or skips when there is none.
+            chained_keyframe = _resolve_chained_keyframe(
+                project_dir, manifest, target
+            )
+            if chained_keyframe is not None:
+                keyframe = chained_keyframe
+                target.image_path = f"01_images/{chained_keyframe.name}"
+                chained_route = True
+            elif keyframe is None:
+                _sink.append(
+                    SceneRenderResult(
+                        target.scene_id,
+                        "skipped",
+                        detail="missing previous clip for chain_last_frame",
+                    )
+                )
+                return _sink[-1]
+            else:
+                warnings.warn(
+                    f"scene {target.scene_id}: chain_last_frame could not "
+                    "read the previous clip's last frame — falling back to "
+                    "the scene keyframe"
+                )
+        if keyframe is None:
+            _sink.append(
+                SceneRenderResult(
+                    target.scene_id,
+                    "skipped",
+                    detail="no keyframe on disk — render images first",
+                )
+            )
+            return _sink[-1]
+        if route_h3:
+            # MiniMax H3 FL2VA: the keyframe (plus any on-disk end frame as
+            # last_frame — Auto-FLF2V) drives the two-pass cascade; the mp4
+            # carries the NATIVE stereo audio track that becomes the scene's
+            # foley bed (MMAudio is not needed for H3 clips).
+            end_image = _resolve_end_image(project_dir, target)
+            try:
+                path, seed = _render_one_clip_h3(
+                    project_dir,
+                    target,
+                    keyframe,
+                    end_image,
+                    settings,
+                    client,
+                    h3_width,
+                    h3_height,
+                    hq,
+                    dialogue_engine=manifest.dialogue_engine,
+                    language=manifest.language,
+                    upscale=upscale,
+                )
+            except _RENDER_ERRORS as exc:
+                _sink.append(
+                    SceneRenderResult(target.scene_id, "failed", detail=str(exc))
+                )
+                return _sink[-1]
+            _extract_clip_foley(project_dir, target, path)
+            target.clip_status = "rendered"
+            target.clip_path = f"02_clips/{path.name}"
+            persist_manifest(project_dir, manifest)
+            _sink.append(
+                SceneRenderResult(
+                    target.scene_id,
+                    "rendered",
+                    path=path,
+                    detail=(
+                        f"seed {seed} (minimax h3 fl2va chained)"
+                        if chained_route
+                        else f"seed {seed} (minimax h3)"
+                    ),
+                )
+            )
+            return _sink[-1]
+        # First-Last-Frame route: an end keyframe on disk (and the FLF2V
+        # workflow installed) interpolates start -> end; otherwise plain
+        # Wan 2.2 I2V drifts freely from the start keyframe.
+        end_image = _resolve_end_image(project_dir, target) if route_flf2v else None
+        route_detail = ""
+        try:
+            if end_image is not None:
+                path, seed = _render_one_clip_flf2v(
+                    project_dir,
+                    target,
+                    keyframe,
+                    end_image,
+                    settings,
+                    client,
+                    clip_width,
+                    clip_height,
+                    hq,
+                )
+                route_detail = " (flf2v)"
+            else:
+                path, seed = _render_one_clip(
+                    project_dir,
+                    target,
+                    keyframe,
+                    settings,
+                    client,
+                    clip_width,
+                    clip_height,
+                    hq,
+                )
+        except _RENDER_ERRORS as exc:
+            _sink.append(SceneRenderResult(target.scene_id, "failed", detail=str(exc)))
+            return _sink[-1]
+        target.clip_status = "rendered"
+        target.clip_path = f"02_clips/{path.name}"
+        persist_manifest(project_dir, manifest)
+        _sink.append(
+            SceneRenderResult(
+                target.scene_id, "rendered", path=path, detail=f"seed {seed}{route_detail}"
+            )
+        )
+        return _sink[-1]
+
+    generated_any = False
     try:
         for target in manifest.scenes:
             if scene is not None and target.scene_id != scene:
@@ -5518,173 +6381,67 @@ def render_clips(
                     )
                 )
                 continue
-            keyframe = _resolve_keyframe(project_dir, target)
-            segment = _resolve_source_segment(project_dir, target) if route_vace else None
-            if segment is not None and keyframe is not None:
-                try:
-                    path, seed = _render_one_vace_clip(
-                        project_dir,
-                        target,
-                        segment,
-                        keyframe,
-                        settings,
-                        client,
-                        vace_width,
-                        vace_height,
-                        hq,
-                    )
-                except _RENDER_ERRORS as exc:
-                    results.append(
-                        SceneRenderResult(target.scene_id, "failed", detail=str(exc))
-                    )
-                    continue
-                target.clip_status = "rendered"
-                target.clip_path = f"02_clips/{path.name}"
-                persist_manifest(project_dir, manifest)
-                results.append(
-                    SceneRenderResult(
-                        target.scene_id, "rendered", path=path, detail=f"seed {seed} (vace)"
-                    )
-                )
+            takes = candidates if target.scene_id in candidate_ids else 1
+            if takes <= 1:
+                results.append(_render_one_take(target))
                 continue
-            if route_ref2va:
-                # MiniMax H3 Ref2VA: scenes whose character portraits are ALL
-                # on disk animate the cast DIRECTLY (1-3 <Picture N> slots) —
-                # no keyframe required and no Qwen Edit face-fusion for
-                # multi-character combat. Scenes without complete portraits
-                # fall through to the keyframe routes below.
-                ref_paths = _ref2va_scene_refs(
-                    project_dir,
-                    target,
-                    video_backend=video_backend,
-                    dialogue_engine=manifest.dialogue_engine,
+            cand_dir = project_dir / "02_clips" / "candidates"
+            cand_dir.mkdir(parents=True, exist_ok=True)
+            entries: list[dict[str, Any]] = []
+            last_detail = ""
+            for take in range(1, takes + 1):
+                target.seed = _new_seed()  # fresh independent seed per take
+                res = _render_one_take(target)
+                if res.status != "rendered" or res.path is None:
+                    results.append(res)  # skip/failed surfaces as-is
+                    break
+                last_detail = res.detail or ""
+                src = project_dir / target.clip_path
+                cand_name = f"scene_{target.scene_id:02d}_cand_{take:02d}.mp4"
+                shutil.move(src, cand_dir / cand_name)
+                entries.append(
+                    {
+                        "candidate": take,
+                        "seed": target.seed,
+                        "file": f"02_clips/candidates/{cand_name}",
+                    }
                 )
-                if ref_paths is not None:
-                    try:
-                        path, seed = _render_one_clip_h3_ref2va(
-                            project_dir,
-                            target,
-                            list(target.character_refs),
-                            ref_paths,
-                            manifest.character_profiles or {},
-                            settings,
-                            client,
-                            h3_width,
-                            h3_height,
-                            landscape=manifest.aspect_ratio == "16:9",
-                            hq=hq,
-                            upscale=upscale,
-                            manifest=manifest,
-                            dialogue_engine=manifest.dialogue_engine,
-                            language=manifest.language,
-                        )
-                    except _RENDER_ERRORS as exc:
-                        results.append(
-                            SceneRenderResult(target.scene_id, "failed", detail=str(exc))
-                        )
-                        continue
-                    _extract_clip_foley(project_dir, target, path)
-                    target.clip_status = "rendered"
-                    target.clip_path = f"02_clips/{path.name}"
-                    persist_manifest(project_dir, manifest)
-                    results.append(
-                        SceneRenderResult(
-                            target.scene_id,
-                            "rendered",
-                            path=path,
-                            detail=f"seed {seed} (minimax h3 ref2va)",
-                        )
-                    )
-                    continue
-            if keyframe is None:
-                results.append(
-                    SceneRenderResult(
-                        target.scene_id,
-                        "skipped",
-                        detail="no keyframe on disk — render images first",
-                    )
+            if entries:
+                first = entries[0]
+                promoted = (
+                    project_dir
+                    / "02_clips"
+                    / scene_asset_filename(target.scene_id, "mp4")
                 )
-                continue
-            if route_h3:
-                # MiniMax H3 FL2VA: the keyframe (plus any on-disk end frame as
-                # last_frame — Auto-FLF2V) drives the two-pass cascade; the mp4
-                # carries the NATIVE stereo audio track that becomes the scene's
-                # foley bed (MMAudio is not needed for H3 clips).
-                end_image = _resolve_end_image(project_dir, target)
-                try:
-                    path, seed = _render_one_clip_h3(
-                        project_dir,
-                        target,
-                        keyframe,
-                        end_image,
-                        settings,
-                        client,
-                        h3_width,
-                        h3_height,
-                        hq,
-                        dialogue_engine=manifest.dialogue_engine,
-                        language=manifest.language,
-                        upscale=upscale,
-                    )
-                except _RENDER_ERRORS as exc:
-                    results.append(
-                        SceneRenderResult(target.scene_id, "failed", detail=str(exc))
-                    )
-                    continue
-                _extract_clip_foley(project_dir, target, path)
+                shutil.copy2(cand_dir / Path(first["file"]).name, promoted)
+                target.seed = first["seed"]
                 target.clip_status = "rendered"
-                target.clip_path = f"02_clips/{path.name}"
+                target.clip_path = f"02_clips/{promoted.name}"
+                if "minimax h3" in last_detail:
+                    _extract_clip_foley(project_dir, target, promoted)
+                meta_path = cand_dir / f"scene_{target.scene_id:02d}_meta.json"
+                meta_path.write_text(
+                    json.dumps(
+                        {"scene_id": target.scene_id, "candidates": entries}, indent=2
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
                 persist_manifest(project_dir, manifest)
                 results.append(
                     SceneRenderResult(
                         target.scene_id,
                         "rendered",
-                        path=path,
-                        detail=f"seed {seed} (minimax h3)",
+                        path=promoted,
+                        detail=(
+                            f"seed {first['seed']} (best-of-{takes}, "
+                            f"candidate 1 auto-promoted, {len(entries)} parked in candidates/)"
+                        ),
                     )
                 )
-                continue
-            # First-Last-Frame route: an end keyframe on disk (and the FLF2V
-            # workflow installed) interpolates start -> end; otherwise plain
-            # Wan 2.2 I2V drifts freely from the start keyframe.
-            end_image = _resolve_end_image(project_dir, target) if route_flf2v else None
-            route_detail = ""
-            try:
-                if end_image is not None:
-                    path, seed = _render_one_clip_flf2v(
-                        project_dir,
-                        target,
-                        keyframe,
-                        end_image,
-                        settings,
-                        client,
-                        clip_width,
-                        clip_height,
-                        hq,
-                    )
-                    route_detail = " (flf2v)"
-                else:
-                    path, seed = _render_one_clip(
-                        project_dir,
-                        target,
-                        keyframe,
-                        settings,
-                        client,
-                        clip_width,
-                        clip_height,
-                        hq,
-                    )
-            except _RENDER_ERRORS as exc:
-                results.append(SceneRenderResult(target.scene_id, "failed", detail=str(exc)))
-                continue
-            target.clip_status = "rendered"
-            target.clip_path = f"02_clips/{path.name}"
-            persist_manifest(project_dir, manifest)
-            results.append(
-                SceneRenderResult(
-                    target.scene_id, "rendered", path=path, detail=f"seed {seed}{route_detail}"
-                )
-            )
+                generated_any = True
+        if generated_any:
+            write_candidates_review(project_dir, manifest)
     finally:
         if owns_client:
             client.close()
@@ -6047,6 +6804,50 @@ def _measure_media_duration(path: Path, fallback: float) -> float:
     return duration if duration > 0 else fallback
 
 
+def _measure_fps(path: Path, fallback: float = 24.0) -> float:
+    """ffprobe-measured average frame rate of ``path``, or ``fallback``.
+
+    The neural upscale stamps the OUTPUT cadence through ``CreateVideo``/
+    ``VHS_VideoCombine``: re-stamping a 16 fps VACE segment at 24 fps would
+    stretch it 1.5x, so the source clip's own average frame rate is carried
+    through. Any probe failure falls back to 24 fps (the pipeline's default
+    cadence).
+    """
+    try:
+        result = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=avg_frame_rate",
+                "-of",
+                "json",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        )
+        raw = str(json.loads(result.stdout)["streams"][0]["avg_frame_rate"])
+        num, _, den = raw.partition("/")
+        fps = float(num) / float(den or 1)
+    except (
+        OSError,
+        subprocess.SubprocessError,
+        ValueError,
+        KeyError,
+        TypeError,
+        IndexError,
+        ZeroDivisionError,
+    ):
+        return fallback
+    return fps if fps > 0 else fallback
+
+
 def _render_one_foley(
     project_dir: Path,
     scene: Scene,
@@ -6174,6 +6975,129 @@ def render_foley(
             results.append(
                 SceneRenderResult(
                     target.scene_id, "rendered", path=path, detail="MMAudio foley"
+                )
+            )
+    finally:
+        if owns_client:
+            client.close()
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Neural clip upscale: optional RealESRGAN x2 pass over rendered clips
+# ---------------------------------------------------------------------------
+
+
+def _resolve_upscaled_clip(project_dir: Path, scene: Scene) -> Path | None:
+    """The scene's upscaled clip on disk, or None when unset/missing."""
+    if not scene.upscaled_clip_path:
+        return None
+    candidate = Path(scene.upscaled_clip_path)
+    if not candidate.is_absolute():
+        candidate = project_dir / candidate
+    return candidate if candidate.is_file() else None
+
+
+def _render_one_upscaled_clip(
+    project_dir: Path,
+    scene: Scene,
+    clip: Path,
+    settings: Settings,
+    client: httpx.Client,
+) -> Path:
+    """Upscale ONE rendered clip through the RealESRGAN workflow.
+
+    The source clip is uploaded through ``/upload/image`` and wired into the
+    workflow's video loader (structural discovery — VHS or core); the result
+    lands in ``02_clips/scene_XX_hq.mp4``. The source's own average frame
+    rate is carried through so the upscaled clip keeps the exact cadence of
+    its source (16 fps VACE segments included).
+    """
+    base_url = settings.comfyui_url
+    uploaded = upload_image(client, base_url, clip)
+    workflow = patch_video_upscale_workflow(
+        load_workflow(VIDEO_UPSCALE_WORKFLOW),
+        video=uploaded,
+        target_fps=_measure_fps(clip),
+    )
+    client_id = uuid.uuid4().hex
+    prompt_id = queue_prompt(client, base_url, workflow, client_id)
+    entry = wait_for_completion(client, base_url, prompt_id, client_id=client_id)
+    items = extract_output_items(entry)
+    if not items:
+        raise RuntimeError("ComfyUI returned no output for the video upscale prompt")
+    dest = project_dir / "02_clips" / f"scene_{scene.scene_id:02d}_hq.mp4"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    return download_view(client, base_url, items[0], dest)
+
+
+def upscale_clips(
+    project_dir: Path,
+    manifest: ProjectManifest,
+    *,
+    settings: Settings | None = None,
+    client: httpx.Client | None = None,
+    scene: int | None = None,
+    force: bool = False,
+) -> list[SceneRenderResult]:
+    """Neural RealESRGAN x2 upscale for scenes that already have a clip.
+
+    Returns an empty list when the ``video_upscale_api.json`` workflow is not
+    installed — the stage is a pure quality upgrade and NEVER blocks the
+    pipeline (the assembly just rides the native-resolution clips). Selection
+    is disk-driven: scenes whose ``clip_path`` is on disk AND whose
+    ``upscaled_clip_path`` is NOT on disk are upscaled; ``force`` re-upscales
+    every scene with a clip on disk; ``scene=N`` restricts processing to
+    exactly that scene. The result lands in ``02_clips/scene_XX_hq.mp4``,
+    ``upscaled_clip_path`` is stamped and ``manifest.json`` persisted after
+    each scene. The assembly (:func:`studio.assemble.plan_scenes`) prefers
+    the upscaled clip over the native one whenever the file exists.
+    """
+    if video_upscale_workflow_path() is None:
+        return []
+    settings = settings or get_settings()
+    if scene is not None:
+        known = {s.scene_id for s in manifest.scenes}
+        if scene not in known:
+            raise ValueError(f"scene {scene} does not exist in this manifest")
+    owns_client = client is None
+    client = client or default_client()
+    results: list[SceneRenderResult] = []
+    try:
+        for target in manifest.scenes:
+            if scene is not None and target.scene_id != scene:
+                continue
+            clip = _resolve_clip(project_dir, target)
+            if clip is None:
+                results.append(
+                    SceneRenderResult(
+                        target.scene_id,
+                        "skipped",
+                        detail="no clip on disk — render clips first",
+                    )
+                )
+                continue
+            if not force and _resolve_upscaled_clip(project_dir, target) is not None:
+                results.append(
+                    SceneRenderResult(
+                        target.scene_id, "skipped", detail="clip already upscaled"
+                    )
+                )
+                continue
+            try:
+                path = _render_one_upscaled_clip(
+                    project_dir, target, clip, settings, client
+                )
+            except _RENDER_ERRORS as exc:
+                results.append(
+                    SceneRenderResult(target.scene_id, "failed", detail=str(exc))
+                )
+                continue
+            target.upscaled_clip_path = f"02_clips/{path.name}"
+            persist_manifest(project_dir, manifest)
+            results.append(
+                SceneRenderResult(
+                    target.scene_id, "rendered", path=path, detail="RealESRGAN x2 upscale"
                 )
             )
     finally:

@@ -355,7 +355,10 @@ def render_final(
         end = start + item.eff_dur
         if item.music_volume is not None:
             scene_music_windows.append((start, end, item.music_volume))
-        offset = end + item.black_lead_sec
+        # Advance to the END OF CONTENT: each scene's black lead is added by
+        # its own `start` line above — advancing past it here too would
+        # double-shift every later music window.
+        offset = end
     inputs, graph, video_out = _build_graph(
         plan,
         total,
@@ -398,7 +401,19 @@ def plan_scenes(manifest: ProjectManifest, project_dir: Path) -> list[_ScenePlan
     """
     plan: list[_ScenePlan] = []
     for scene in manifest.scenes:
-        clip = project_dir / scene.clip_path
+        # Neural upscale preference: the upscale stage (``studio upscale`` /
+        # ``build --upscale-clips``) writes ``02_clips/scene_XX_hq.mp4`` and
+        # stamps ``upscaled_clip_path``; when that file exists on disk it WINS
+        # over the native-resolution clip. The upscale workflow carries the
+        # source audio track through (GetVideoComponents -> CreateVideo audio),
+        # so h3_native projects keep their native A/V on the upscaled clip too.
+        clip = None
+        if scene.upscaled_clip_path:
+            upscaled = project_dir / scene.upscaled_clip_path
+            if upscaled.is_file():
+                clip = upscaled
+        if clip is None:
+            clip = project_dir / scene.clip_path
         if not clip.is_file():
             msg = f"missing clip for scene {scene.scene_id}: {clip} (run studio render --stage clips)"
             raise RuntimeError(msg)
@@ -669,12 +684,18 @@ def _impact_video_fx(item: _ScenePlan, *, target_w: int, target_h: int) -> list[
     """Flash + micro-shake vchain elements for one scene's impact timestamps.
 
     ``impact_timestamps_sec`` are CONTENT-relative seconds (the FX ride before
-    ``tpad``, so the black lead is excluded). Every timestamp fires an 85 ms
-    brightness flash and a 220 ms micro-shake cropped back to the scene's
-    target geometry. An EMPTY timestamp list returns no filters at all —
-    zero overhead, the historical path.
+    ``tpad``, so the black lead is excluded); timestamps outside
+    ``[0, eff_dur)`` — dead head/tail frames the assembly trims already drop —
+    never fire FX. Every surviving timestamp fires an 85 ms brightness flash
+    and a 220 ms micro-shake cropped back to the scene's target geometry. An
+    EMPTY timestamp list returns no filters at all — zero overhead, the
+    historical path.
     """
-    stamps = [max(0.0, float(t)) for t in item.impact_timestamps_sec]
+    stamps = [
+        float(t)
+        for t in item.impact_timestamps_sec
+        if 0.0 <= float(t) < item.eff_dur
+    ]
     if not stamps:
         return []
     if len(stamps) == 1:
@@ -686,17 +707,36 @@ def _impact_video_fx(item: _ScenePlan, *, target_w: int, target_h: int) -> list[
         terms = "+".join(
             f"between(t,{t:.3f},{t + _IMPACT_FLASH_SEC:.3f})" for t in stamps
         )
-        flash_enable = f"enable='({terms})>0'"
+        # gt(), never a bare ">0" suffix: ffmpeg's enable-expression parser
+        # rejects a trailing comparison after a parenthesized sum ("Invalid
+        # chars '>0'"), and gt() is the exact gate the shake already uses.
+        flash_enable = f"enable='gt({terms},0)'"
     shake_terms = "+".join(
         f"between(t,{t:.3f},{t + _IMPACT_SHAKE_SEC:.3f})" for t in stamps
     )
-    offset = f"sin(t*{_IMPACT_SHAKE_FREQ})*{_IMPACT_SHAKE_AMPLITUDE}*({shake_terms})"
+    # X shakes at 75 Hz, Y at a detuned 97 Hz (no diagonal Lissajous slide),
+    # both gated by the active windows so the crop stays pixel-exact outside
+    # them. The offsets ride QUOTED — between() commas would otherwise split
+    # the filtergraph chain.
+    active = f"gt({shake_terms},0)"
+    offset_x = f"sin(t*{_IMPACT_SHAKE_FREQ})*{_IMPACT_SHAKE_AMPLITUDE}*{active}"
+    offset_y = f"cos(t*97)*{_IMPACT_SHAKE_AMPLITUDE}*{active}"
     return [
         f"{_IMPACT_FLASH_EQ}:{flash_enable}",
-        f"scale=iw*{_IMPACT_OVERSCAN}:ih*{_IMPACT_OVERSCAN}:flags=lanczos",
+        # 4% overscan ROUNDED DOWN to even dimensions (yuv420p chroma): the
+        # shaken crop always finds integer-even pixels to sample. setsar=1
+        # rides right after: scale compensates the overscan's off-ratio
+        # dimensions with a SAR tweak (1497:1496 at 1080x1920) that would
+        # desync the concat inputs — the real ffmpeg encode caught exactly
+        # that.
         (
-            f"crop={target_w}:{target_h}:(iw-ow)/2+{offset}:"
-            f"(ih-oh)/2+{offset}"
+            f"scale=trunc(iw*{_IMPACT_OVERSCAN}/2)*2:"
+            f"trunc(ih*{_IMPACT_OVERSCAN}/2)*2:flags=lanczos"
+        ),
+        "setsar=1",
+        (
+            f"crop={target_w}:{target_h}:'(iw-ow)/2+{offset_x}':"
+            f"'(ih-oh)/2+{offset_y}'"
         ),
     ]
 
@@ -836,14 +876,16 @@ def _build_graph(
                     f"increase:flags=lanczos"
                 ),
                 f"crop={inner_w}:{inner_h}",
+                "setsar=1",
+                f"fps={VIDEO_FPS}",
             ]
             # Impact FX ride INSIDE the inner frame (before the bar pad), so
-            # the micro-shake never moves the letterbox bars.
+            # the micro-shake never moves the letterbox bars. setsar + fps run
+            # FIRST (like the tiktok_frame and full-frame branches): the FX
+            # crop always sees a fixed, evenly sampled inner frame.
             vchain += _impact_video_fx(item, target_w=inner_w, target_h=inner_h)
             vchain += [
-                "setsar=1",
                 f"pad={width}:{height}:0:(oh-ih)/2:black",
-                f"fps={VIDEO_FPS}",
             ]
         else:
             vchain += [
@@ -1190,19 +1232,27 @@ def _append_foley_branch(
     return idx, "foleybed"
 
 
-def _music_bed_fades(total: float, black_windows: list[tuple[float, float]]) -> str:
+def _music_bed_fades(
+    total: float,
+    black_windows: list[tuple[float, float]],
+    *,
+    include_fade_in: bool = True,
+) -> str:
     """Unconditional bed fades + per-black-lead mute windows, comma-terminated.
 
     The 0.35 s fade-in and 1.2 s fade-out bookend the reel; ``volume=0``
     windows silence the bed over every cumulative black lead so the score
-    never breathes over pure black screen. The caller appends
-    ``volume={MUSIC_VOLUME}[msc]`` right after this string, keeping the gain
-    adjacent to the label (existing substring assertions depend on it).
+    never breathes over pure black screen. ``include_fade_in=False`` drops
+    the head fade — a DELAYED bed already faded itself in before ``adelay``,
+    and a second ``afade=t=in`` would re-darken it mid-reel. The caller
+    appends ``volume={MUSIC_VOLUME}[msc]`` right after this string, keeping
+    the gain adjacent to the label (existing substring assertions depend on
+    it).
     """
-    parts = [
-        "afade=t=in:st=0:d=0.35",
-        f"afade=t=out:st={max(0.0, total - 1.2):.3f}:d=1.2",
-    ]
+    parts: list[str] = []
+    if include_fade_in:
+        parts.append("afade=t=in:st=0:d=0.35")
+    parts.append(f"afade=t=out:st={max(0.0, total - 1.2):.3f}:d=1.2")
     parts += [
         f"volume=0:enable='between(t,{start:.3f},{end:.3f})'"
         for start, end in black_windows
@@ -1259,20 +1309,23 @@ def _append_music_branch(
         if music_start_sec > 0:
             # Delayed start: keep only the tail of the bed, fade it in at its
             # own start, then delay + pad it back to the full reel duration.
+            # The trailing atrim HARD-CAPS the stream: when music_start_sec
+            # reaches past the reel, the delayed stub would otherwise push
+            # [mixout] beyond the video.
             bed_dur = max(0.1, total - music_start_sec)
             delay_ms = max(0, round(music_start_sec * 1000))
             head = (
                 f"[{idx}:a]atrim=duration={bed_dur:.3f},asetpts=PTS-STARTPTS,"
                 f"afade=t=in:st=0:d=0.35,adelay={delay_ms}:all=1,"
-                f"apad=whole_dur={total:.3f}"
+                f"apad=whole_dur={total:.3f},"
+                f"atrim=duration={total:.3f}"
             )
         else:
             head = f"[{idx}:a]atrim=duration={total:.3f},asetpts=PTS-STARTPTS"
-        filters.append(
-            f"{head},{_music_bed_fades(total, windows)}"
-            f"{scene_windows}"
-            f"volume={gain}[msc]"
+        bed_fades = _music_bed_fades(
+            total, windows, include_fade_in=(music_start_sec <= 0)
         )
+        filters.append(f"{head},{bed_fades}{scene_windows}volume={gain}[msc]")
         return idx + 1
     # FFmpeg fallback bed: 55 Hz sub-bass drone + filtered rain noise (S7).
     bed_dur = max(0.1, total - music_start_sec) if music_start_sec > 0 else total
@@ -1295,11 +1348,14 @@ def _append_music_branch(
     idx += 1
     filters.append(f"[{rain}]highpass=f=400,lowpass=f=4000[noiser]")
     if music_start_sec > 0:
+        # Same hard cap as the real-bed path above; the head afade already
+        # faded the mix in, so the shared fades skip their own fade-in.
         filters.append(
             f"[{drone}][noiser]amix=inputs=2:duration=longest:normalize=0,"
             f"afade=t=in:st=0:d=0.35,adelay={delay_ms}:all=1,"
             f"apad=whole_dur={total:.3f},"
-            f"{_music_bed_fades(total, windows)}"
+            f"atrim=duration={total:.3f},"
+            f"{_music_bed_fades(total, windows, include_fade_in=False)}"
             f"{scene_windows}"
             f"volume={gain}[msc]"
         )

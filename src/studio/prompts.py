@@ -449,6 +449,40 @@ H3_MULTISHOT_RULES = """\
 - ONE MASTER `location_id` PER CONTINUOUS FIGHT: every block of the same fight
   shares the SAME `location_id`, so the environment plate (<Picture 3>) anchors
   the visual continuity of the whole exchange.
+
+# BLOCKBUSTER ANIME VFX & CAMERA PHYSICS (h3_native)
+- CONTROLLED ENERGY EYES: power-up and aura shots keep NATURAL HUMAN-SIZED
+  eyes — write "natural human-sized eyes with intense bioluminescent
+  electric-blue/crimson/emerald irises casting subtle light onto the eyelids
+  and cheekbones". Doll/Pixar oversized eyes are FORBIDDEN, and NEVER write
+  laser beams firing from the pupils (the i2v_eye_poison linter rejects them;
+  the light lives IN the iris and bounces onto the face, it never exits the
+  eye as a beam).
+- DIEGETIC COMBAT VOCALIZATIONS: pure-action combat shots are NOT silenced.
+  NEVER demand "mouth strictly closed" / "lips sealed" in a shot that carries
+  physical exertion (the "lips sealed" guidance above applies to SILENT shots
+  only). Write the physical vocalizations — grunts, growls, pants, roars,
+  battle cries — inside `detailed_description` AND `overall_soundscape`; H3
+  renders them natively. Reserve `<d>[Language] ...</d>` tags for 1-3 iconic
+  SHORT lines only, always inside a clean close-up shot of >= 3.5 s (the
+  dialogue-shot rule above still applies).
+- INTERACTIVE VFX LIGHTING IS MANDATORY: every energy blast, aura or impact
+  must LIGHT ITS ENVIRONMENT — e.g. "vivid purple rim light reflecting
+  across wet stone and cheekbones". Light that does not bounce onto skin,
+  wet ground or architecture reads as a cheap overlay, never as cinema.
+- KINETIC CAMERA PHYSICS: describe camera moves with real physics —
+  "high-speed whip-pan", "low-altitude FPV dive tracking", "micro-recoil
+  impact shake", "orbital snap-zoom", "speed-ramped approach into sudden
+  stop" — never static floating frames during combat.
+- MULTI-STATE CAST & EVOLVING PLATES: you may declare `character_states`
+  (alternate casting states derived from a cast portrait: battle damage,
+  armor variant, aged-up look) and `location_phases` (night / rain /
+  post-battle variants of a registered location). Reference their slugs from
+  `character_refs` and `location_id` exactly like base slugs — the state
+  inherits the base character's identity and only its `prompt` change applies.
+  For a no-cut continuation of a previous clip, set `clip_route: "fl2va"`
+  + `chain_last_frame: true` with `continue_from_scene` pointing at that
+  previous scene.
 """
 
 V2V_AURA_EYE_RULES = """\
@@ -558,6 +592,13 @@ DIRECTOR_SYSTEM_PROMPT = DIRECTOR_SYSTEM_PROMPT + CINEMATIC_CONTINUITY_RULES + "
   "locations": {
     "snake_case_location_id": "ENGLISH empty-environment description (setting, sky, lighting, ground, atmosphere) with ZERO people; 1-3 master locations the scenes anchor on via location_id"
   },
+  "character_states": {
+    "optional_multi_state_casting": "snake_case state slug -> {\"base\": \"slug of the cast character this state derives from\", \"prompt\": \"the ONLY visual change on top of the base portrait (battle damage, armor variant, aged-up look)\"}; scenes reference the state slug from character_refs exactly like a base character; omit entirely for single-portrait casts"
+  },
+  "location_phases": {
+    "optional_evolving_environments": "snake_case phase slug -> {\"base\": \"slug of the registered location this phase evolves\", \"prompt\": \"the ONLY atmospheric/state change (night, heavy rain, post-battle destruction)\"}; scenes ground shots on a phase through location_id pointing at the phase slug; omit for static plates"
+  },
+  "music_start_sec": "number: seconds of silence at the head of the reel before the music bed starts (reactive score); 0.0 keeps the historical bed-from-frame-zero behavior",
   "is_aigc": true,
   "scenes": [
     {
@@ -577,7 +618,13 @@ DIRECTOR_SYSTEM_PROMPT = DIRECTOR_SYSTEM_PROMPT + CINEMATIC_CONTINUITY_RULES + "
       "location_id": "optional continuity field: snake_case id of the master location this scene lives in (a key of the manifest 'locations' registry); omit for scenes with no fixed location",
       "screen_direction": "optional continuity field: the 180-degree axis this scene crosses (left_to_right|right_to_left|toward_camera|away_from_camera|top_down|static); keep consecutive shots of the same action on a coherent axis; omit when direction-free",
       "damage_state": "optional continuity field: PER-CHARACTER cumulative wardrobe/wound state at this point of the reel, as an object keyed by character slug (e.g. {\"gojo\": \"torn sleeve, blood streak on left cheek\", \"saitama\": \"pristine\"}); carried forward so damage never resets between cuts; {} when pristine",
-      "continue_from_scene": "optional continuity field: scene_id of the shot this scene directly continues (a BACKWARD reference, lower than this scene_id); the renderer chains that shot's last frame for exact lighting/wardrobe/damage continuity; omit for non-continuous cuts"
+      "continue_from_scene": "optional continuity field: scene_id of the shot this scene directly continues (a BACKWARD reference, lower than this scene_id); the renderer chains that shot's last frame for exact lighting/wardrobe/damage continuity; omit for non-continuous cuts",
+      "clip_route": "optional: 'auto' (default) lets the backend resolve Ref2VA vs FL2VA; 'ref2va' forces the direct portrait-animation route; 'fl2va' forces the keyframe route (the keyframe is ALWAYS rendered)",
+      "chain_last_frame": "optional: true chains this scene's start from the PREVIOUS clip's last frame (no-cut continuation); requires continue_from_scene pointing at that previous scene",
+      "trim_start_sec": "optional: seconds skipped from the head of this scene's clip (video AND audio) at assembly; 0.0 keeps the full clip",
+      "trim_end_sec": "optional: seconds cut from the tail of this scene's clip; 0.0 keeps the full clip",
+      "impact_timestamps_sec": "optional: seconds (relative to the scene's content start) where the assembly fires a brightness flash plus a micro-shake on impacts; empty list keeps the historical path",
+      "music_volume": "optional: per-scene music-bed gain override (0.0-2.0) for louder/softer acts; omit to keep the reel-wide bed gain"
     }
   ]
 }
@@ -589,6 +636,17 @@ DIRECTOR_SYSTEM_PROMPT = DIRECTOR_SYSTEM_PROMPT + CINEMATIC_CONTINUITY_RULES + "
   per-character "damage_state" object ({"character_slug": "state", ...}),
   and marks direct continuations with "continue_from_scene" (backward references only).
   All four are optional and default to empty/None, so omitting them keeps the historical
+  behavior.
+- MULTI-STATE CASTING, EVOLVING PLATES & REACTIVE SCORE (optional fields):
+  "character_states" and "location_phases" declare derived casting states and
+  atmospheric location variants (base slug + the ONLY change prompt); scenes
+  reference state slugs from "character_refs" and phase slugs from "location_id"
+  exactly like base slugs. "music_start_sec" delays the score behind a silent
+  head; per-scene "trim_start_sec"/"trim_end_sec" trim dead frames,
+  "impact_timestamps_sec" pin impact beats, "music_volume" ducks the bed per
+  act, "clip_route" forces the MiniMax H3 route, and "clip_route": "fl2va" +
+  "chain_last_frame": true continues a previous clip without a cut (needs
+  "continue_from_scene"). All optional; omitting them keeps the historical
   behavior.
 - end_image_prompt describes ONLY the new pose/action/energy state: never identity,
   wardrobe or environment (those stay pinned from the keyframe). A scene whose action

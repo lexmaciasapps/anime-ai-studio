@@ -150,6 +150,16 @@ class Scene(BaseModel):
     foley_status: AssetStatus = "pending"
     image_path: str | None = None
     clip_path: str | None = None
+    upscaled_clip_path: str | None = Field(
+        default=None,
+        description=(
+            "Project-relative path of the neural (RealESRGAN x2) upscaled clip "
+            "for this scene (e.g. '02_clips/scene_01_hq.mp4'); the assembly "
+            "prefers it over clip_path whenever the file exists on disk. None "
+            "until the upscale stage runs (studio upscale / build "
+            "--upscale-clips)."
+        ),
+    )
     audio_path: str | None = None
     foley_path: str | None = Field(
         default=None,
@@ -377,6 +387,29 @@ class Scene(BaseModel):
             "scenes without an override are untouched."
         ),
     )
+    clip_route: Literal["auto", "ref2va", "fl2va"] = Field(
+        default="auto",
+        description=(
+            "Per-scene MiniMax H3 route override: 'auto' lets the backend "
+            "resolve Ref2VA vs FL2VA automatically (historical routing); "
+            "'ref2va' forces the direct portrait-animation route (>= 1 cast "
+            "portrait, no keyframe, the body-sheet bar is dropped); 'fl2va' "
+            "forces the keyframe route — the keyframe is ALWAYS rendered, "
+            "even on h3_native auto. Old manifests load unchanged ('auto')."
+        ),
+    )
+    chain_last_frame: bool = Field(
+        default=False,
+        description=(
+            "Chained hybrid route: when True together with a backward "
+            "continue_from_scene, the scene skips its own keyframe — the "
+            "clip render extracts the PREVIOUS clip's last frame into "
+            "01_images/scene_<id>_chained.png and feeds it to MiniMax H3 "
+            "FL2VA as the start keyframe, so the chain continues from the "
+            "real animated end-state. False keeps the historical keyframe "
+            "route (old manifests load unchanged)."
+        ),
+    )
 
     @field_validator("damage_state", mode="before")
     @classmethod
@@ -444,6 +477,83 @@ class Scene(BaseModel):
             if slug in wanted
         ]
         return "; ".join(parts)
+
+
+class CharacterStateSpec(BaseModel):
+    """One alternate casting state derived from a cast character portrait.
+
+    Multi-state casting: the state reuses the base character's identity —
+    ``00_refs/<base>_real.png`` is picture 1 of Qwen Edit and ONLY ``prompt``
+    is applied (battle damage, an armor variant, an aged-up look) while
+    identity, bone structure, apparent age and the 35mm casting style are
+    preserved. The derived portrait lands at ``00_refs/<state_slug>_real.png``
+    (the dict key in ``ProjectManifest.character_states``), so every
+    downstream consumer finds it automatically via ``_find_character_image``
+    once a scene references the state slug.
+    """
+
+    base: str = Field(
+        description=(
+            "Slug of the already-cast character this state derives from "
+            "(slugified; must have a 00_refs/<base>_real.png portrait)."
+        )
+    )
+    prompt: str = Field(
+        min_length=10,
+        description=(
+            "The ONLY change to apply on top of the base portrait (English, "
+            "min 10 chars): e.g. 'heavy battle damage, torn cloak, blood "
+            "streak on the jaw' or 'aged-up 40yo variant, gray temples'."
+        ),
+    )
+
+    @field_validator("base")
+    @classmethod
+    def _normalize_base(cls, value: str) -> str:
+        slug = slugify_name(value)
+        if not slug:
+            raise ValueError(
+                "CharacterStateSpec.base must slugify to a non-empty name"
+            )
+        return slug
+
+
+class LocationPhaseSpec(BaseModel):
+    """One evolving-state variant of a registered location plate.
+
+    Evolving environments: the phase derives from the base location plate
+    ``00_refs/env_<base>.png`` through Qwen Edit — geography, horizon and
+    architecture stay locked while ONLY sky/lighting/weather/destruction
+    evolve per ``prompt``. The derived plate lands at
+    ``00_refs/env_<phase_slug>.png`` (the dict key in
+    ``ProjectManifest.location_phases``), so scenes can ground their shots on
+    the evolved state with ``location_id`` pointing at the phase slug.
+    """
+
+    base: str = Field(
+        description=(
+            "Slug of the manifest location this phase evolves (slugified; "
+            "must have a 00_refs/env_<base>.png plate on disk)."
+        )
+    )
+    prompt: str = Field(
+        min_length=10,
+        description=(
+            "The ONLY atmospheric/state change over the base plate (English, "
+            "min 10 chars): e.g. 'night, heavy rain, lightning flashes' or "
+            "'post-battle: fires burning, rubble and smoke'."
+        ),
+    )
+
+    @field_validator("base")
+    @classmethod
+    def _normalize_base(cls, value: str) -> str:
+        slug = slugify_name(value)
+        if not slug:
+            raise ValueError(
+                "LocationPhaseSpec.base must slugify to a non-empty name"
+            )
+        return slug
 
 
 class ProjectManifest(BaseModel):
@@ -571,6 +681,18 @@ class ProjectManifest(BaseModel):
             "crossover episodes (Gojo vs Saitama) resolve each character "
             "against its own canon. Empty keeps the historical single-series "
             "behavior (old manifests load unchanged)."
+        ),
+    )
+    character_states: dict[str, CharacterStateSpec] = Field(
+        default_factory=dict,
+        description=(
+            "Multi-state casting: state slug -> CharacterStateSpec deriving "
+            "an alternate casting state (battle damage, armor variant, "
+            "aged-up look) from the base character's cast portrait via Qwen "
+            "Edit (keys slugified; empty keys dropped). Each state lands at "
+            "00_refs/<state_slug>_real.png and scenes reference it through "
+            "character_refs by its slug. Empty keeps the historical "
+            "single-portrait casting (old manifests load unchanged)."
         ),
     )
     voice_instruct: str = Field(
@@ -705,6 +827,20 @@ class ProjectManifest(BaseModel):
             "unchanged)."
         ),
     )
+    location_phases: dict[str, LocationPhaseSpec] = Field(
+        default_factory=dict,
+        description=(
+            "Evolving environments: phase slug -> LocationPhaseSpec deriving "
+            "an atmospheric/state variant (night, rain, post-battle "
+            "destruction) of a registered location plate via Qwen Edit "
+            "(keys slugified; empty keys dropped). Each phase lands at "
+            "00_refs/env_<phase_slug>.png derived from the base plate "
+            "00_refs/env_<base>.png; scenes ground shots on a phase through "
+            "location_id pointing at the phase slug. Empty keeps the "
+            "historical single-plate behavior (old manifests load "
+            "unchanged)."
+        ),
+    )
     final_video_path: str | None = Field(
         default=None,
         description=(
@@ -761,6 +897,30 @@ class ProjectManifest(BaseModel):
             slug = slugify_name(key)
             if slug and description.strip():
                 normalized[slug] = description.strip()
+        return normalized
+
+    @field_validator("character_states")
+    @classmethod
+    def _normalize_character_states(
+        cls, value: dict[str, CharacterStateSpec]
+    ) -> dict[str, CharacterStateSpec]:
+        normalized: dict[str, CharacterStateSpec] = {}
+        for key, spec in value.items():
+            slug = slugify_name(key)
+            if slug:
+                normalized[slug] = spec
+        return normalized
+
+    @field_validator("location_phases")
+    @classmethod
+    def _normalize_location_phases(
+        cls, value: dict[str, LocationPhaseSpec]
+    ) -> dict[str, LocationPhaseSpec]:
+        normalized: dict[str, LocationPhaseSpec] = {}
+        for key, spec in value.items():
+            slug = slugify_name(key)
+            if slug:
+                normalized[slug] = spec
         return normalized
 
     @field_validator("character_series")

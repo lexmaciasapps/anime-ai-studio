@@ -629,9 +629,10 @@ def test_render_final_letterbox_portrait_bars(
     graph = _graph_of(env)
     assert "scale=1080:608:force_original_aspect_ratio=increase" in graph
     assert "crop=1080:608" in graph
-    assert "pad=1080:1920:0:(oh-ih)/2:black" in graph
-    # fps lands AFTER the pad so the bars ride the output cadence.
-    assert "pad=1080:1920:0:(oh-ih)/2:black,fps=24" in graph
+    # setsar + fps ride INSIDE the inner frame (before the FX and the bar
+    # pad), like the tiktok_frame and full-frame branches: the FX crop
+    # always sees a fixed, evenly sampled inner frame.
+    assert "crop=1080:608,setsar=1,fps=24,pad=1080:1920:0:(oh-ih)/2:black" in graph
 
 
 def test_render_final_letterbox_landscape_bars(

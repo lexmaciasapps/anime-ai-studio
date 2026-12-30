@@ -1180,6 +1180,26 @@ def cast(
             note=note,
             with_body_sheets=body_sheets,
         )
+        # Multi-state casting: derive the manifest's casting states from the
+        # just-cast base portraits (same client, same VRAM session).
+        # --character narrows the states to those whose base matches the
+        # targeted character (a state of ANOTHER character never re-casts).
+        if manifest.character_states:
+            state_specs = {
+                slug: spec
+                for slug, spec in manifest.character_states.items()
+                if not character or spec.base == slugify_name(character)
+            }
+            if state_specs:
+                state_results = comfy.cast_character_states(
+                    project_dir,
+                    state_specs,
+                    settings=settings,
+                    client=client,
+                    force=force,
+                    with_body_sheets=body_sheets,
+                )
+                results = [*results, *state_results]
     finally:
         client.close()
     failures = _print_results("casting", _result_rows(results, lambda r: r.name))
@@ -1285,6 +1305,21 @@ def render(
             ),
         ),
     ] = "auto",
+    candidates: Annotated[
+        int,
+        typer.Option(
+            "--candidates",
+            help=(
+                "Best-of-N takes per target scene (1 = default single take, "
+                "allowed range 1-5). With N > 1 the HOOK (first) and CLIMAX "
+                "(last) scenes render N independent takes (fresh seeds) — or "
+                "every scene when the reel has <= 4 scenes, or exactly "
+                "--scene N — parking them in 02_clips/candidates/ and writing "
+                "02_clips/review_candidates.html; candidate 1 is auto-"
+                "promoted and the winner is swappable with `studio pick`."
+            ),
+        ),
+    ] = 1,
     no_qa: Annotated[
         bool,
         typer.Option(
@@ -1359,6 +1394,11 @@ def render(
     ] = "lite",
 ) -> None:
     """Full pipeline: refs -> cast -> keyframes (images) -> Wan 2.2 clips (clips)."""
+    if not 1 <= candidates <= 5:
+        raise typer.BadParameter(
+            "--candidates must be between 1 and 5.",
+            param_hint="--candidates",
+        )
     manifest = _load_manifest(project_dir)
     settings = get_settings()
     _comfy_preflight(settings)
@@ -1484,13 +1524,33 @@ def render(
                         character_profiles=manifest.character_profiles,
                     )
                     failures += _print_results("casting", _result_rows(cast_results, lambda r: r.name))
+        # Multi-state casting: derive the manifest's casting states from their
+        # base portraits (idempotent: existing state portraits are skipped
+        # unless --force or a newer base portrait). Sibling of the casting
+        # preflight — outside the v2v_frames_ready branch, states are a
+        # manifest-level concern.
+        if manifest.character_states:
+            console.print("Deriving casting states (multi-state casting) ...")
+            state_results = comfy.cast_character_states(
+                project_dir,
+                manifest.character_states,
+                settings=settings,
+                client=client,
+                force=force,
+            )
+            failures += _print_results(
+                "casting states", _result_rows(state_results, lambda r: r.name)
+            )
         # FASE A Continuity Engine: render the empty environment anchor plates
         # (00_refs/env_<slug>.png) BEFORE the keyframes, so every shot living
         # in a master location grounds its sky/lighting/palette on the same
         # zero-people plate. Sibling of the casting preflight (outside the
         # v2v_frames_ready branch): plates are a manifest-level continuity
         # concern, and the env_ prefix never contaminates character casting.
-        if manifest.locations and stage in ("all", "images"):
+        if (manifest.locations or manifest.location_phases) and stage in (
+            "all",
+            "images",
+        ):
             console.print("Rendering environment anchor plates (Continuity Engine) ...")
             env_results = comfy.render_environments(
                 project_dir,
@@ -1613,14 +1673,21 @@ def render(
         # FASE A Continuity Engine: on the clips stage, top up ONLY the plates
         # genuinely missing (force=False — approved anchors are never
         # re-rendered). An "all" run already rendered them in the images
-        # preflight, so this is a no-op there.
-        if manifest.locations and stage == "clips":
+        # preflight, so this is a no-op there. Evolving environment phases
+        # ride the same trigger: a phase plate is "missing" when its
+        # 00_refs/env_<phase>.png is not on disk yet.
+        if (manifest.locations or manifest.location_phases) and stage == "clips":
             missing_plates = [
                 loc_id
                 for loc_id in manifest.locations
                 if comfy._find_environment_image(project_dir, loc_id) is None
             ]
-            if missing_plates:
+            missing_phases = [
+                phase_slug
+                for phase_slug in manifest.location_phases
+                if comfy._find_environment_image(project_dir, phase_slug) is None
+            ]
+            if missing_plates or missing_phases:
                 console.print(
                     "Topping up missing environment anchor plates "
                     "(Continuity Engine) ..."
@@ -1650,10 +1717,18 @@ def render(
                 upscale=upscale,
                 use_vace=vace,
                 video_backend=backend,
+                candidates=candidates,
             )
             failures += _print_results(
                 "clips", _result_rows(clip_results, lambda r: f"scene {r.scene_id:02d}")
             )
+            if candidates > 1:
+                review_page = project_dir / "02_clips" / "review_candidates.html"
+                if review_page.is_file():
+                    console.print(
+                        f"[green]Candidates review: {review_page}[/green] — "
+                        "xdg-open it and swap any winner with `studio pick`."
+                    )
             # Clip-level auto-QA: audit every rendered clip with the local VLM
             # (three frames per clip at 20%/55%/85% of the real duration) and
             # smart-retry the failures ONCE (fresh seed; aggressive eye/mouth
@@ -2088,6 +2163,116 @@ def foley(
     console.print("[green]Foley complete.[/green]")
 
 
+def _run_upscale_stage(
+    project_dir: Path,
+    *,
+    scene: int | None = None,
+    force: bool = False,
+    no_unload: bool = False,
+) -> bool:
+    """Run the optional RealESRGAN upscale stage (shared by CLI + build).
+
+    Returns False when any scene failed (the caller decides whether to
+    exit); the workflow-missing case is the caller's guard (this helper
+    assumes the workflow exists).
+    """
+    settings = get_settings()
+    _comfy_preflight(settings)
+    if not no_unload:
+        console.print("Unloading Strata from VRAM ...")
+        vram.unload_strata(settings=settings)
+    client = comfy.default_client()
+    try:
+        results = comfy.upscale_clips(
+            project_dir,
+            _load_manifest(project_dir),
+            settings=settings,
+            client=client,
+            scene=scene,
+            force=force,
+        )
+    finally:
+        client.close()
+    console.print("Freeing ComfyUI memory ...")
+    vram.free_comfyui(settings=settings)
+    failures = _print_results(
+        "upscale", _result_rows(results, lambda r: f"scene {r.scene_id:02d}")
+    )
+    return failures == 0
+
+
+@app.command()
+def upscale(
+    project_dir: Annotated[
+        Path,
+        typer.Argument(exists=True, file_okay=False, help="Project directory (with manifest.json)."),
+    ],
+    scene: Annotated[
+        int | None,
+        typer.Option(
+            "--scene",
+            min=1,
+            help="Upscale only this scene, even if already upscaled.",
+        ),
+    ] = None,
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Re-upscale every scene with a clip on disk."),
+    ] = False,
+    no_unload: Annotated[
+        bool,
+        typer.Option("--no-unload", help="Skip the Strata VRAM unload handshake."),
+    ] = False,
+) -> None:
+    """Neural RealESRGAN x2 upscale for rendered clips (optional stage)."""
+    if comfy.video_upscale_workflow_path() is None:
+        console.print(
+            "[yellow]Video upscale workflow not found "
+            "(workflows/video_upscale_api.json) - nothing to upscale; the "
+            "assembly rides the native-resolution clips.[/yellow]"
+        )
+        raise typer.Exit(code=0)
+    if not _run_upscale_stage(
+        project_dir, scene=scene, force=force, no_unload=no_unload
+    ):
+        raise typer.Exit(code=1)
+    console.print(
+        "[green]Upscale complete.[/green] The assembly prefers the upscaled "
+        "clips (02_clips/scene_XX_hq.mp4) over the native ones."
+    )
+
+
+@app.command()
+def pick(
+    project_dir: Annotated[
+        Path,
+        typer.Argument(exists=True, file_okay=False, help="Project directory (with manifest.json)."),
+    ],
+    scene: Annotated[
+        int,
+        typer.Option("--scene", min=1, help="Scene whose candidate to promote."),
+    ],
+    candidate: Annotated[
+        int,
+        typer.Option("--candidate", min=1, help="Candidate number to promote (1-based)."),
+    ],
+) -> None:
+    """Promote a Best-of-N candidate to the scene's active clip."""
+    try:
+        promoted = comfy.pick_clip_candidate(project_dir, scene, candidate)
+    except (ValueError, FileNotFoundError) as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(code=1) from exc
+    console.print(
+        f"[green]Candidate promoted.[/green] Scene {scene:02d} now uses "
+        f"candidate {candidate}: {promoted}"
+    )
+    console.print(
+        "Re-run `studio assemble` (or `studio build`) to rebuild the reel "
+        "with the new clip; the old upscale was cleared."
+    )
+
+
 @app.command()
 def revise(
     project_dir: Annotated[
@@ -2375,6 +2560,31 @@ def build(
             ),
         ),
     ] = "auto",
+    candidates: Annotated[
+        int,
+        typer.Option(
+            "--candidates",
+            help=(
+                "Best-of-N takes (1-5) for the HOOK and CLIMAX scenes (or "
+                "every scene when the reel has <= 4 scenes; see `studio "
+                "render --candidates`). Candidate 1 is auto-promoted; the "
+                "review gallery at 02_clips/review_candidates.html and "
+                "`studio pick` swap the winners."
+            ),
+        ),
+    ] = 1,
+    upscale_clips: Annotated[
+        bool,
+        typer.Option(
+            "--upscale-clips",
+            help=(
+                "Run the optional neural RealESRGAN x2 upscale over the "
+                "rendered clips (workflows/video_upscale_api.json) after the "
+                "clips stage. The assembly then prefers the upscaled clips; "
+                "skipped with a warning when the workflow is not installed."
+            ),
+        ),
+    ] = False,
     dialogue_engine: Annotated[
         Literal["tts", "h3_native"] | None,
         typer.Option(
@@ -2500,6 +2710,11 @@ def build(
     ] = "lite",
 ) -> None:
     """Run everything pending: images -> tts -> clips -> foley -> music -> subtitles -> assemble."""
+    if not 1 <= candidates <= 5:
+        raise typer.BadParameter(
+            "--candidates must be between 1 and 5.",
+            param_hint="--candidates",
+        )
     if dialogue_engine is None:
         # No explicit choice: inherit the engine persisted in the manifest
         # (h3_native reels stay native across rebuilds; tts is the default).
@@ -2590,7 +2805,19 @@ def build(
         backend=backend,
         no_clip_qa=no_clip_qa,
         upscale=upscale,
+        candidates=candidates,
     )
+    if upscale_clips:
+        if comfy.video_upscale_workflow_path() is None:
+            console.print(
+                "[yellow]--upscale-clips requested but "
+                "workflows/video_upscale_api.json is not installed - "
+                "skipping the neural upscale stage.[/yellow]"
+            )
+        else:
+            console.print("Neural clip upscale (RealESRGAN x2) ...")
+            if not _run_upscale_stage(project_dir, no_unload=no_unload):
+                raise typer.Exit(code=1)
     # Foley source selection (--foley-source). 'auto' keeps the historical
     # behaviour: the MMAudio foley pass runs when its workflow is installed
     # AND no H3 backend is active (H3 clips carry native stereo audio that

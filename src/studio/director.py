@@ -159,6 +159,12 @@ def _h3_native_line(duration: int) -> str:
     scene carrying its own 6-section ``h3_script``, and the cast listed in
     the exact order the scene ``character_refs`` will use (the
     ``reversed_character_refs`` lint rule burned three attempts on that run).
+
+    The BLOCKBUSTER NATIVE VFX tail unlocks the anime-blockbuster aesthetic
+    the H3_MULTISHOT_RULES subsection defines: controlled energy eyes,
+    diegetic combat vocalizations (no mouth-sealed demands on pure-action
+    shots), interactive VFX lighting bounce, kinetic camera physics, and the
+    multi-state casting / evolving-plate / chained-FL2VA optional fields.
     """
     return (
         "Dialogue engine: h3_native — TOTAL PACING OVERRIDE: generate "
@@ -181,7 +187,24 @@ def _h3_native_line(duration: int) -> str:
         "hiragana (下等な -> かとうな; proven kanji stay); locations and "
         "image_prompt carry ZERO negated nouns (describe only what exists); "
         "climax energy clashes preserve the ORIGINAL skin color; one master "
-        "location_id per continuous fight."
+        "location_id per continuous fight. BLOCKBUSTER NATIVE VFX: power-up "
+        "shots keep natural human-sized eyes with intense bioluminescent "
+        "irises casting subtle light onto the eyelids and cheekbones (never "
+        "doll eyes, never beams from the pupils); pure-action combat shots "
+        "carry physical vocalizations (grunts, growls, pants, roars) written "
+        "into 'detailed_description' and 'overall_soundscape' with NO 'mouth "
+        "strictly closed' demand, and <d> tags stay reserved for 1-3 iconic "
+        "short lines in clean close-ups of >= 3.5 s; every energy blast must "
+        "light its environment (vivid purple rim light reflecting across wet "
+        "stone and cheekbones); camera moves use kinetic physics (high-speed "
+        "whip-pan, low-altitude FPV dive tracking, micro-recoil impact "
+        "shake, orbital snap-zoom). You may also declare 'character_states' "
+        "(battle-damaged/armor variants of a cast portrait) and "
+        "'location_phases' (night/rain/post-battle plate variants), "
+        "referencing their slugs in 'character_refs'/'location_id' exactly "
+        "like base slugs; a no-cut continuation sets clip_route 'fl2va' + "
+        "chain_last_frame true with continue_from_scene pointing at the "
+        "previous scene."
     )
 
 

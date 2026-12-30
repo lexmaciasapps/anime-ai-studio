@@ -663,11 +663,31 @@ def render_episode(
                         character_profiles=manifest.character_profiles,
                     )
                 )
+        # Multi-state casting (mirrors the CLI): derive the manifest's casting
+        # states from their base portraits (idempotent: existing state
+        # portraits are skipped unless force or a newer base portrait).
+        # Sibling of the casting preflight — a manifest-level concern, so it
+        # runs on every stage that casts.
+        if manifest.character_states:
+            state_results = comfy.cast_character_states(
+                project_dir,
+                manifest.character_states,
+                settings=settings,
+                client=client,
+                force=force,
+            )
+            existing = summary.get("casting") or []
+            summary["casting"] = [*existing, *_asset_rows(state_results)]
         # FASE A Continuity Engine (mirrors the CLI): render the empty
         # environment anchor plates (00_refs/env_<slug>.png) BEFORE the
         # keyframes, so every shot living in a master location grounds its
-        # sky/lighting/palette on the same zero-people plate.
-        if manifest.locations and stage in ("all", "images"):
+        # sky/lighting/palette on the same zero-people plate. Evolving
+        # environment phases ride the same trigger (derived from their base
+        # plates inside render_environments).
+        if (manifest.locations or manifest.location_phases) and stage in (
+            "all",
+            "images",
+        ):
             summary["environments"] = _asset_rows(
                 comfy.render_environments(
                     project_dir,
@@ -720,14 +740,21 @@ def render_episode(
         # FASE A Continuity Engine: on the clips stage, top up ONLY the plates
         # genuinely missing (force=False — approved anchors are never
         # re-rendered). An "all" run already rendered them in the images
-        # preflight, so this is a no-op there.
-        if manifest.locations and stage == "clips":
+        # preflight, so this is a no-op there. Evolving environment phases
+        # ride the same trigger: a phase plate is "missing" when its
+        # 00_refs/env_<phase>.png is not on disk yet.
+        if (manifest.locations or manifest.location_phases) and stage == "clips":
             missing_plates = [
                 loc_id
                 for loc_id in manifest.locations
                 if comfy._find_environment_image(project_dir, loc_id) is None
             ]
-            if missing_plates:
+            missing_phases = [
+                phase_slug
+                for phase_slug in manifest.location_phases
+                if comfy._find_environment_image(project_dir, phase_slug) is None
+            ]
+            if missing_plates or missing_phases:
                 summary["environments"] = _asset_rows(
                     comfy.render_environments(
                         project_dir,
@@ -843,6 +870,27 @@ def cast_episode(
             force=force,
             character_profiles=manifest.character_profiles,
         )
+        # Multi-state casting: derive the manifest's casting states from the
+        # just-cast base portraits (same client, same VRAM session). When a
+        # single character is targeted, only the states whose base matches
+        # are derived (a state of ANOTHER character never re-casts).
+        if manifest.character_states:
+            state_specs = {
+                slug: spec
+                for slug, spec in manifest.character_states.items()
+                if not character or spec.base == slugify_name(character)
+            }
+            if state_specs:
+                results = [
+                    *results,
+                    *comfy.cast_character_states(
+                        project_dir,
+                        state_specs,
+                        settings=settings,
+                        client=client,
+                        force=force,
+                    ),
+                ]
     finally:
         client.close()
         # Same rule as render_episode/generate_foley: VRAM is freed even on
