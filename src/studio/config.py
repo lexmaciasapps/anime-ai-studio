@@ -66,6 +66,14 @@ class Settings(BaseSettings):
     # (TikTok Sandbox rejects localhost redirects there); see .env.example.
     tiktok_use_pkce: bool = False
 
+    # YouTube Data API v3 (official resumable uploads; httpx only, no
+    # google-api-python-client). NEVER commit the token file; `.gitignore`
+    # covers `.youtube_token.json`.
+    youtube_client_id: str = ""
+    youtube_client_secret: str = ""
+    youtube_redirect_uri: str = "http://127.0.0.1:8766/callback"
+    youtube_token_file: Path = Path(".youtube_token.json")
+
 
 @lru_cache
 def get_settings() -> Settings:

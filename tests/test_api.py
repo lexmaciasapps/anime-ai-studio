@@ -597,6 +597,30 @@ class TestPipelineJobs:
         assert data["status"] == "completed"
         assert calls == [{"video": None}]
 
+    def test_upload_youtube_job_mocked(self, client, project, monkeypatch):
+        calls: list[dict] = []
+
+        def fake_upload(project_id, **kwargs):
+            calls.append(kwargs)
+            return {"ok": True}
+
+        monkeypatch.setattr(mcp_server, "upload_youtube", fake_upload)
+        response = client.post(
+            "/api/projects/ui_api_ep/jobs/upload-youtube",
+            json={"privacy": "unlisted", "category_id": "22"},
+        )
+        assert response.status_code == 202
+        data = wait_for_job(client, response.json()["job_id"])
+        assert data["status"] == "completed"
+        assert calls == [
+            {
+                "video": None,
+                "privacy": "unlisted",
+                "category_id": "22",
+                "publish_at": None,
+            }
+        ]
+
     def test_jobs_list_get_and_filter(self, client, project, monkeypatch):
         monkeypatch.setattr(
             mcp_server, "cast_episode", lambda project_id, **kw: {"ok": True}

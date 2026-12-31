@@ -13,7 +13,7 @@ from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
-from studio import comfy, supervisor, tiktok, vram
+from studio import comfy, supervisor, tiktok, vram, youtube
 from studio.assemble import find_project_music, render_final
 from studio.config import get_settings
 from studio.director import (
@@ -2936,6 +2936,34 @@ def auth_tiktok() -> None:
     )
 
 
+@app.command("auth-youtube")
+def auth_youtube() -> None:
+    """Authorize YouTube via OAuth2 and store the local token.
+
+    A temporary loopback HTTP server on ``YOUTUBE_REDIRECT_URI`` catches the
+    Google callback automatically (the browser opens for the consent screen);
+    tokens are stored owner-only and gitignored. ``access_type=offline`` makes
+    Google return a refresh token so future uploads need no browser.
+    """
+    settings = get_settings()
+    try:
+        record = youtube.authenticate_youtube(settings)
+    except youtube.YouTubeError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(code=1) from exc
+    console.print(
+        Panel(
+            "[green]YouTube authorized.[/green]\n"
+            f"Token stored in [bold]{escape(str(settings.youtube_token_file))}[/bold] "
+            "(gitignored, owner-only permissions).\n"
+            f"Scope: {escape(str(record.get('scope', youtube.SCOPE)))}\n"
+            "Next: [bold]studio upload projects/<slug> --platform youtube[/bold].",
+            title="YouTube auth",
+            border_style="red",
+        )
+    )
+
+
 @app.command("upload")
 def upload(
     project_dir: Annotated[
@@ -2951,9 +2979,47 @@ def upload(
             help="Explicit .mp4 to upload (defaults to the manifest draft).",
         ),
     ] = None,
+    platform: Annotated[
+        Literal["tiktok", "youtube", "all"],
+        typer.Option(
+            "--platform",
+            help="Target platform: tiktok (default, inbox draft), youtube "
+            "(Data API v3 resumable upload) or all (TikTok first, then YouTube).",
+        ),
+    ] = "tiktok",
+    privacy: Annotated[
+        Literal["private", "unlisted", "public"],
+        typer.Option("--privacy", help="YouTube privacy status (publishAt requires private)."),
+    ] = "private",
+    category: Annotated[
+        str,
+        typer.Option("--category", help="YouTube categoryId (1 = Film & Animation)."),
+    ] = "1",
+    publish_at: Annotated[
+        str | None,
+        typer.Option(
+            "--publish-at",
+            help="YouTube ISO 8601 publish time, e.g. 2026-01-01T00:00:00Z (private only).",
+        ),
+    ] = None,
 ) -> None:
-    """Upload the draft reel to the TikTok inbox (draft mode; publish manually)."""
+    """Upload the reel (TikTok inbox draft by default; YouTube via --platform)."""
     settings = get_settings()
+    if platform in ("tiktok", "all"):
+        _upload_tiktok(project_dir, video, settings)
+    if platform in ("youtube", "all"):
+        _upload_youtube(
+            project_dir,
+            video,
+            settings,
+            privacy=privacy,
+            category_id=category,
+            publish_at=publish_at,
+        )
+
+
+def _upload_tiktok(project_dir: Path, video: Path | None, settings) -> None:
+    """TikTok inbox draft upload + the Rich report (historical behavior)."""
     try:
         result = tiktok.upload_draft(project_dir, video, settings=settings)
     except tiktok.TikTokAuthError as exc:
@@ -2980,6 +3046,50 @@ def upload(
     console.print()
     console.print("--- Copy & paste description ---")
     console.print(escape(str(result["description_block"])))
+
+
+def _upload_youtube(
+    project_dir: Path,
+    video: Path | None,
+    settings,
+    *,
+    privacy: str,
+    category_id: str,
+    publish_at: str | None,
+) -> None:
+    """YouTube Data API v3 resumable upload + the Rich report."""
+    try:
+        result = youtube.upload_video(
+            project_dir,
+            video,
+            privacy=privacy,
+            category_id=category_id,
+            publish_at=publish_at,
+            settings=settings,
+        )
+    except youtube.YouTubeAuthError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        console.print("[yellow]Tip: run [bold]studio auth-youtube[/bold] first.[/yellow]")
+        raise typer.Exit(code=1) from exc
+    except youtube.YouTubeError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(code=1) from exc
+    except ValueError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(code=1) from exc
+    except RuntimeError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(code=1) from exc
+    table = Table(title="YouTube upload complete", show_header=False)
+    table.add_row("Video ID", str(result["video_id"]))
+    table.add_row("URL", str(result["url"]))
+    table.add_row("Studio URL", str(result["studio_url"]))
+    table.add_row("Privacy", str(result["privacy_status"]))
+    table.add_row(
+        "Synthetic media",
+        "yes (containsSyntheticMedia)" if result["contains_synthetic_media"] else "no",
+    )
+    console.print(table)
 
 
 @app.command("h3-test")

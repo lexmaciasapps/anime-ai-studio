@@ -220,6 +220,13 @@ class UploadTikTokBody(BaseModel):
     video: str | None = None
 
 
+class UploadYouTubeBody(BaseModel):
+    video: str | None = None
+    privacy: str = "private"
+    category_id: str = "1"
+    publish_at: str | None = None
+
+
 class PickBody(BaseModel):
     candidate: int
 
@@ -763,6 +770,14 @@ def create_app(
         resolve(project_id)
         return submit_job(
             "upload_tiktok", project_id, mcp_server.upload_draft, {"video": body.video}
+        )
+
+    @app.post("/api/projects/{project_id}/jobs/upload-youtube", status_code=202)
+    def job_upload_youtube(project_id: str, body: UploadYouTubeBody) -> dict[str, Any]:
+        """Upload the reel to YouTube (official Data API v3 resumable upload)."""
+        resolve(project_id)
+        return submit_job(
+            "upload_youtube", project_id, mcp_server.upload_youtube, body.model_dump()
         )
 
     @app.post("/api/projects/{project_id}/scenes/{scene_id}/pick")

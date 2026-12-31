@@ -11,6 +11,7 @@ __pycache__/
 *.token
 *.key
 .tiktok_token.json
+.youtube_token.json
 
 # Assets pesados generados por IA (NO se suben a GitHub)
 projects/*/00_refs/*

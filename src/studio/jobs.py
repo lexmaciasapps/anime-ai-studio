@@ -51,6 +51,7 @@ JOB_KINDS: tuple[str, ...] = (
     "audit_clips",
     "supervise",
     "upload_tiktok",
+    "upload_youtube",
 )
 
 #: Lifecycle states of a :class:`JobRecord`.

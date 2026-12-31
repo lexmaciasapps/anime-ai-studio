@@ -16,7 +16,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from studio import comfy, supervisor, tiktok, vram
+from studio import comfy, supervisor, tiktok, vram, youtube
 from studio.assemble import find_project_music, render_final
 from studio.capabilities import get_studio_capabilities as _get_capabilities
 from studio.comfy import load_manifest
@@ -1942,6 +1942,21 @@ def build_episode(
     return summary
 
 
+def _resolve_video_arg(video: str | None) -> Path | None:
+    """Resolve an upload ``video`` argument INSIDE ``projects/`` (traversal rejected)."""
+    if video is None:
+        return None
+    root = get_settings().projects_dir.resolve()
+    candidate = Path(video)
+    if not candidate.is_absolute():
+        candidate = root / candidate
+    video_path = candidate.resolve()
+    if not video_path.is_relative_to(root):
+        msg = f"video must be inside {root}"
+        raise ValueError(msg)
+    return video_path
+
+
 @server.tool()
 def upload_draft(project: str, video: str | None = None) -> dict:
     """Upload the assembled draft to the user's TikTok inbox (draft mode).
@@ -1953,17 +1968,36 @@ def upload_draft(project: str, video: str | None = None) -> dict:
     inbox as a DRAFT — publishing stays a manual decision in the app.
     """
     project_dir = _resolve_project_dir(project)
-    video_path: Path | None = None
-    if video is not None:
-        root = get_settings().projects_dir.resolve()
-        candidate = Path(video)
-        if not candidate.is_absolute():
-            candidate = root / candidate
-        video_path = candidate.resolve()
-        if not video_path.is_relative_to(root):
-            msg = f"video must be inside {root}"
-            raise ValueError(msg)
-    return tiktok.upload_draft(project_dir, video_path)
+    return tiktok.upload_draft(project_dir, _resolve_video_arg(video))
+
+
+@server.tool()
+def upload_youtube(
+    project: str,
+    video: str | None = None,
+    privacy: str = "private",
+    category_id: str = "1",
+    publish_at: str | None = None,
+) -> dict:
+    """Upload the assembled reel to YouTube via the official Data API v3.
+
+    ``project``: project slug or path inside ``projects/``. ``video``: optional
+    path to the .mp4 to upload (must resolve inside ``projects/``); defaults to
+    the manifest's ``final_video_path`` or ``05_output/draft.mp4``. ``privacy``:
+    private | unlisted | public (``publish_at`` requires private). ``publish_at``:
+    ISO 8601 schedule (e.g. ``2026-01-01T00:00:00Z``). ``category_id``: YouTube
+    category (``1`` = Film & Animation). Requires ``studio auth-youtube``. The
+    manifest's ``is_aigc`` flag is disclosed as the official
+    ``containsSyntheticMedia`` status; vertical reels get the ``Shorts`` tag.
+    """
+    project_dir = _resolve_project_dir(project)
+    return youtube.upload_video(
+        project_dir,
+        _resolve_video_arg(video),
+        privacy=privacy,
+        category_id=category_id,
+        publish_at=publish_at,
+    )
 
 
 def main() -> None:
