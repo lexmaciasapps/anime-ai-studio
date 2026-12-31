@@ -339,7 +339,13 @@ PROFILE_CASTING_PROMPT = (
     "head and shoulders only, facing forward, neutral dark studio "
     "background, crisp soft studio key light, natural realistic human "
     "proportions, natural-sized human eyes, realistic skin pores and "
-    "real hair strands. Character: {profile}"
+    "real hair strands. Follow the character sheet EXACTLY as written: "
+    "keep the exact apparent age the sheet states (youthful faces stay "
+    "young - never add wrinkles, lines, or aged features), the exact "
+    "hair color and hairstyle, the exact eye color, the exact skin tone, "
+    "and any facial mark the sheet describes - without adding, removing, "
+    "or altering any feature and without beautifying or idealizing the "
+    "face. Character: {profile}"
 )
 
 # Multi-state casting prompt: picture 1 is the base character's cast portrait
@@ -2268,6 +2274,7 @@ def cast_characters(
     character_profiles: dict[str, str] | None = None,
     note: str | None = None,
     with_body_sheets: bool = False,
+    ignore_refs: bool = False,
 ) -> list[CastResult]:
     """Turn each character's references into a live-action portrait.
 
@@ -2313,6 +2320,14 @@ def cast_characters(
     portrait exists (an existing sheet is kept unless ``force``): Ref2VA
     copies wardrobe/materials/silhouette from it while the cast portraits
     keep the faces. Body-sheet failures never fail the cast.
+
+    ``ignore_refs=True`` (the ``studio cast --from-profile`` flag) forces
+    the Z-Image-Turbo text-only profile route EVEN WHEN references exist
+    in ``00_refs/``: the on-disk web reference is bad and the Director's
+    ``character_profiles`` sheet is the only trustworthy source (a profile
+    per cast character is required; characters without one still fall
+    through to the reference route). The v2v source-frame casting and the
+    ``erase_overlays`` gate are unchanged.
     """
     # Bonus --note: a puntual operator casting note ('youthful 19yo face,
     # zero wrinkles') applies to every character of the call (the CLI
@@ -2372,7 +2387,9 @@ def cast_characters(
             # The portrait becomes picture 1/2 of every keyframe that
             # references the character (v2v_mode=False routes keyframes
             # through the classic Qwen Edit character path).
-            if not refs and profile and not erase_overlays:
+            # ``ignore_refs`` (--from-profile) takes this route EVEN with
+            # refs on disk: the web reference is bad, the sheet is truth.
+            if (ignore_refs or not refs) and profile and not erase_overlays:
                 try:
                     workflow = patch_z_image_workflow(
                         load_workflow(Z_IMAGE_WORKFLOW),
@@ -2822,27 +2839,36 @@ def _scene_uses_portrait_refs(scene: Scene) -> bool:
 # the 2D art style itself (2d/anime/anime face/lineart/cel shading/flat
 # color/cartoon/illustration/drawing — the gon_vs_pitou_v5 keyframes kept 2D
 # faces pasted onto the translation), the split-screen diptych and the
-# doll-face/oversized-eyes artifact (scene_06), burned-in text, and the
-# adult_gon_vs_meruem v3 collage family: boxing gloves on bare-knuckle
+# doll-face/oversized-eyes artifact (scene_06), burned-in text, the
+# adult_gon_vs_meruem v3 collage family (boxing gloves on bare-knuckle
 # cast, split collages, inset faces, floating disembodied heads and the
-# same character duplicated into two bodies.
+# same character duplicated into two bodies) and the asta_yuno_vs_licht
+# film-set artifact family: the environment-plate prompts' "cinema"/
+# "location plate" jargon made the models render clapperboards and movie
+# slates into the plates, so every physical film-production object is
+# named in the negative (ENV_SAFE_NEGATIVE inherits it by derivation).
 V2V_SAFE_NEGATIVE = (
     "2d, anime, anime face, lineart, cel shading, flat color, cartoon, "
     "illustration, drawing, 3d cgi, split screen, diptych, collage, two "
     "panels, oversized eyes, doll face, subtitles, watermark, text, "
     "boxing gloves, split collage, inset face, floating disembodied head, "
-    "duplicate character, camera, cinema camera, tripod, film crew, "
+    "duplicate character, clapperboard, movie slate, clapboard, film "
+    "slate, director board, camera, cinema camera, tripod, film crew, "
     "production equipment"
 )
 
 # FASE A Continuity Engine: the empty location plate prompt (zero people,
 # consistent sky/ground/atmosphere) and its negative — the v2v safe negative
 # plus every people blocker, so a stray figure on the plate can never leak
-# into the keyframes and clips grounded on it.
+# into the keyframes and clips grounded on it. The wide establishing
+# framing adds the depth cues Z-Image-Turbo needs for a convincing plate;
+# the "cinema"/"location plate" jargon is gone so no clapperboard or movie
+# slate is ever painted into it.
 ENVIRONMENT_ANCHOR_PROMPT = (
-    "Ultra-photorealistic 35mm cinema empty location plate, completely "
-    "uninhabited setting with zero people and zero characters, consistent "
-    "sky, lighting, ground and atmosphere: {description}"
+    "Ultra-photorealistic wide establishing landscape photograph of an empty "
+    "background scene, completely uninhabited setting with zero people and "
+    "zero characters, consistent sky, lighting, ground and atmosphere: "
+    "{description}"
 )
 ENV_SAFE_NEGATIVE = (
     V2V_SAFE_NEGATIVE
@@ -2858,11 +2884,11 @@ ENV_SAFE_NEGATIVE = (
 # state change (already through _strip_negative_noun_clauses). Rendered
 # through Qwen Edit at the project aspect with ENV_SAFE_NEGATIVE.
 LOCATION_PHASE_PROMPT = (
-    "Transform the empty 35mm cinema location plate in picture 1 into a new "
+    "Transform the empty background scene in picture 1 into a new "
     "state of the SAME location: keep the exact geography, horizon line, "
     "architecture, ground layout and camera framing of picture 1 UNCHANGED, "
     "and change ONLY the following: {phase_prompt}. Ultra-photorealistic "
-    "35mm cinema empty location plate, completely uninhabited setting with "
+    "empty background scene, completely uninhabited setting with "
     "zero people and zero characters."
 )
 

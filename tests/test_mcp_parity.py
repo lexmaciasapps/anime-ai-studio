@@ -553,8 +553,9 @@ def cast_mocks(monkeypatch: pytest.MonkeyPatch, no_vram: list[str]) -> dict[str,
         comfy, "default_client", lambda: client
     )
 
-    def fake_reconcile(project_dir, manifest, *, settings, no_unload):
+    def fake_reconcile(project_dir, manifest, *, settings, no_unload, characters=None):
         captured["reconcile_no_unload"] = no_unload
+        captured["reconcile_characters"] = characters
 
         return {}
 
@@ -573,8 +574,10 @@ def test_cast_episode_resolves_character_by_slug(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cast_mocks: dict[str, Any]
 ) -> None:
     """A display name resolves against manifest.characters by slug (the
-    CLI contract): the cast targets the matching manifest entry, and the
-    reconcile pass receives the no_unload flag."""
+    CLI contract): the cast targets the matching manifest entry, the
+    reconcile pass receives the no_unload flag AND the single requested
+    character (re-casting one character must never re-audit the whole
+    cast — one VLM load per reference of every character)."""
     write_project(
         tmp_path, make_manifest(characters=["Levi Ackerman", "Zeke Yeager"])
     )
@@ -584,6 +587,7 @@ def test_cast_episode_resolves_character_by_slug(
 
     assert cast_mocks["captured"]["targets"] == ["Levi Ackerman"]
     assert cast_mocks["captured"]["reconcile_no_unload"] is True
+    assert cast_mocks["captured"]["reconcile_characters"] == ["levi ackerman"]
 
 
 def test_cast_episode_unknown_character_lists_available(
@@ -853,8 +857,9 @@ def test_render_episode_images_forwards_no_unload_to_reconcile(
     patch_settings(monkeypatch, tmp_path / "projects")
     captured: dict[str, Any] = {}
 
-    def fake_reconcile(project_dir, manifest, *, settings, no_unload):
+    def fake_reconcile(project_dir, manifest, *, settings, no_unload, characters=None):
         captured["no_unload"] = no_unload
+        captured["characters"] = characters
         return {}
 
     monkeypatch.setattr(vision, "reconcile_character_profiles", fake_reconcile)

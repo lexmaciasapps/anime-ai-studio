@@ -1126,6 +1126,18 @@ def cast(
             ),
         ),
     ] = False,
+    from_profile: Annotated[
+        bool,
+        typer.Option(
+            "--from-profile",
+            help=(
+                "Cast from the Director's character_profiles sheet via "
+                "Z-Image-Turbo, IGNORING the on-disk 00_refs/ references "
+                "(use when the web reference is bad; needs a profile per "
+                "cast character)."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Stage A: turn anime references into live-action portraits (00_refs/<slug>_real.png)."""
     # Bonus --note validation runs BEFORE the manifest loads: a puntual
@@ -1162,8 +1174,14 @@ def cast(
     # `studio refs` or by hand (contract unchanged).
     from studio.vision import reconcile_character_profiles
 
+    # Re-casting ONE character only re-audits THAT character (the whole cast
+    # would cost one VLM load per reference for nothing).
     reconcile_report = reconcile_character_profiles(
-        project_dir, manifest, settings=settings, no_unload=no_unload
+        project_dir,
+        manifest,
+        settings=settings,
+        no_unload=no_unload,
+        characters=[character] if character else None,
     )
     # adult_gon_vs_meruem v2 fix 4b: one visible line per character — an
     # unparseable reconcile verdict must never pass silently as OK.
@@ -1179,6 +1197,7 @@ def cast(
             character_profiles=manifest.character_profiles,
             note=note,
             with_body_sheets=body_sheets,
+            ignore_refs=from_profile,
         )
         # Multi-state casting: derive the manifest's casting states from the
         # just-cast base portraits (same client, same VRAM session).

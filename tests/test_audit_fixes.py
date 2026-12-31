@@ -393,8 +393,8 @@ def test_reconcile_force_reaudits_characters_with_current_portrait(
     monkeypatch.setattr(vision, "_load_vlm", fake_load)
     monkeypatch.setattr(
         vision,
-        "_generate_for_image",
-        lambda model, processor, path, prompt: _vlm_json(
+        "_generate_for_images",
+        lambda model, processor, paths, prompt, *, max_new_tokens=256: _vlm_json(
             discrepancy=False, traits="same man, frontal view"
         ),
     )

@@ -117,6 +117,15 @@ VISION_PROMPT = (
 #: ~100-120 tokens, and the cap bounds the slowest frame's latency.
 MAX_NEW_TOKENS = 120
 
+#: Separate cap for the character-profile reconciliation pass
+#: (:func:`reconcile_character_profiles`): its verdict is a strict-JSON
+#: payload that can carry a FULLY REWRITTEN profile sheet
+#: (``corrected_profile``), and the 120-token description cap truncated the
+#: JSON mid-object whenever ``discrepancy=true`` — the ``parse_error`` the
+#: asta_yuno_vs_licht run hit. 512 tokens fit the whole verdict with margin;
+#: ``describe_frames`` / ``audit_keyframes`` keep ``MAX_NEW_TOKENS``.
+RECONCILE_MAX_NEW_TOKENS = 512
+
 
 def _load_vlm(model_id: str, device: str) -> tuple[Any, Any]:
     """Load processor + VLM in bfloat16 with SDPA attention (lazy imports).
@@ -1393,6 +1402,7 @@ def reconcile_character_profiles(
     processor: Any | None = None,
     force: bool = False,
     no_unload: bool = False,
+    characters: Sequence[str] | None = None,
 ) -> dict[str, dict[str, str]]:
     """Validate every profile sheet against the official references on disk.
 
@@ -1407,6 +1417,12 @@ def reconcile_character_profiles(
     with a non-empty ``corrected_profile`` rewrites
     ``manifest.character_profiles[slug]`` in place and persists the
     manifest exactly once.
+
+    ``characters`` (display names or slugs, slug-normalized) narrows the
+    audit to exactly those characters — ``studio cast --character X`` and
+    ``cast_episode(character=X)` pass ``[character]`` so re-casting ONE
+    character never re-audits the whole cast (a VLM load per reference of
+    every character). ``None`` (default) audits every character with refs.
 
     The same VLM pass judges IDENTITY first (``same_character``): a Wiki
     logo, cosplay sheet or same-series stranger (the levi_vs_beast_v2
@@ -1435,9 +1451,19 @@ def reconcile_character_profiles(
     settings = settings or get_settings()
     if not settings.vision_enabled:
         return {}
+    # Narrows the audit to the requested characters only (slug-normalized:
+    # a display name and its slug both match). An explicit empty sequence
+    # audits nobody — the caller asked for a specific subset.
+    requested = (
+        {slugify_name(item) for item in characters if item.strip()}
+        if characters is not None
+        else None
+    )
     targets: list[tuple[str, str, str, list[Path]]] = []
     for name in manifest.characters:
         slug = slugify_name(name)
+        if requested is not None and slug not in requested:
+            continue
         refs = find_character_refs(project_dir / "00_refs", slug)
         if not refs:
             continue
@@ -1476,8 +1502,18 @@ def reconcile_character_profiles(
                 profile=profile.strip() or "(no profile sheet yet)",
             )
             for ref in refs:
+                # RECONCILE_MAX_NEW_TOKENS (not MAX_NEW_TOKENS): the verdict
+                # can carry a fully rewritten profile sheet, and the 120-token
+                # description cap truncated the JSON mid-object whenever
+                # discrepancy=true (the asta_yuno_vs_licht parse_error).
                 verdict = _parse_reconcile_response(
-                    _generate_for_image(model, processor, ref, prompt)
+                    _generate_for_images(
+                        model,
+                        processor,
+                        [ref],
+                        prompt,
+                        max_new_tokens=RECONCILE_MAX_NEW_TOKENS,
+                    )
                 )
                 if verdict is None:
                     # adult_gon_vs_meruem v2 fix 4a: fail-open still holds,
@@ -1500,7 +1536,13 @@ def reconcile_character_profiles(
                         best: tuple[int, Path, dict[str, Any]] | None = None
                         for cand in candidates:
                             cand_verdict = _parse_reconcile_response(
-                                _generate_for_image(model, processor, cand, prompt)
+                                _generate_for_images(
+                                    model,
+                                    processor,
+                                    [cand],
+                                    prompt,
+                                    max_new_tokens=RECONCILE_MAX_NEW_TOKENS,
+                                )
                             )
                             if cand_verdict is None:
                                 parse_failed = True  # fix 4a: visible failure

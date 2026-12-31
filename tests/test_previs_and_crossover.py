@@ -251,11 +251,18 @@ class TestReconcileSeriesResolution:
     def _stub_vlm(self, monkeypatch: pytest.MonkeyPatch, prompts: list[str]) -> None:
         monkeypatch.setattr(vision, "_load_vlm", lambda *a, **k: (object(), object()))
 
-        def fake_generate(model: Any, processor: Any, frame_path: Path, prompt: str) -> str:
+        def fake_generate(
+            model: Any,
+            processor: Any,
+            frame_paths: list[Path],
+            prompt: str,
+            *,
+            max_new_tokens: int = 256,
+        ) -> str:
             prompts.append(prompt)
             return '{"same_character": true, "score": 0.9, "corrected_profile": ""}'
 
-        monkeypatch.setattr(vision, "_generate_for_image", fake_generate)
+        monkeypatch.setattr(vision, "_generate_for_images", fake_generate)
 
     def test_series_per_character_in_prompt(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

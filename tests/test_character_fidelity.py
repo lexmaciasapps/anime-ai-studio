@@ -453,14 +453,16 @@ def test_reconcile_rewrites_profile_on_discrepancy_and_persists(
     ]
     prompts: list[str] = []
 
-    def fake_generate(model: Any, processor: Any, path: Any, prompt: str) -> str:
+    def fake_generate(
+        model: Any, processor: Any, paths: Any, prompt: str, *, max_new_tokens: int = 256
+    ) -> str:
         prompts.append(prompt)
         return responses[len(prompts) - 1]
 
     monkeypatch.setattr(
         vision, "_load_vlm", lambda model, device: (object(), object())
     )
-    monkeypatch.setattr(vision, "_generate_for_image", fake_generate)
+    monkeypatch.setattr(vision, "_generate_for_images", fake_generate)
     persisted: list[Path] = []
     monkeypatch.setattr(
         comfy,
@@ -498,8 +500,10 @@ def test_reconcile_keeps_profile_when_references_match(
     )
     monkeypatch.setattr(
         vision,
-        "_generate_for_image",
-        lambda model, processor, path, prompt: _vlm_json(discrepancy=False),
+        "_generate_for_images",
+        lambda model, processor, paths, prompt, *, max_new_tokens=256: _vlm_json(
+            discrepancy=False
+        ),
     )
     persisted: list[Path] = []
     monkeypatch.setattr(
@@ -533,7 +537,9 @@ def test_reconcile_fails_open_on_unparseable_vlm_output(
         vision, "_load_vlm", lambda model, device: (object(), object())
     )
     monkeypatch.setattr(
-        vision, "_generate_for_image", lambda model, processor, path, prompt: "I am not JSON"
+        vision,
+        "_generate_for_images",
+        lambda model, processor, paths, prompt, *, max_new_tokens=256: "I am not JSON",
     )
     persisted: list[Path] = []
     monkeypatch.setattr(
@@ -574,11 +580,13 @@ def test_reconcile_loads_the_vlm_once_for_every_reference(
     )
     gens: list[Path] = []
 
-    def fake_generate(model: Any, processor: Any, path: Any, prompt: str) -> str:
-        gens.append(Path(path))
+    def fake_generate(
+        model: Any, processor: Any, paths: Any, prompt: str, *, max_new_tokens: int = 256
+    ) -> str:
+        gens.append(Path(paths[0]))
         return _vlm_json(discrepancy=False, traits="tall pale humanoid, pointed ears")
 
-    monkeypatch.setattr(vision, "_generate_for_image", fake_generate)
+    monkeypatch.setattr(vision, "_generate_for_images", fake_generate)
     report = vision.reconcile_character_profiles(
         project, manifest, settings=make_settings(vision_device="cpu")
     )
@@ -590,6 +598,126 @@ def test_reconcile_loads_the_vlm_once_for_every_reference(
         "zeke_yeager_2.jpg",
     ]
     assert set(report) == {"levi_ackerman", "zeke_yeager"}
+
+
+def test_reconcile_uses_the_512_token_cap_for_every_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """asta_yuno_vs_licht: the reconcile verdict is a strict-JSON payload
+    that can carry a FULLY REWRITTEN profile sheet; the 120-token
+    description cap truncated the JSON mid-object whenever
+    ``discrepancy=true`` (the ``parse_error``). Every reconcile VLM pass —
+    reference verdict AND web-candidate verdict — runs with
+    ``RECONCILE_MAX_NEW_TOKENS`` (512), while ``describe_frames`` /
+    ``audit_keyframes`` keep ``MAX_NEW_TOKENS`` (120)."""
+    project = _write_project(
+        tmp_path,
+        _manifest_dict(
+            characters=["Levi Ackerman"],
+            character_profiles={"levi_ackerman": "pale slim man"},
+        ),
+    )
+    (project / "00_refs" / "levi_ackerman_settei.jpg").write_bytes(_PNG)
+    manifest = _load_manifest(project)
+    monkeypatch.setattr(
+        vision, "_load_vlm", lambda model, device: (object(), object())
+    )
+    # Ref verdict: rejected (wrong ref) -> the web candidate is judged too,
+    # so BOTH reconcile call sites run inside one reconcile.
+    responses = [
+        json.dumps(
+            {"same_character": False, "visual_traits": "wiki logo",
+             "discrepancy": False, "corrected_profile": ""}
+        ),
+        json.dumps(
+            {"same_character": True, "quality_score": 5,
+             "visual_traits": "slim soldier, black undercut",
+             "discrepancy": True,
+             "corrected_profile": "pale slim man, black undercut, Survey Corps jacket"}
+        ),
+    ]
+    caps: list[int] = []
+
+    def fake_generate(
+        model: Any, processor: Any, paths: Any, prompt: str, *, max_new_tokens: int = 256
+    ) -> str:
+        caps.append(max_new_tokens)
+        return responses[len(caps) - 1]
+
+    monkeypatch.setattr(vision, "_generate_for_images", fake_generate)
+    cand = tmp_path / "cand.jpg"
+    cand.write_bytes(_PNG)
+    monkeypatch.setattr(refs, "search_web_ref_candidates", lambda name, **kw: [cand])
+    monkeypatch.setattr(
+        comfy, "persist_manifest", lambda project_dir, manifest: None
+    )
+    vision.reconcile_character_profiles(
+        project, manifest, settings=make_settings(vision_device="cpu")
+    )
+    # BOTH VLM passes (ref verdict + candidate verdict) ran at 512 tokens.
+    assert caps == [vision.RECONCILE_MAX_NEW_TOKENS] * 2
+    assert vision.RECONCILE_MAX_NEW_TOKENS == 512
+    # The description passes keep their own cap.
+    assert vision.MAX_NEW_TOKENS == 120
+
+
+def test_reconcile_characters_filter_narrows_the_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``characters`` narrows the audit to the requested slugs (display
+    names normalize to slugs): ``studio cast --character X`` and
+    ``cast_episode(character=X)`` pass ``[X]`` so re-casting ONE character
+    never re-audits the whole cast (one VLM load per reference of every
+    character). An explicit empty list audits nobody."""
+    project = _write_project(
+        tmp_path,
+        _manifest_dict(
+            characters=["Levi Ackerman", "Zeke Yeager"],
+            character_profiles={},
+        ),
+    )
+    for name in (
+        "levi_ackerman_settei.jpg",
+        "levi_ackerman_1.jpg",
+        "zeke_yeager_1.jpg",
+    ):
+        (project / "00_refs" / name).write_bytes(_PNG)
+    manifest = _load_manifest(project)
+    monkeypatch.setattr(
+        vision, "_load_vlm", lambda model, device: (object(), object())
+    )
+    gens: list[Path] = []
+
+    def fake_generate(
+        model: Any, processor: Any, paths: Any, prompt: str, *, max_new_tokens: int = 256
+    ) -> str:
+        gens.append(Path(paths[0]))
+        return _vlm_json(discrepancy=False, traits="tall pale humanoid")
+
+    monkeypatch.setattr(vision, "_generate_for_images", fake_generate)
+    report = vision.reconcile_character_profiles(
+        project,
+        manifest,
+        settings=make_settings(vision_device="cpu"),
+        # A display name normalizes to the slug: Zeke is never touched.
+        characters=["levi ackerman"],
+    )
+    assert set(report) == {"levi_ackerman"}
+    assert [p.name for p in gens] == [
+        "levi_ackerman_settei.jpg",
+        "levi_ackerman_1.jpg",
+    ]
+    # An explicit empty subset audits nobody (the caller asked for a
+    # specific subset, and this one is empty).
+    gens.clear()
+    report = vision.reconcile_character_profiles(
+        project,
+        manifest,
+        settings=make_settings(vision_device="cpu"),
+        characters=[],
+    )
+    assert report == {}
+    assert gens == []
 
 
 def test_reconcile_performs_the_vram_handshake_on_cuda(
@@ -616,8 +744,10 @@ def test_reconcile_performs_the_vram_handshake_on_cuda(
     )
     monkeypatch.setattr(
         vision,
-        "_generate_for_image",
-        lambda model, processor, path, prompt: events.append("gen")
+        "_generate_for_images",
+        lambda model, processor, paths, prompt, *, max_new_tokens=256: events.append(
+            "gen"
+        )
         or _vlm_json(discrepancy=False),
     )
     vision.reconcile_character_profiles(
@@ -694,14 +824,16 @@ def test_reconcile_rejects_wrong_reference_and_refetches_candidates(
     ]
     prompts: list[str] = []
 
-    def fake_generate(model: Any, processor: Any, path: Any, prompt: str) -> str:
+    def fake_generate(
+        model: Any, processor: Any, paths: Any, prompt: str, *, max_new_tokens: int = 256
+    ) -> str:
         prompts.append(prompt)
         return responses[len(prompts) - 1]
 
     monkeypatch.setattr(
         vision, "_load_vlm", lambda model, device: (object(), object())
     )
-    monkeypatch.setattr(vision, "_generate_for_image", fake_generate)
+    monkeypatch.setattr(vision, "_generate_for_images", fake_generate)
     cand_a = tmp_path / "cand_a.jpg"
     cand_b = tmp_path / "cand_b.jpg"
     cand_a.write_bytes(_PNG)
@@ -781,14 +913,16 @@ def test_reconcile_rejected_ref_leaves_no_reference_when_candidates_fail(
     ]
     calls: list[str] = []
 
-    def fake_generate(model: Any, processor: Any, path: Any, prompt: str) -> str:
+    def fake_generate(
+        model: Any, processor: Any, paths: Any, prompt: str, *, max_new_tokens: int = 256
+    ) -> str:
         calls.append(prompt)
         return responses[len(calls) - 1]
 
     monkeypatch.setattr(
         vision, "_load_vlm", lambda model, device: (object(), object())
     )
-    monkeypatch.setattr(vision, "_generate_for_image", fake_generate)
+    monkeypatch.setattr(vision, "_generate_for_images", fake_generate)
     cand_x = tmp_path / "cand_x.jpg"
     cand_x.write_bytes(_PNG)
     monkeypatch.setattr(
@@ -990,6 +1124,83 @@ def test_cast_cli_reconciles_before_casting(
     result = CliRunner().invoke(cli.app, ["cast", str(project_dir), "--no-unload"])
     assert result.exit_code == 0, result.output
     assert calls == [("reconcile",), ("cast",)]
+
+
+def test_cast_cli_character_flag_narrows_reconcile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``studio cast --character X`` passes ``characters=[X]`` into
+    reconcile_character_profiles: re-casting ONE character only re-audits
+    THAT character (the whole cast would cost one VLM load per reference
+    of every other character for nothing)."""
+    project_dir = _write_project(
+        tmp_path,
+        _manifest_dict(
+            characters=["Levi Ackerman", "Zeke Yeager"],
+            character_profiles={"levi_ackerman": "pale slim man"},
+        ),
+        name="cli_cast_narrow",
+    )
+    seen: list[dict[str, Any]] = []
+    monkeypatch.setattr(cli, "get_settings", lambda: make_settings())
+    monkeypatch.setattr(cli, "_comfy_preflight", lambda settings: None)
+    monkeypatch.setattr(cli.vram, "unload_strata", lambda **kw: None)
+    monkeypatch.setattr(cli.vram, "free_comfyui", lambda **kw: None)
+    monkeypatch.setattr(
+        comfy, "default_client", lambda: SimpleNamespace(close=lambda: None)
+    )
+
+    def fake_reconcile(project, manifest, **kw):
+        seen.append(kw)
+        return {}
+
+    monkeypatch.setattr(vision, "reconcile_character_profiles", fake_reconcile)
+    monkeypatch.setattr(comfy, "cast_characters", lambda *a, **kw: [])
+    result = CliRunner().invoke(
+        cli.app,
+        ["cast", str(project_dir), "--character", "Levi Ackerman", "--no-unload"],
+    )
+    assert result.exit_code == 0, result.output
+    assert seen and seen[0]["characters"] == ["Levi Ackerman"]
+
+
+def test_cast_cli_from_profile_forces_the_z_image_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``studio cast --from-profile`` passes ``ignore_refs=True`` into
+    cast_characters: the Z-Image-Turbo text-only profile route is taken
+    EVEN when 00_refs/ holds references (the web reference is bad; the
+    Director's character_profiles sheet is the only trustworthy source)."""
+    project_dir = _write_project(
+        tmp_path,
+        _manifest_dict(
+            characters=["Levi Ackerman"],
+            character_profiles={"levi_ackerman": "pale slim man"},
+        ),
+        name="cli_cast_from_profile",
+    )
+    cast_kwargs: list[dict[str, Any]] = []
+    monkeypatch.setattr(cli, "get_settings", lambda: make_settings())
+    monkeypatch.setattr(cli, "_comfy_preflight", lambda settings: None)
+    monkeypatch.setattr(cli.vram, "unload_strata", lambda **kw: None)
+    monkeypatch.setattr(cli.vram, "free_comfyui", lambda **kw: None)
+    monkeypatch.setattr(
+        comfy, "default_client", lambda: SimpleNamespace(close=lambda: None)
+    )
+    monkeypatch.setattr(
+        vision, "reconcile_character_profiles", lambda project, manifest, **kw: {}
+    )
+
+    def fake_cast(*args, **kwargs):
+        cast_kwargs.append(kwargs)
+        return []
+
+    monkeypatch.setattr(comfy, "cast_characters", fake_cast)
+    result = CliRunner().invoke(
+        cli.app, ["cast", str(project_dir), "--from-profile", "--no-unload"]
+    )
+    assert result.exit_code == 0, result.output
+    assert cast_kwargs and cast_kwargs[0]["ignore_refs"] is True
 
 
 def test_cast_cli_prints_per_character_reconcile_summary(

@@ -277,7 +277,7 @@ def test_environment_prompt_constants() -> None:
     assert "{description}" in comfy.ENVIRONMENT_ANCHOR_PROMPT
     assert "zero people" in comfy.ENVIRONMENT_ANCHOR_PROMPT
     assert comfy.ENVIRONMENT_ANCHOR_PROMPT.startswith(
-        "Ultra-photorealistic 35mm cinema empty location plate"
+        "Ultra-photorealistic wide establishing landscape photograph"
     )
     # ENV_SAFE_NEGATIVE extends the v2v safe negative with people blockers
     # plus the scene-noun word-trap blockers (adult_gon_vs_meruem v5: "zero

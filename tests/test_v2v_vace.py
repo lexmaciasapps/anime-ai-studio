@@ -1433,13 +1433,16 @@ def test_v2v_safe_negative_blocks_2d_artifacts_and_text() -> None:
     gloves on a bare-knuckle cast, split collages, inset faces, floating
     disembodied heads, duplicate characters). scene_06 came out a
     split-screen diptych with Pixar eyes; the gon_vs_pitou_v5 keyframes kept
-    2D faces pasted onto the translation."""
+    2D faces pasted onto the translation. The asta_yuno_vs_licht plates grew
+    clapperboards and movie slates from the prompts' "cinema"/"location
+    plate" jargon, so the physical film-production objects are named too."""
     assert comfy.V2V_SAFE_NEGATIVE == (
         "2d, anime, anime face, lineart, cel shading, flat color, cartoon, "
         "illustration, drawing, 3d cgi, split screen, diptych, collage, two "
         "panels, oversized eyes, doll face, subtitles, watermark, text, "
         "boxing gloves, split collage, inset face, floating disembodied head, "
-        "duplicate character, camera, cinema camera, tripod, film crew, "
+        "duplicate character, clapperboard, movie slate, clapboard, film "
+        "slate, director board, camera, cinema camera, tripod, film crew, "
         "production equipment"
     )
 
@@ -1890,6 +1893,53 @@ def test_cast_characters_actor_first_generates_z_image_portrait_from_profile(
     latent = comfy.find_nodes_by_class(workflow, "EmptySD3LatentImage")[0]
     assert workflow[latent]["inputs"]["width"] == comfy.Z_IMAGE_WIDTH
     assert workflow[latent]["inputs"]["height"] == comfy.Z_IMAGE_HEIGHT
+
+
+def test_cast_characters_ignore_refs_takes_z_image_route_despite_refs(
+    tmp_path: Path,
+) -> None:
+    """``ignore_refs=True`` (``studio cast --from-profile``) takes the
+    Z-Image-Turbo text-only profile route EVEN WHEN 00_refs/ holds
+    references: the web reference is bad and the Director's
+    ``character_profiles`` sheet is the only trustworthy source. The refs
+    are never uploaded (the Qwen Edit cast never runs) and survive on
+    disk untouched — only the portrait is replaced."""
+    project = _v2v_cast_project(tmp_path, v2v_mode=False)
+    (project / "00_refs").mkdir()
+    # A settei sheet + a numbered photo on disk: the reference route WOULD
+    # normally win, but ignore_refs forces the profile route.
+    (project / "00_refs" / "nefer_pitou_settei.jpg").write_bytes(png_bytes())
+    (project / "00_refs" / "nefer_pitou_1.jpg").write_bytes(png_bytes())
+    # Z-Image-Turbo saves through node "9" (the Qwen Edit cast uses "195").
+    client, state = make_comfy_mock(view_content=png_bytes(), save_node="9")
+    results = comfy.cast_characters(
+        project,
+        ["Nefer Pitou"],
+        settings=make_settings(),
+        client=client,
+        character_profiles={
+            "nefer_pitou": "12-year-old girl. Pale skin, white hair, red eyes"
+        },
+        ignore_refs=True,
+    )
+    assert [result.status for result in results] == ["cast"]
+    real = project / "00_refs" / "nefer_pitou_real.png"
+    assert real.read_bytes() == png_bytes()
+    # TEXT-ONLY cast despite the refs: no upload, exactly one Z-Image prompt.
+    assert state["uploads"] == 0
+    assert state["prompts"] == 1
+    workflow = state["workflows"][0]
+    assert comfy.find_nodes_by_class(workflow, "EmptySD3LatentImage")
+    positive, _negative = comfy.z_image_text_encode_nodes(workflow)
+    text = workflow[positive]["inputs"]["text"]
+    assert "12-year-old girl" in text
+    # The sheet-fidelity clause rides in the prompt (asta_yuno_vs_licht:
+    # youthful faces aged into wrinkles on the text-only route).
+    assert "Follow the character sheet EXACTLY" in text
+    assert "never add wrinkles" in text
+    # The refs survive untouched on disk.
+    assert (project / "00_refs" / "nefer_pitou_settei.jpg").is_file()
+    assert (project / "00_refs" / "nefer_pitou_1.jpg").is_file()
 
 
 def test_cast_characters_strict_v2v_profile_does_not_trigger_z_image_cast(

@@ -1329,8 +1329,14 @@ def cast_episode(
         )
         from studio.vision import reconcile_character_profiles
 
+        # Re-casting ONE character only re-audits THAT character (the whole
+        # cast would cost one VLM load per reference for nothing).
         reconcile_character_profiles(
-            project_dir, manifest, settings=settings, no_unload=no_unload
+            project_dir,
+            manifest,
+            settings=settings,
+            no_unload=no_unload,
+            characters=[character] if character else None,
         )
     client = comfy.default_client()
     try:
