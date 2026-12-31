@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -155,10 +156,12 @@ def _h3_native_line(duration: int) -> str:
     The trailer micro-shot rules (24-32 cuts of 1.0-2.8 s) and the native
     multi-shot blocks contradict each other; the Qwen4 trailer run saved 14
     micro-scenes because of it. In h3_native mode this line is the single
-    pacing authority the Director obeys: a few 8-12 s native blocks, every
-    scene carrying its own 6-section ``h3_script``, and the cast listed in
-    the exact order the scene ``character_refs`` will use (the
-    ``reversed_character_refs`` lint rule burned three attempts on that run).
+    pacing authority the Director obeys: a duration-scaled budget of 2-8
+    native blocks (~11-12 s ideal each; targets >= 60 s must sum STRICTLY
+    above 60 s), every scene carrying its own 6-section ``h3_script``, and
+    the cast listed in the exact order the scene ``character_refs`` will
+    use (the ``reversed_character_refs`` lint rule burned three attempts on
+    that run).
 
     The BLOCKBUSTER NATIVE VFX tail unlocks the anime-blockbuster aesthetic
     the H3_MULTISHOT_RULES subsection defines: controlled energy eyes,
@@ -166,11 +169,28 @@ def _h3_native_line(duration: int) -> str:
     shots), interactive VFX lighting bounce, kinetic camera physics, and the
     multi-state casting / evolving-plate / chained-FL2VA optional fields.
     """
+    # Dynamic block budget: an ideal native block runs ~11-12 s, clamped to
+    # the linter's [2, _H3_NATIVE_MAX_SCENES] scene window. The old fixed
+    # "3 blocks (2 to 4 maximum)" head shipped short reels for long targets
+    # (a 65 s reel needs ~6 blocks); the beat band brackets the ideal so
+    # the min..max block window can always realize the target total.
+    target_blocks = max(2, min(8, math.ceil(duration / 12.0)))
+    min_blocks = max(2, target_blocks - 1)
+    max_blocks = min(8, target_blocks + 1)
+    beat_lo = math.floor(duration / max_blocks)
+    beat_hi = math.ceil(duration / min_blocks)
+    pacing = (
+        f"generate {target_blocks} native multi-shot blocks "
+        f"({min_blocks} to {max_blocks}), each ONE continuous beat of "
+        f"{beat_lo:.1f}-{beat_hi:.1f} s, summing to about {duration} seconds"
+    )
+    if duration >= 60:
+        # TikTok only monetizes reels longer than 60 s (the same rule the
+        # v2v director enforces): a >=60 s target must land strictly above.
+        pacing += " (STRICTLY >= 61 s when Target duration >= 60 s)"
     return (
-        "Dialogue engine: h3_native — TOTAL PACING OVERRIDE: generate "
-        "3 native multi-shot blocks (2 to 4 maximum), each ONE continuous "
-        "beat of 8.0-12.0 s, summing to about "
-        f"{duration} seconds; NEVER write 10-32 short tts-style micro-scenes "
+        "Dialogue engine: h3_native — TOTAL PACING OVERRIDE: "
+        f"{pacing}; NEVER write 10-32 short tts-style micro-scenes "
         "of 1.5-2.8 s. Fill 'h3_script' in EVERY scene with the official "
         "6-section H3-Context-IR script: 'subject_definitions:', 'summary:', "
         "'retention_analysis:', 'detailed_description:' with 3-4 shots "

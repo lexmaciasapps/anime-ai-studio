@@ -507,3 +507,23 @@ def test_h3_native_line_mentions_the_new_tools_and_never_mmaudio() -> None:
         assert token in line, token
     assert "MMAudio" not in line
     assert "50-70%" not in line
+
+
+def test_h3_native_line_scales_the_block_budget_with_duration() -> None:
+    """A >60 s target needs a proportional block budget: the old fixed
+    "3 blocks (2 to 4 maximum)" line made the Director ship short reels
+    for e.g. --duration 65 (~6 blocks of ~11 s are needed). Short reels
+    keep the legacy 8.0-12.0 s beat band and never get the 61 s clause."""
+    line = director._h3_native_line(65)
+    assert (
+        "generate 6 native multi-shot blocks (5 to 7), each ONE continuous "
+        "beat of 9.0-13.0 s, summing to about 65 seconds "
+        "(STRICTLY >= 61 s when Target duration >= 60 s)" in line
+    )
+    assert "2 to 4 maximum" not in line
+    short = director._h3_native_line(24)
+    assert (
+        "generate 2 native multi-shot blocks (2 to 3), each ONE continuous "
+        "beat of 8.0-12.0 s, summing to about 24 seconds" in short
+    )
+    assert "STRICTLY >= 61 s" not in short

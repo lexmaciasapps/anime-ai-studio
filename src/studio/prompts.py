@@ -367,9 +367,11 @@ H3_MULTISHOT_RULES = """\
   scene's video AND its audio (dialogue, foley, ambience) in a single native
   A/V pass. There is no separate TTS, foley or keyframe stage for these
   scenes — write every scene as a self-contained cinematic beat.
-- A native reel is SHORT and DENSE: 2-3 multi-shot scenes (never fewer
-  than 2), each ONE continuous beat of 5-15 seconds, summing to 15-95
-  seconds total. Never write tts-style 1.5-2.8 s cut scenes here.
+- A native reel is SHORT and DENSE: 2-8 multi-shot scenes (never fewer
+  than 2; scale the block count to match the target duration — e.g.,
+  3 blocks for ~35 s, 5-6 blocks for ~65 s), each ONE continuous beat
+  of 5-15 seconds, summing to 15-95 seconds total. Never write tts-style
+  1.5-2.8 s cut scenes here.
 - WRITE h3_script DIRECTLY: for EVERY scene, fill the `h3_script` field
   yourself with the official 6-section H3-Context-IR script — six
   blank-line-separated sections, each opening with its exact label:
