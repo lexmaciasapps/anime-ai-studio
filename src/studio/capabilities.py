@@ -302,6 +302,44 @@ def _static_catalog() -> dict[str, list[dict[str, Any]]]:
                 when_not_to_use="When you need per-scene candidates, per-scene QA or scene-level re-renders.",
                 requires_workflow="minimax_h3_continuum",
             ),
+            _option(
+                "strict_v2v",
+                scope="render",
+                type_="bool",
+                default=False,
+                what_it_does=(
+                    "Pins the Bloque 7 frame-first chain (v2v_mode=True): every "
+                    "keyframe transforms its source frame directly through Wan "
+                    "VACE and casting rides the source frames — the default "
+                    "from-video route instead casts live-action actors from the "
+                    "character_profiles sheets (Live-Action Actor-First)."
+                ),
+                when_to_use=(
+                    "The source video's composition/pose IS the look you want "
+                    "preserved exactly (concert footage, fight choreography)."
+                ),
+                when_not_to_use=(
+                    "When you want a fresh live-action cast reinterpreting the "
+                    "source — that is the Actor-First default (strict_v2v=False)."
+                ),
+                requires_workflow="wan_vace",
+            ),
+            _option(
+                "chain_last_frame",
+                scope="scene",
+                type_="bool",
+                default=False,
+                what_it_does=(
+                    "Chained hybrid route: with a backward continue_from_scene, "
+                    "the scene skips its own keyframe — the PREVIOUS clip's last "
+                    "frame is extracted and fed to MiniMax H3 FL2VA as the start "
+                    "keyframe, so the chain continues from the real animated "
+                    "end-state."
+                ),
+                when_to_use="Consecutive scenes of one continuous action (a slash, a chase) that must not jump.",
+                when_not_to_use="Scenes without a backward continue_from_scene reference, or non-H3 backends.",
+                requires_workflow="minimax_h3_fl2va",
+            ),
         ],
         "visual_presets": [
             _option(
@@ -351,6 +389,22 @@ def _static_catalog() -> dict[str, list[dict[str, Any]]]:
                 when_to_use="Final TikTok delivery where the platform frame is the format.",
                 when_not_to_use="Drafts you still want to re-frame, or 16:9 deliverables.",
             ),
+            _option(
+                "cinema_grade",
+                scope="assemble",
+                type_="bool",
+                default=True,
+                what_it_does=(
+                    "The Bloque 6 35mm grade (contrast/saturation shaping, "
+                    "vignette, fine film grain) applied to every clip before "
+                    "subtitles burn in; the CLI flag is --no-cinema-grade."
+                ),
+                when_to_use="Default for story/trailer reels — it is the cinematic baseline.",
+                when_not_to_use=(
+                    "Clean AI-VFX looks (pair with blockbuster_vfx) or when the "
+                    "grade_preset already owns the look and grain would double up."
+                ),
+            ),
         ],
         "framing_and_subtitles": [
             _option(
@@ -379,9 +433,61 @@ def _static_catalog() -> dict[str, list[dict[str, Any]]]:
                 type_="enum",
                 values=list(SUBTITLE_STYLES),
                 default="karaoke",
-                what_it_does="Burned-in subtitle look: word-level karaoke, clean cinema lines, or none.",
-                when_to_use="karaoke for high-energy reels; cinema for dialogue-driven trailers; none for silent/VFX cuts.",
-                when_not_to_use="When the audience reads diegetic text in-frame already.",
+                value="karaoke",
+                what_it_does=(
+                    "Word-level karaoke captions: a yellow base line with the "
+                    "active word highlighted in cyan, synced word by word via "
+                    "faster-whisper — the high-energy TikTok/Reels look."
+                ),
+                when_to_use=(
+                    "Hook-driven, fast-paced reels where synced captions carry "
+                    "the rhythm and reward sound-off scrolling."
+                ),
+                when_not_to_use=(
+                    "Dialogue-driven trailers that read better with clean lines "
+                    "(cinema), or silent/VFX cuts (none)."
+                ),
+            ),
+            _option(
+                "subtitle_style",
+                scope="assemble",
+                type_="enum",
+                values=list(SUBTITLE_STYLES),
+                default="karaoke",
+                value="cinema",
+                what_it_does=(
+                    "Clean cinema subtitle lines: a single centered line of text "
+                    "without word-level highlighting — the classic film/trailer "
+                    "caption look."
+                ),
+                when_to_use=(
+                    "Dialogue-driven trailers and narrative reels where the "
+                    "subtitles should stay quiet and readable."
+                ),
+                when_not_to_use=(
+                    "High-energy buzz cuts — karaoke's active-word highlight "
+                    "reads faster there."
+                ),
+            ),
+            _option(
+                "subtitle_style",
+                scope="assemble",
+                type_="enum",
+                values=list(SUBTITLE_STYLES),
+                default="karaoke",
+                value="none",
+                what_it_does=(
+                    "No burned-in subtitles at all — the assembler skips the "
+                    "captions.ass burn entirely."
+                ),
+                when_to_use=(
+                    "Silent cuts, pure VFX/score reels, or when the audience "
+                    "reads diegetic in-frame text."
+                ),
+                when_not_to_use=(
+                    "Any reel that needs captions for sound-off scrolling (most "
+                    "TikTok/Reels/Shorts)."
+                ),
             ),
             _option(
                 "subtitle_language",
@@ -396,6 +502,19 @@ def _static_catalog() -> dict[str, list[dict[str, Any]]]:
                 ),
                 when_to_use="Japanese-narrated reels targeted at an EN/ES audience.",
                 when_not_to_use="en/es reels — leave it null.",
+            ),
+            _option(
+                "show_hook",
+                scope="project",
+                type_="bool",
+                default=True,
+                what_it_does=(
+                    "Whether hook_text_overlay is burned into the karaoke "
+                    "subtitles (the first-seconds hook line). False drops the "
+                    "hook for a cleaner opening."
+                ),
+                when_to_use="Default for hook-driven reels — the first 2.8s overlay is the scroll-stopper.",
+                when_not_to_use="Cinema-style or silent cuts where the opening line would cheapen the look.",
             ),
         ],
         "casting_and_continuity": [
@@ -465,6 +584,27 @@ def _static_catalog() -> dict[str, list[dict[str, Any]]]:
                 ),
                 when_to_use="trailer for action/hype reels; story for narrative episodes.",
                 when_not_to_use="Mixing both in one episode — the pacing rules contradict.",
+            ),
+            _option(
+                "body_sheets",
+                scope="cast",
+                type_="bool",
+                default=False,
+                what_it_does=(
+                    "Also renders a headless full-body costume sheet "
+                    "(00_refs/<slug>_body.png) per cast portrait, for Ref2VA "
+                    "wardrobe/silhouette reference. The API accepts it via the "
+                    "body_sheets cast flag; copies of an existing sheet are "
+                    "one click in the web UI."
+                ),
+                when_to_use=(
+                    "H3 Ref2VA episodes where wardrobe/silhouette continuity "
+                    "matters (the body sheet is the costume reference)."
+                ),
+                when_not_to_use=(
+                    "Plain I2V/Qwen Edit casts — the face portrait is the only "
+                    "reference they consume."
+                ),
             ),
         ],
         "quality_and_selection": [
@@ -568,6 +708,49 @@ def _static_catalog() -> dict[str, list[dict[str, Any]]]:
                 when_to_use="After any candidates > 1 render — the winner is always a human decision.",
                 when_not_to_use="Single-candidate renders (nothing to pick).",
             ),
+            _option(
+                "depth_mode",
+                scope="render",
+                type_="enum",
+                values=["lite", "full"],
+                default="lite",
+                what_it_does=(
+                    "FASE B depth-ControlNet model patch for character-less "
+                    "pre-vis keyframes: 'lite' is the 8-step distilled "
+                    "ControlNet the workflow installs; 'full' is the "
+                    "full-quality variant (slower, sharper depth edges)."
+                ),
+                when_to_use="Pre-vis passes (--previs) on character-less spatial frames.",
+                when_not_to_use="No previs pass — the patch only touches pre-vis keyframes.",
+                requires_workflow="depth_control",
+            ),
+            _option(
+                "fast_nvenc",
+                scope="assemble",
+                type_="bool",
+                default=False,
+                what_it_does=(
+                    "Switches the final encode to h264_nvenc (GPU) with an "
+                    "automatic libx264 fallback; the default is libx264 HQ "
+                    "(-preset slow -crf 16), slower but smaller/cleaner."
+                ),
+                when_to_use="Iterating on the assembly many times — GPU encode is much faster.",
+                when_not_to_use="Final delivery where file size/quality beat iteration speed.",
+            ),
+            _option(
+                "stop_after_images",
+                scope="build",
+                type_="bool",
+                default=False,
+                what_it_does=(
+                    "Builds ONLY the keyframes (stage=images) and stops: review "
+                    "them with studio inspect, mark bad scenes needs_redo, then "
+                    "run build again to animate. No clips, foley, music, tts, "
+                    "subtitles or assembly."
+                ),
+                when_to_use="GPU-budget sessions where you want to review keyframes before animating.",
+                when_not_to_use="End-to-end builds you want finished in one run.",
+            ),
         ],
         "audio_and_pacing": [
             _option(
@@ -625,6 +808,137 @@ def _static_catalog() -> dict[str, list[dict[str, Any]]]:
                 when_to_use="Always — it is the platform-safe delivery standard.",
                 when_not_to_use="n/a (fixed).",
             ),
+            _option(
+                "trim_start_sec",
+                scope="scene",
+                type_="float",
+                default=0.0,
+                rng="0-5",
+                what_it_does=(
+                    "Assembly trim: seconds skipped from the head of the "
+                    "scene's clip (video AND audio) — dead frames never reach "
+                    "the reel and the subtitle alignment whispers the trimmed "
+                    "window."
+                ),
+                when_to_use="Clips with dead lead-in frames (fade-in, static heads).",
+                when_not_to_use="Clips that start on the action — trimming eats it.",
+            ),
+            _option(
+                "trim_end_sec",
+                scope="scene",
+                type_="float",
+                default=0.0,
+                rng="0-5",
+                what_it_does=(
+                    "Assembly trim: seconds cut from the tail of the scene's "
+                    "clip; the effective duration becomes "
+                    "clip_dur - trim_start_sec - trim_end_sec. Trims that "
+                    "would leave no playable clip are rejected at assembly."
+                ),
+                when_to_use="Clips with dead tail frames (freeze, drift after the beat).",
+                when_not_to_use="The tail carries the scene's last beat — trimming cuts it.",
+            ),
+            _option(
+                "impact_timestamps_sec",
+                scope="scene",
+                type_="list-of-float",
+                default=[],
+                what_it_does=(
+                    "Impact FX: seconds — relative to the scene's CONTENT "
+                    "start (black lead excluded) — where the assembly fires a "
+                    "brightness flash (0.085 s) plus a 0.22 s micro-shake."
+                ),
+                when_to_use="Pinned hit moments (a slash landing, a reveal) that need a visual punch.",
+                when_not_to_use="Ambient/dialogue scenes — flashes would cheapen them.",
+            ),
+            _option(
+                "music_start_sec",
+                scope="project",
+                type_="float",
+                default=0.0,
+                rng=">=0",
+                what_it_does=(
+                    "Reactive score: seconds of SILENCE at the head of the "
+                    "reel before the music bed starts (the bed is delayed, "
+                    "faded in over 0.35 s and padded back to full duration)."
+                ),
+                when_to_use="Cold opens where the first seconds should ride dialogue/SFX alone.",
+                when_not_to_use="Hook-driven reels — the bed from frame zero is the scroll-stopper.",
+            ),
+            _option(
+                "music_volume",
+                scope="scene",
+                type_="float-or-null",
+                default=None,
+                rng="0-2",
+                what_it_does=(
+                    "Reactive score: per-scene music-bed gain override for "
+                    "that scene's content window (acts that need a "
+                    "louder/softer bed). None keeps the reel-wide bed gain."
+                ),
+                when_to_use="One act needs the score to swell or recede without touching the whole bed.",
+                when_not_to_use="Uniform scoring — the project/CLI-wide gain already owns it.",
+            ),
+            _option(
+                "black_lead_sec",
+                scope="scene",
+                type_="float",
+                default=0.0,
+                rng="0-2",
+                what_it_does=(
+                    "Seconds of black screen prepended to the scene before "
+                    "its content starts (dip-to-black breathing room between "
+                    "scenes); the scene audio is delayed and every downstream "
+                    "offset shifts with it."
+                ),
+                when_to_use="Act breaks / time jumps that deserve a breath before the cut lands.",
+                when_not_to_use="Buzzy pacing — tight cuts are the whole point there.",
+            ),
+            _option(
+                "fade_in_sec",
+                scope="scene",
+                type_="float",
+                default=0.0,
+                rng="0-0.5",
+                what_it_does=(
+                    "Seconds of fade-in from black applied to the scene's "
+                    "video track only (no duration change): 0.0 keeps hard "
+                    "cuts, small values give dip-to-black transitions."
+                ),
+                when_to_use="Softening a scene entry without touching the timeline.",
+                when_not_to_use="Hard-cut styles — the fade would read as a mistake.",
+            ),
+            _option(
+                "foley_source",
+                scope="build",
+                type_="enum",
+                values=["auto", "mmaudio", "h3"],
+                default="auto",
+                what_it_does=(
+                    "Which sound-design source owns the foley bed: 'auto' "
+                    "runs MMAudio when its workflow is installed and no H3 "
+                    "native audio replaces it; 'mmaudio' always runs the "
+                    "MMAudio pass; 'h3' never runs it (H3 native audio is "
+                    "the foley source)."
+                ),
+                when_to_use="'auto' for normal builds; pin 'h3' on native-audio episodes.",
+                when_not_to_use="'mmaudio' on h3_native episodes — it would double the sound design.",
+                requires_workflow="mmaudio",
+            ),
+            _option(
+                "no_music",
+                scope="assemble",
+                type_="bool",
+                default=False,
+                what_it_does=(
+                    "Clean-audio build: skips the ACE-Step render AND the "
+                    "music bed entirely (no real bed, no synthesized "
+                    "drone/rain fallback) — the reel keeps its audio tracks "
+                    "only."
+                ),
+                when_to_use="Dialogue/SFX-driven reels where any bed would muddy the mix.",
+                when_not_to_use="Episodes that want a score — the bed is the emotional floor.",
+            ),
         ],
     }
 
@@ -648,6 +962,9 @@ _COMMANDS: dict[str, str] = {
     "upscale": "RealESRGAN x2 neural pass over rendered clips.",
     "validate": "Validate a project manifest against the schema + linter.",
     "inspect": "Show a project's scene/asset status table.",
+    "upload": "Push the reel: TikTok inbox draft (default), or --platform youtube|all "
+    "(YouTube Data API v3 resumable upload with --privacy/--category/--publish-at).",
+    "auth-youtube": "Authorize YouTube via OAuth2 (loopback server) and store the local token.",
 }
 
 

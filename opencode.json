@@ -1,14 +1,16 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "mcp": {
-    "anime-studio": {
-      "type": "local",
-      "command": [
-        "uv",
-        "run",
-        "studio-mcp"
-      ],
-      "enabled": true
+    "servers": {
+      "anime-studio": {
+        "type": "local",
+        "command": [
+          "uv",
+          "run",
+          "studio-mcp"
+        ],
+        "protocol": "2026-07-28"
+      }
     }
   }
 }

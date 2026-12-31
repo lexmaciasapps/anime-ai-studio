@@ -1,0 +1,58 @@
+@import "tailwindcss";
+
+/* Dark Studio Pro tokens (Fase 2B): #0b0c10 canvas, #13151c/#1b1e28 surfaces,
+   #262a38 hairline borders, indigo/cyan accents, mono for slugs/timestamps. */
+@theme {
+  --color-studio-bg: #0b0c10;
+  --color-studio-surface: #13151c;
+  --color-studio-raised: #1b1e28;
+  --color-studio-border: #262a38;
+  --color-studio-border-strong: #3a3f52;
+  --color-studio-muted: #8b91a7;
+  --color-studio-text: #c9cede;
+  --color-studio-bright: #eef0f8;
+  --font-mono: ui-monospace, "SF Mono", "Cascadia Code", "JetBrains Mono",
+    Menlo, Consolas, monospace;
+}
+
+html {
+  background: #0b0c10;
+  color-scheme: dark;
+}
+
+body {
+  background: var(--color-studio-bg);
+  color: var(--color-studio-text);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Thin dark scrollbars everywhere (log drawer, scene lists). */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #262a38 transparent;
+}
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+*::-webkit-scrollbar-thumb {
+  background: #262a38;
+  border-radius: 4px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+input[type="range"] {
+  accent-color: #6366f1;
+}
+
+/* Native selects keep the dark surface in every browser. */
+select {
+  background-color: var(--color-studio-raised);
+  color: var(--color-studio-text);
+}
+select option {
+  background-color: var(--color-studio-raised);
+  color: var(--color-studio-text);
+}

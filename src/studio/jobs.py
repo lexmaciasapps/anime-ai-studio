@@ -32,6 +32,7 @@ from typing import Any
 #: non-empty string so new pipeline stages need no schema change).
 JOB_KINDS: tuple[str, ...] = (
     "create_episode",
+    "create_from_video",
     "refs",
     "revise",
     "cast",

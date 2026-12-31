@@ -13,6 +13,11 @@ __pycache__/
 .tiktok_token.json
 .youtube_token.json
 
+# Web UI (Fase 2B): dependencies + production build. Rebuild with
+# `cd web && npm install && npm run build` (the backend serves web/dist/).
+web/node_modules/
+web/dist/
+
 # Assets pesados generados por IA (NO se suben a GitHub)
 projects/*/00_refs/*
 projects/*/00_source/*

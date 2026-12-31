@@ -118,6 +118,30 @@ class CreateProjectBody(BaseModel):
     refs_dir: str | None = None
 
 
+class FromVideoBody(BaseModel):
+    """POST /api/projects/from-video — mirrors ``mcp_server.create_from_video``."""
+
+    source: str
+    idea: str = ""
+    slug: str | None = None
+    start: str | None = None
+    end: str | None = None
+    lang: str = "ja"
+    subtitle_lang: str | None = None
+    aspect: str = "9:16"
+    style: str = "story"
+    strict_v2v: bool = False
+    use_gemini: bool | None = None
+    plan_json: str | None = None
+    grade_preset: str = "none"
+    subtitle_style: str = "karaoke"
+    show_hook: bool = True
+    letterbox: bool = False
+    tiktok_frame: bool = False
+    color_atmosphere: str = ""
+    style_bible: str = ""
+
+
 class ReviseBody(BaseModel):
     feedback: str
     scene_ids: list[int] | None = None
@@ -308,7 +332,10 @@ def create_app(
             image = getattr(scene, "image_path", None)
             if not image:
                 continue
-            rel = _rel_within(project_dir, Path(image))
+            # ``image_path`` is normally project-relative ("01_images/scene_01.png");
+            # resolve it against the project dir before the boundary check.
+            candidate = Path(image) if Path(image).is_absolute() else (project_dir / image)
+            rel = _rel_within(project_dir, candidate)
             if rel and (project_dir / rel).is_file():
                 return f"/api/projects/{project_id}/files/{rel}"
         refs_dir = project_dir / "00_refs"
@@ -430,6 +457,25 @@ def create_app(
 
         record = jm.submit(
             kind="create_episode", project_id=params.get("slug") or "", fn=run, params=params
+        )
+        return record.to_dict()
+
+    @app.post("/api/projects/from-video", status_code=202)
+    def create_project_from_video(body: FromVideoBody) -> dict[str, Any]:
+        """Queue the Bloque 7 v2v adaptation (download + VLM + Director take a while)."""
+        params = body.model_dump()
+
+        def run(emit: Callable[[str], None]) -> dict:
+            emit(f"adapting video: {body.source[:120]}")
+            result = mcp_server.create_from_video(**params)
+            emit("video adaptation complete")
+            return result
+
+        record = jm.submit(
+            kind="create_from_video",
+            project_id=params.get("slug") or "",
+            fn=run,
+            params=params,
         )
         return record.to_dict()
 

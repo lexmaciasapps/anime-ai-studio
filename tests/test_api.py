@@ -233,6 +233,27 @@ class TestProjectsListingAndDetail:
         assert client.get("/api/projects/%2E%2E%2Fsecret").status_code == 404
         assert client.get("/api/projects/%2Fetc").status_code == 404
 
+    def test_thumbnail_url_resolves_relative_keyframe(self, client, project):
+        # ``image_path`` is normally project-relative ("01_images/scene_01.png"):
+        # the listing/detail thumbnail must resolve it against the project dir.
+        manifest_path = project / "manifest.json"
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        data["scenes"][0]["image_path"] = "01_images/scene_01.png"
+        manifest_path.write_text(json.dumps(data), encoding="utf-8")
+        images = project / "01_images"
+        images.mkdir()
+        (images / "scene_01.png").write_bytes(png_bytes())
+
+        expected = "/api/projects/ui_api_ep/files/01_images/scene_01.png"
+        detail = client.get("/api/projects/ui_api_ep")
+        assert detail.status_code == 200
+        assert detail.json()["thumbnail_url"] == expected
+        rows = {
+            row["project_id"]: row
+            for row in client.get("/api/projects").json()["projects"]
+        }
+        assert rows["ui_api_ep"]["thumbnail_url"] == expected
+
 
 class TestProjectPatch:
     def test_patch_title_persists(self, client, project):
@@ -745,6 +766,33 @@ class TestProjectCreation:
         response = client.post("/api/projects", json={"lang": "en"})
         assert response.status_code == 422
 
+    def test_create_from_video_queued(self, client, monkeypatch):
+        created: list[dict] = []
+
+        def fake_create(**kwargs):
+            created.append(kwargs)
+            return {"project_id": kwargs.get("slug") or "v2v_gen", "scenes": 6}
+
+        monkeypatch.setattr(mcp_server, "create_from_video", fake_create)
+        response = client.post(
+            "/api/projects/from-video",
+            json={
+                "source": "https://example.com/clip.mp4",
+                "idea": "A dark fantasy adaptation",
+                "slug": "v2v_ep",
+            },
+        )
+        assert response.status_code == 202
+        data = wait_for_job(client, response.json()["job_id"])
+        assert data["status"] == "completed"
+        assert data["result"]["project_id"] == "v2v_ep"
+        assert created and created[0]["slug"] == "v2v_ep"
+        assert created[0]["source"] == "https://example.com/clip.mp4"
+
+    def test_create_from_video_requires_source(self, client):
+        response = client.post("/api/projects/from-video", json={"idea": "x"})
+        assert response.status_code == 422
+
 
 class TestRootRoute:
     def test_root_reports_api_ready_without_dist(self, client):
@@ -754,3 +802,28 @@ class TestRootRoute:
         response = client.get("/")
         assert response.status_code == 200
         assert response.json()["api"] == "ready"
+
+    def test_root_serves_spa_when_dist_exists(self, client):
+        dist_index = api_module._REPO_ROOT / "web" / "dist" / "index.html"
+        if not dist_index.is_file():
+            pytest.skip("web/dist not built: run `npm run build` in web/")
+        response = client.get("/")
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/html")
+        assert '<div id="root">' in response.text
+
+    def test_spa_fallback_serves_index_for_client_routes(self, client):
+        dist_index = api_module._REPO_ROOT / "web" / "dist" / "index.html"
+        if not dist_index.is_file():
+            pytest.skip("web/dist not built: run `npm run build` in web/")
+        response = client.get("/p/some-episode/scenes")
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/html")
+        assert '<div id="root">' in response.text
+
+    def test_spa_mount_keeps_api_404(self, client):
+        dist_index = api_module._REPO_ROOT / "web" / "dist" / "index.html"
+        if not dist_index.is_file():
+            pytest.skip("web/dist not built: run `npm run build` in web/")
+        response = client.get("/api/does-not-exist")
+        assert response.status_code == 404
