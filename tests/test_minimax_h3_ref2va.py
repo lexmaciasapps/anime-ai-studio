@@ -341,9 +341,9 @@ def test_patch_ref2va_wires_duration_seed_and_fast_route_switches() -> None:
     assert patched[duration_ids[0]]["inputs"]["value"] == 3.5
     noise_id = comfy._require_single(patched, "RandomNoise")
     assert patched[noise_id]["inputs"]["noise_seed"] == 42
-    # Fast route on the PRISM checkpoint: the turbo LoRA stays OFF (the PRISM
-    # distillation is incompatible with it regardless of ``hq``), latent
-    # upscale OFF, factor 1.0.
+    # Fast route on the distilled (TurboFusion) checkpoint: the turbo LoRA
+    # stays OFF (the baked-in distillation is incompatible with it
+    # regardless of ``hq``), latent upscale OFF, factor 1.0.
     turbo = comfy.find_nodes_by_title(patched, "Boolean (Turbo mode)")
     assert len(turbo) == 1
     assert patched[turbo[0]]["inputs"]["value"] is False
@@ -367,7 +367,7 @@ def test_patch_ref2va_hq_disables_turbo_and_enables_the_latent_upscale() -> None
 
 def test_patch_ref2va_upscale_decouples_latent_upscale_from_hq() -> None:
     """``upscale=True`` forces the 1.5x refine pass ON even on the fast route
-    (on the PRISM checkpoint the turbo LoRA stays OFF either way);
+    (on the distilled checkpoint the turbo LoRA stays OFF either way);
     ``upscale=False`` forces it OFF even on the full-quality route (factor
     flattened to 1.0)."""
     fast_up = _patch_ref2va(hq=False, upscale=True)
@@ -384,6 +384,65 @@ def test_patch_ref2va_upscale_decouples_latent_upscale_from_hq() -> None:
     assert hq_no[upscale2[0]]["inputs"]["value"] is False
     factor2 = comfy.find_nodes_by_title(hq_no, "Float (upscale factor)")
     assert hq_no[factor2[0]]["inputs"]["value"] == 1.0
+
+
+def test_patch_ref2va_baked_turbo_checkpoint_keeps_turbo_off_on_fast_route() -> None:
+    """The shipped Ref2VA UNet is the TurboFusion8s distillation: its turbo
+    LoRA must stay OFF on the fast route too (``hq=False``), because the
+    baked-in distillation is incompatible with the turbo switch."""
+    workflow = _ref2va_workflow()
+    unet_ids = comfy.find_nodes_by_class(workflow, "UNETLoader")
+    assert len(unet_ids) == 1
+    assert "TurboFusion8s" in workflow[unet_ids[0]]["inputs"]["unet_name"]
+
+    patched = _patch_ref2va(hq=False)
+    turbo = comfy.find_nodes_by_title(patched, "Boolean (Turbo mode)")
+    assert len(turbo) == 1
+    assert patched[turbo[0]]["inputs"]["value"] is False
+
+
+@pytest.mark.parametrize("marker", ["PRISM", "TuRbOfUsIoN", "FASTH3"])
+def test_patch_ref2va_distilled_marker_keeps_turbo_off_case_insensitively(
+    marker: str,
+) -> None:
+    """The guard matches every distilled family case-insensitively: a
+    fast-route patch on a UNet whose name carries the marker keeps the
+    turbo switch OFF."""
+    workflow = _ref2va_workflow()
+    unet_id = comfy._require_single(workflow, "UNETLoader")
+    workflow[unet_id]["inputs"]["unet_name"] = f"some_{marker}_ckpt.safetensors"
+    patched = comfy.patch_minimax_h3_ref2va_workflow(
+        workflow,
+        ref_images=["levi.png"],
+        prompt="SHOT 1: the soldier launches.",
+        width=576,
+        height=1024,
+        duration_sec=2.5,
+        seed=7,
+        hq=False,
+    )
+    turbo = comfy.find_nodes_by_title(patched, "Boolean (Turbo mode)")
+    assert patched[turbo[0]]["inputs"]["value"] is False
+
+
+def test_patch_ref2va_plain_unet_keeps_turbo_on_fast_route() -> None:
+    """Guard boundary: a UNet WITHOUT a distilled marker keeps the fast/HQ
+    contract — the turbo LoRA is ON on the fast route (``hq=False``)."""
+    workflow = _ref2va_workflow()
+    unet_id = comfy._require_single(workflow, "UNETLoader")
+    workflow[unet_id]["inputs"]["unet_name"] = "minimax_h3_ref2va_base.safetensors"
+    patched = comfy.patch_minimax_h3_ref2va_workflow(
+        workflow,
+        ref_images=["levi.png"],
+        prompt="SHOT 1: the soldier launches.",
+        width=576,
+        height=1024,
+        duration_sec=2.5,
+        seed=7,
+        hq=False,
+    )
+    turbo = comfy.find_nodes_by_title(patched, "Boolean (Turbo mode)")
+    assert patched[turbo[0]]["inputs"]["value"] is True
 
 
 def test_patch_ref2va_pins_sizes_to_32_multiples_and_prunes_the_selector() -> None:

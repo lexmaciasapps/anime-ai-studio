@@ -170,7 +170,7 @@
   },
   "127": {
     "inputs": {
-      "unet_name": "PRISM_DMAD_PDMD_int8.safetensors",
+      "unet_name": "Minimax-h3_SingularityV3_x_10ErosMaxRaw_ref2va_TurboFusion8s_pruned_int8_convrot.safetensors",
       "weight_dtype": "default"
     },
     "class_type": "UNETLoader",

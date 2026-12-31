@@ -1256,7 +1256,10 @@ def patch_minimax_h3_ref2va_workflow(
       ``RandomNoise`` seed.
     - ``hq`` drives the turbo master switch: fast route = "Boolean (Turbo
       mode)" ON (4-step turbo LoRA); HQ route = turbo OFF (full 20-step
-      base). ``upscale`` DECOUPLES the latent upscale from ``hq``: ``None``
+      base). Checkpoints with distillation/turbo already baked in (a
+      ``unet_name`` containing "prism", "turbofusion" or "fasth3",
+      case-insensitive) keep the turbo switch OFF on BOTH routes.
+      ``upscale`` DECOUPLES the latent upscale from ``hq``: ``None``
       follows ``hq`` (HQ = latent upscale ON at factor 1.5, fast route OFF
       at factor 1.0); ``True``/``False`` force it independently.
     """
@@ -1320,19 +1323,23 @@ def patch_minimax_h3_ref2va_workflow(
         raise ValueError(
             f"expected exactly one 'Boolean (Turbo mode)' node, found {len(turbo_ids)}"
         )
-    # The installed PRISM distillation checkpoint is INCOMPATIBLE with the
-    # turbo LoRA (the two-step accelerator collapses the PRISM sampler):
-    # when the UNETLoader loads a PRISM checkpoint the turbo switch stays
-    # OFF regardless of ``hq`` — on PRISM the fast route differs only in
-    # the latent upscale (decoupled above). Any other UNet keeps the
-    # fast/HQ contract.
-    prism_unet = any(
-        "prism"
-        in str(patched[node_id]["inputs"].get("unet_name", "")).lower()
+    # Checkpoints with distillation/turbo already baked in (the PRISM,
+    # TurboFusion and FastH3 families) are INCOMPATIBLE with the turbo
+    # LoRA: the baked-in accelerator collapses the sampler. When the
+    # UNETLoader loads one of them the turbo switch stays OFF regardless
+    # of ``hq`` — on those the fast route differs only in the latent
+    # upscale (decoupled above). Any other UNet keeps the fast/HQ
+    # contract.
+    distilled_markers = ("prism", "turbofusion", "fasth3")
+    distilled_unet = any(
+        any(
+            marker in str(patched[node_id]["inputs"].get("unet_name", "")).lower()
+            for marker in distilled_markers
+        )
         for node_id in find_nodes_by_class(patched, "UNETLoader")
     )
     # Fast route keeps the turbo LoRA ON; HQ runs the full 20-step base.
-    patched[turbo_ids[0]]["inputs"]["value"] = (not hq) and not prism_unet
+    patched[turbo_ids[0]]["inputs"]["value"] = (not hq) and not distilled_unet
 
     # Reference wiring: clean the validated JSON's stale ref slots, then feed
     # the existing LoadImages first and clone only for a third reference.
