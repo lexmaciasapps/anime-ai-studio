@@ -737,7 +737,15 @@ def test_render_environments_derives_phase_from_base_plate(
     assert "night, heavy rain, lightning flashes" in text
     assert "SAME location" in text  # geography/horizon locked
     assert "UNCHANGED" in text
-    assert phase_wf[negative]["inputs"]["prompt"] == comfy.ENV_SAFE_NEGATIVE
+    # The phase negative prompt is the env-safe negative for THIS phase:
+    # the static ENV_SAFE_NEGATIVE plus the castle blockers (neither the
+    # phase prompt nor the base location description mentions a castle).
+    expected = comfy._env_safe_negative(
+        "night, heavy rain, lightning flashes abandoned wooden dojo at dusk"
+    )
+    assert phase_wf[negative]["inputs"]["prompt"] == expected
+    assert expected.startswith(comfy.ENV_SAFE_NEGATIVE)
+    assert "medieval castle, fairytale castle" in expected
 
 
 def test_render_environments_phase_missing_base_fails(

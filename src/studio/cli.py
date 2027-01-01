@@ -260,6 +260,7 @@ def new(
         Literal["tts", "h3_native"],
         typer.Option(
             "--dialogue-engine",
+            metavar="ENGINE",
             help=(
                 "Audio pipeline: 'tts' (default — Qwen3-TTS narration + per-scene "
                 "foley/music beds) or 'h3_native' (MiniMax H3 Ref2VA renders each "
@@ -475,6 +476,20 @@ def from_video(
             ),
         ),
     ] = False,
+    forensic_vision: Annotated[
+        bool,
+        typer.Option(
+            "--forensic-vision",
+            help=(
+                "Enable the Bloque B forensic world-state pass: three "
+                "uncropped frames per segment (15%/50%/85%) go through one "
+                "VLM load and answer a strict-JSON world contract "
+                "(forensic_hint), folded into visual_hint so the Director "
+                "casts from real spatial facts. Off by default; requires "
+                "vision (no effect with --no-vision or VISION_ENABLED=false)."
+            ),
+        ),
+    ] = False,
     strict_v2v: Annotated[
         bool,
         typer.Option(
@@ -531,6 +546,19 @@ def from_video(
             dir_okay=False,
         ),
     ] = None,
+    dialogue_engine: Annotated[
+        Literal["tts", "h3_native"],
+        typer.Option(
+            "--dialogue-engine",
+            metavar="ENGINE",
+            help=(
+                "Audio pipeline: 'tts' synthesizes narration with Qwen3-TTS "
+                "over the clips; 'h3_native' lets MiniMax H3 synthesize the "
+                "dialogue inside each clip's native A/V pass (Gemini plan "
+                "route only — the local Director route stays on 'tts')."
+            ),
+        ),
+    ] = "tts",
     grade_preset: GradePresetOpt = "none",
     subtitle_style: SubtitleStyleOpt = "karaoke",
     show_hook: ShowHookOpt = True,
@@ -714,11 +742,17 @@ def from_video(
             with console.status("fetching source video (planned section only)..."):
                 fetch_source_video(project_dir, source, start=fetch_start, end=fetch_end)
             with console.status("cutting Gemini-planned segments (ffmpeg)..."):
+                seg_overrides: dict[str, float] = {}
+                if dialogue_engine == "h3_native":
+                    # MiniMax H3 native multi-shot blocks run up to 15 s;
+                    # the Wan VACE 5 s planned-window trim would gut them.
+                    seg_overrides["max_seg_sec"] = comfy.H3_MAX_CLIP_SEC
                 segments = extract_planned_segments(
                     project_dir,
                     plan.scenes,
                     section_start_sec=section_start_sec,
                     aspect_ratio=aspect,
+                    **seg_overrides,
                 )
         else:
             with console.status("fetching source video..."):
@@ -730,6 +764,9 @@ def from_video(
                     describe_visuals=not no_vision,
                     max_segments=max_scenes,
                     vision_context=idea,
+                    # --no-vision skips EVERY VLM pass, forensic included:
+                    # the flag is an opt-in on top of the vision route.
+                    forensic_vision=forensic_vision and not no_vision,
                 )
     except (FileNotFoundError, RuntimeError, OSError) as exc:
         console.print(f"[red]from-video failed:[/red] {escape(str(exc))}")
@@ -749,6 +786,7 @@ def from_video(
                 # Live-Action Actor-First default; --strict-v2v opts into the
                 # Bloque 7 frame-first chain.
                 v2v_mode=strict_v2v,
+                dialogue_engine=dialogue_engine,
                 grade_preset=grade_preset,
                 subtitle_style=subtitle_style,
                 show_hook=show_hook,
@@ -763,6 +801,12 @@ def from_video(
             )
             raise typer.Exit(code=1) from exc
     else:
+        if dialogue_engine == "h3_native":
+            console.print(
+                "[yellow]--dialogue-engine h3_native needs the Gemini plan "
+                "route; the local Director route renders with the 'tts' "
+                "engine.[/yellow]"
+            )
         try:
             manifest = generate_v2v_manifest(
                 idea,
@@ -1236,12 +1280,17 @@ def render(
     ],
     stage: Annotated[
         Literal["all", "images", "clips"],
-        typer.Option("--stage", help="Which render stage to run."),
+        typer.Option(
+            "--stage",
+            metavar="STAGE",
+            help="Which render stage to run: 'all' (default), 'images' or 'clips'.",
+        ),
     ] = "all",
     scene: Annotated[
         int | None,
         typer.Option(
             "--scene",
+            metavar="NUM",
             min=1,
             help="Process only this scene, even if it is already rendered.",
         ),
@@ -1258,16 +1307,18 @@ def render(
         int | None,
         typer.Option(
             "--width",
+            metavar="PX",
             min=64,
-            help="Clip width (Wan/H3 backends; default follows aspect ratio and --hq).",
+            help="Clip width (Wan/H3 backends; min 64; default follows aspect ratio and --hq).",
         ),
     ] = None,
     height: Annotated[
         int | None,
         typer.Option(
             "--height",
+            metavar="PX",
             min=64,
-            help="Clip height (Wan/H3 backends; default follows aspect ratio and --hq).",
+            help="Clip height (Wan/H3 backends; min 64; default follows aspect ratio and --hq).",
         ),
     ] = None,
     hq: Annotated[
@@ -1309,6 +1360,7 @@ def render(
         Literal["auto", "wan", "minimax_h3", "minimax_h3_ref2va"],
         typer.Option(
             "--backend",
+            metavar="BACKEND",
             help=(
                 "Clip video backend: 'auto' (default) uses MiniMax H3 when its "
                 "workflows are installed — hybrid per-scene routing: scenes with "
@@ -1324,6 +1376,48 @@ def render(
             ),
         ),
     ] = "auto",
+    h3_model: Annotated[
+        Literal["workflow", "prism", "nvfp4", "singularity"],
+        typer.Option(
+            "--h3-model",
+            metavar="MODEL",
+            help=(
+                "MiniMax H3 Ref2VA checkpoint preset: 'workflow' (default) "
+                "renders whatever workflows/minimax_h3_ref2va_api.json "
+                "carries; 'prism' (8 steps, euler/beta, turbo LoRA OFF), "
+                "'nvfp4' (20 steps HQ / 4-step turbo LoRA fast route) and "
+                "'singularity' (8 steps, euler/beta, turbo LoRA OFF) pin the "
+                "checkpoint AND its validated sampler/scheduler/steps, so "
+                "the render no longer depends on the disk state."
+            ),
+        ),
+    ] = "workflow",
+    sigma_shift_video: Annotated[
+        float | None,
+        typer.Option(
+            "--sigma-shift-video",
+            metavar="VALUE",
+            help=(
+                "MiniMax H3 sigma-shift video strength for Ref2VA renders "
+                "(>= 0; continuum default 12.0). Omitting BOTH shift flags "
+                "leaves the workflow's own schedule untouched; providing "
+                "only one falls back to the template default for the other."
+            ),
+        ),
+    ] = None,
+    sigma_shift_audio: Annotated[
+        float | None,
+        typer.Option(
+            "--sigma-shift-audio",
+            metavar="VALUE",
+            help=(
+                "MiniMax H3 sigma-shift audio strength for Ref2VA renders "
+                "(>= 0; continuum default 3.0). Omitting BOTH shift flags "
+                "leaves the workflow's own schedule untouched; providing "
+                "only one falls back to the template default for the other."
+            ),
+        ),
+    ] = None,
     candidates: Annotated[
         int,
         typer.Option(
@@ -1339,6 +1433,18 @@ def render(
             ),
         ),
     ] = 1,
+    candidates_all: Annotated[
+        bool,
+        typer.Option(
+            "--candidates-all",
+            help=(
+                "Extend --candidates to EVERY selected scene instead of the "
+                "HOOK/CLIMAX bookends (and the <= 4-scene all-scenes rule): "
+                "each scene renders N independent takes. Costs N x the "
+                "full-episode GPU budget."
+            ),
+        ),
+    ] = False,
     no_qa: Annotated[
         bool,
         typer.Option(
@@ -1740,6 +1846,10 @@ def render(
                 use_vace=vace,
                 video_backend=backend,
                 candidates=candidates,
+                candidates_scope="all" if candidates_all else "bookends",
+                h3_model=h3_model,
+                sigma_shift_video=sigma_shift_video,
+                sigma_shift_audio=sigma_shift_audio,
             )
             failures += _print_results(
                 "clips", _result_rows(clip_results, lambda r: f"scene {r.scene_id:02d}")
@@ -2483,6 +2593,18 @@ def assemble(
             ),
         ),
     ] = False,
+    native_audio_deharsh: Annotated[
+        bool,
+        typer.Option(
+            "--native-audio-deharsh",
+            help=(
+                "Softens MiniMax H3 native-audio harshness (sibilance and "
+                "brittle highs): a gentle presence cut plus high-shelf BEFORE "
+                "the final loudnorm, so loudness lands on the same -14 LUFS "
+                "target either way."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Assemble the studio draft reel 05_output/draft.mp4 with FFmpeg."""
     settings = get_settings()
@@ -2497,6 +2619,7 @@ def assemble(
             letterbox=letterbox,
             tiktok_frame=tiktok_frame,
             no_music=no_music,
+            native_audio_deharsh=native_audio_deharsh,
         )
     except (RuntimeError, ValueError) as exc:
         console.print(f"[red]{escape(str(exc))}[/red]")
@@ -2598,6 +2721,45 @@ def build(
             ),
         ),
     ] = "auto",
+    h3_model: Annotated[
+        Literal["workflow", "prism", "nvfp4", "singularity"],
+        typer.Option(
+            "--h3-model",
+            metavar="MODEL",
+            help=(
+                "MiniMax H3 Ref2VA checkpoint preset for the clips stage: "
+                "'workflow' (default) renders whatever the on-disk ref2va "
+                "workflow JSON carries; 'prism' / 'nvfp4' / 'singularity' "
+                "pin the validated checkpoint plus its sampler, scheduler "
+                "and step count (the render command carries the same "
+                "presets plus matching sigma-shift knobs)."
+            ),
+        ),
+    ] = "workflow",
+    sigma_shift_video: Annotated[
+        float | None,
+        typer.Option(
+            "--sigma-shift-video",
+            metavar="VALUE",
+            help=(
+                "MiniMax H3 sigma-shift video strength for the clips stage "
+                "(>= 0; continuum default 12.0; the render command carries "
+                "the matching knob)."
+            ),
+        ),
+    ] = None,
+    sigma_shift_audio: Annotated[
+        float | None,
+        typer.Option(
+            "--sigma-shift-audio",
+            metavar="VALUE",
+            help=(
+                "MiniMax H3 sigma-shift audio strength for the clips stage "
+                "(>= 0; continuum default 3.0; the render command carries "
+                "the matching knob)."
+            ),
+        ),
+    ] = None,
     candidates: Annotated[
         int,
         typer.Option(
@@ -2611,6 +2773,17 @@ def build(
             ),
         ),
     ] = 1,
+    candidates_all: Annotated[
+        bool,
+        typer.Option(
+            "--candidates-all",
+            help=(
+                "Extend --candidates to EVERY scene of the build instead of "
+                "the HOOK/CLIMAX bookends. Costs N x the full-episode GPU "
+                "budget."
+            ),
+        ),
+    ] = False,
     upscale_clips: Annotated[
         bool,
         typer.Option(
@@ -2627,6 +2800,7 @@ def build(
         Literal["tts", "h3_native"] | None,
         typer.Option(
             "--dialogue-engine",
+            metavar="ENGINE",
             help=(
                 "Voice engine for the episode (default: inherit the manifest's "
                 "dialogue_engine). 'tts' renders the "
@@ -2643,6 +2817,7 @@ def build(
         Literal["auto", "mmaudio", "h3"],
         typer.Option(
             "--foley-source",
+            metavar="SOURCE",
             help=(
                 "Which sound-design source owns the foley bed: 'auto' "
                 "(default) runs the MMAudio foley pass when its workflow is "
@@ -2675,6 +2850,16 @@ def build(
                 "bed entirely (no real bed, no synthesized drone/rain "
                 "fallback). The reel keeps its audio tracks only — h3_native "
                 "reels assemble with their native H3 audio."
+            ),
+        ),
+    ] = False,
+    native_audio_deharsh: Annotated[
+        bool,
+        typer.Option(
+            "--native-audio-deharsh",
+            help=(
+                "Soften MiniMax H3 native-audio harshness in the final "
+                "assembly (same flag on the assemble command)."
             ),
         ),
     ] = False,
@@ -2844,6 +3029,10 @@ def build(
         no_clip_qa=no_clip_qa,
         upscale=upscale,
         candidates=candidates,
+        candidates_all=candidates_all,
+        h3_model=h3_model,
+        sigma_shift_video=sigma_shift_video,
+        sigma_shift_audio=sigma_shift_audio,
     )
     if upscale_clips:
         if comfy.video_upscale_workflow_path() is None:
@@ -2918,6 +3107,7 @@ def build(
         fast_nvenc=fast_nvenc,
         no_cinema_grade=no_cinema_grade,
         no_music=no_music,
+        native_audio_deharsh=native_audio_deharsh,
     )
     console.print("[green]Build complete.[/green]")
 

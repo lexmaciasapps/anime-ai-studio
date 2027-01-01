@@ -279,9 +279,11 @@ def test_environment_prompt_constants() -> None:
     assert comfy.ENVIRONMENT_ANCHOR_PROMPT.startswith(
         "Ultra-photorealistic wide establishing landscape photograph"
     )
-    # ENV_SAFE_NEGATIVE extends the v2v safe negative with people blockers
-    # plus the scene-noun word-trap blockers (adult_gon_vs_meruem v5: "zero
-    # shacks, zero signs" grew shacks and signs on the plate).
+    # ENV_SAFE_NEGATIVE extends the v2v safe negative with people blockers,
+    # the scene-noun word-trap blockers (adult_gon_vs_meruem v5: "zero
+    # shacks, zero signs" grew shacks and signs on the plate) and the
+    # static-VFX blockers (asta_yuno_vs_licht_canon: plates grew "neon
+    # puddles"/"energy beams" the location never asked for).
     assert comfy.ENV_SAFE_NEGATIVE.startswith(comfy.V2V_SAFE_NEGATIVE)
     for blocker in (
         "person",
@@ -296,10 +298,15 @@ def test_environment_prompt_constants() -> None:
         "hut",
         "bush",
         "shrub",
+        "neon puddles",
+        "glowing paint",
+        "energy beam",
+        "laser beam",
     ):
         assert blocker in comfy.ENV_SAFE_NEGATIVE
     assert comfy.ENV_SAFE_NEGATIVE.endswith(
-        "shack, sign, signboard, hut, bush, shrub"
+        "shack, sign, signboard, hut, bush, shrub, "
+        "neon puddles, glowing paint, energy beam, laser beam"
     )
 
 
@@ -382,6 +389,67 @@ def test_render_environments_appends_color_atmosphere(tmp_path: Path) -> None:
     sent = state["workflows"][0]
     positive, _negative = comfy.z_image_text_encode_nodes(sent)
     assert "Color atmosphere: warm amber sunset haze." in sent[positive]["inputs"]["text"]
+
+
+def test_strip_2d_style_tokens_removes_style_words() -> None:
+    """2D-leak guard (asta_yuno_vs_licht_canon): color_atmosphere style words
+    ("anime", "cel-shaded") leak 2D rendering into the photorealistic plates;
+    the tokens vanish while the real light/color words stay."""
+    assert comfy._strip_2d_style_tokens(
+        "anime teal grading, cel-shaded rim light"
+    ) == "teal grading, rim light"
+    assert comfy._strip_2d_style_tokens(
+        "manga ink sky and 2D poster light"
+    ) == "ink sky and poster light"
+    # Case-insensitive, both cel-shaded spellings, bare token -> empty.
+    assert comfy._strip_2d_style_tokens("Cel-Shaded highlights") == "highlights"
+    assert comfy._strip_2d_style_tokens("cel shaded haze") == "haze"
+    assert comfy._strip_2d_style_tokens("anime") == ""
+    # Positive descriptions pass through untouched.
+    assert comfy._strip_2d_style_tokens("warm amber sunset haze") == (
+        "warm amber sunset haze"
+    )
+
+
+def test_render_environments_strips_2d_tokens_from_color_atmosphere(
+    tmp_path: Path,
+) -> None:
+    """The plate prompt never sees the 2D style words: the atmosphere is
+    stamped cleaned (the real light/color words survive)."""
+    project = _write_project(
+        tmp_path,
+        make_manifest(
+            color_atmosphere="anime cel-shaded teal grading, cold moonlight rim",
+            locations={"Dojo Hall": "abandoned wooden dojo"},
+        ),
+        name="env_2d_strip",
+    )
+    manifest = _load_manifest(project)
+    client, state = make_comfy_mock(view_content=png_bytes(), save_node="9")
+    comfy.render_environments(project, manifest, settings=make_settings(), client=client)
+    sent = state["workflows"][0]
+    positive, _negative = comfy.z_image_text_encode_nodes(sent)
+    text = sent[positive]["inputs"]["text"]
+    assert "cold moonlight rim" in text
+    assert "teal grading" in text
+    assert "anime" not in text
+    assert "cel-shaded" not in text
+
+
+def test_env_safe_negative_blocks_castles_unless_the_description_asks() -> None:
+    """Static-VFX/castle blockers (asta_yuno_vs_licht_canon): a plain plate
+    negative blocks medieval/fairytale castles; a location that EXPLICITLY
+    asks for a castle must not block the castles it wants (the VFX blockers
+    stay unconditional)."""
+    plain = comfy._env_safe_negative("a cracked arena of red sand")
+    assert "medieval castle" in plain
+    assert "fairytale castle" in plain
+    assert "energy beam" in plain
+    castle = comfy._env_safe_negative("the medieval castle of the Demon Moon")
+    assert "medieval castle" not in castle
+    assert "fairytale castle" not in castle
+    assert castle == comfy.ENV_SAFE_NEGATIVE  # base negative untouched
+    assert "energy beam" in castle
 
 
 def test_strip_negative_noun_clauses_removes_scene_nouns() -> None:
@@ -788,6 +856,55 @@ def test_render_clips_ref2va_uploads_env_plate_as_third_picture(
     sent = json.dumps(state["workflows"][0])
     assert "<Picture 3>" in sent
     assert "empty environment anchor plate" in sent
+
+
+def test_render_clips_ref2va_use_env_plate_false_skips_the_plate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """use_env_plate=False (the leaky 2D / static-VFX escape hatch) keeps the
+    environment plate OUT of the Ref2VA clip even when the plate exists on
+    disk: no extra upload, no environment anchor clause — the portraits
+    render alone."""
+    project, _ = _ref2va_project(tmp_path, name="r2va_noenv")
+    data = json.loads((project / "manifest.json").read_text(encoding="utf-8"))
+    data["locations"] = {"dojo_hall": "abandoned wooden dojo"}
+    data["scenes"][1]["location_id"] = "dojo_hall"
+    data["scenes"][1]["use_env_plate"] = False
+    (project / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+    manifest = ProjectManifest.model_validate(data)
+    (project / "00_refs" / "env_dojo_hall.png").write_bytes(png_bytes())
+    monkeypatch.setattr(comfy.subprocess, "run", fake_ffmpeg_success)
+    client, state = make_comfy_mock(view_content=b"mp4-bytes", save_node="92")
+
+    results = comfy.render_clips(
+        project,
+        manifest,
+        settings=make_settings(),
+        client=client,
+        scene=2,
+        video_backend="minimax_h3_ref2va",
+    )
+
+    assert results[0].status == "rendered"
+    assert state["uploads"] == 2  # the two portraits, plate NOT uploaded
+    sent = json.dumps(state["workflows"][0])
+    assert "empty environment anchor plate" not in sent
+    assert "<Picture 3>" not in sent
+
+
+def test_scene_use_env_plate_defaults_true_and_roundtrips() -> None:
+    """Old manifests (no use_env_plate key) load with True; an explicit
+    False survives a JSON roundtrip."""
+    manifest = ProjectManifest.model_validate(make_manifest())
+    assert manifest.scenes[0].use_env_plate is True
+    data = make_manifest()
+    data["scenes"][0]["use_env_plate"] = False
+    pinned = ProjectManifest.model_validate(data)
+    assert pinned.scenes[0].use_env_plate is False
+    roundtripped = ProjectManifest.model_validate(
+        json.loads(pinned.model_dump_json())
+    )
+    assert roundtripped.scenes[0].use_env_plate is False
 
 
 def test_render_clips_ref2va_env_plate_only_no_continuity_frame(

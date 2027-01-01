@@ -335,15 +335,18 @@ def test_patch_ref2va_sets_the_prompt_on_the_linked_primitive() -> None:
 
 
 def test_patch_ref2va_wires_duration_seed_and_fast_route_switches() -> None:
-    patched = _patch_ref2va(duration_sec=3.5, seed=42, hq=False)
+    patched = _patch_ref2va(
+        duration_sec=3.5, seed=42, hq=False, h3_model="singularity"
+    )
     duration_ids = comfy.find_nodes_by_title(patched, "Float (Duration)")
     assert len(duration_ids) == 1
     assert patched[duration_ids[0]]["inputs"]["value"] == 3.5
     noise_id = comfy._require_single(patched, "RandomNoise")
     assert patched[noise_id]["inputs"]["noise_seed"] == 42
-    # Fast route on the distilled (TurboFusion) checkpoint: the turbo LoRA
-    # stays OFF (the baked-in distillation is incompatible with it
-    # regardless of ``hq``), latent upscale OFF, factor 1.0.
+    # Fast route on the distilled singularity (TurboFusion) preset: the
+    # turbo LoRA stays OFF (the baked-in distillation is incompatible with
+    # it regardless of ``hq``), latent upscale OFF, factor 1.0. The preset
+    # keeps the test disk-state independent.
     turbo = comfy.find_nodes_by_title(patched, "Boolean (Turbo mode)")
     assert len(turbo) == 1
     assert patched[turbo[0]]["inputs"]["value"] is False
@@ -367,17 +370,17 @@ def test_patch_ref2va_hq_disables_turbo_and_enables_the_latent_upscale() -> None
 
 def test_patch_ref2va_upscale_decouples_latent_upscale_from_hq() -> None:
     """``upscale=True`` forces the 1.5x refine pass ON even on the fast route
-    (on the distilled checkpoint the turbo LoRA stays OFF either way);
+    (on the distilled preset the turbo LoRA stays OFF either way);
     ``upscale=False`` forces it OFF even on the full-quality route (factor
     flattened to 1.0)."""
-    fast_up = _patch_ref2va(hq=False, upscale=True)
+    fast_up = _patch_ref2va(hq=False, upscale=True, h3_model="singularity")
     turbo = comfy.find_nodes_by_title(fast_up, "Boolean (Turbo mode)")
     assert fast_up[turbo[0]]["inputs"]["value"] is False
     upscale = comfy.find_nodes_by_title(fast_up, "Boolean (enable latent upscale)")
     assert fast_up[upscale[0]]["inputs"]["value"] is True
     factor = comfy.find_nodes_by_title(fast_up, "Float (upscale factor)")
     assert fast_up[factor[0]]["inputs"]["value"] == 1.5
-    hq_no = _patch_ref2va(hq=True, upscale=False)
+    hq_no = _patch_ref2va(hq=True, upscale=False, h3_model="singularity")
     turbo2 = comfy.find_nodes_by_title(hq_no, "Boolean (Turbo mode)")
     assert hq_no[turbo2[0]]["inputs"]["value"] is False
     upscale2 = comfy.find_nodes_by_title(hq_no, "Boolean (enable latent upscale)")
@@ -387,15 +390,14 @@ def test_patch_ref2va_upscale_decouples_latent_upscale_from_hq() -> None:
 
 
 def test_patch_ref2va_baked_turbo_checkpoint_keeps_turbo_off_on_fast_route() -> None:
-    """The shipped Ref2VA UNet is the TurboFusion8s distillation: its turbo
-    LoRA must stay OFF on the fast route too (``hq=False``), because the
-    baked-in distillation is incompatible with the turbo switch."""
-    workflow = _ref2va_workflow()
-    unet_ids = comfy.find_nodes_by_class(workflow, "UNETLoader")
+    """The singularity preset IS the TurboFusion8s distillation: patching
+    with ``h3_model="singularity"`` pins that checkpoint (independent of
+    whatever the on-disk JSON carries) and its baked-in distillation keeps
+    the turbo LoRA OFF on the fast route too (``hq=False``)."""
+    patched = _patch_ref2va(hq=False, h3_model="singularity")
+    unet_ids = comfy.find_nodes_by_class(patched, "UNETLoader")
     assert len(unet_ids) == 1
-    assert "TurboFusion8s" in workflow[unet_ids[0]]["inputs"]["unet_name"]
-
-    patched = _patch_ref2va(hq=False)
+    assert "TurboFusion8s" in patched[unet_ids[0]]["inputs"]["unet_name"]
     turbo = comfy.find_nodes_by_title(patched, "Boolean (Turbo mode)")
     assert len(turbo) == 1
     assert patched[turbo[0]]["inputs"]["value"] is False
@@ -443,6 +445,117 @@ def test_patch_ref2va_plain_unet_keeps_turbo_on_fast_route() -> None:
     )
     turbo = comfy.find_nodes_by_title(patched, "Boolean (Turbo mode)")
     assert patched[turbo[0]]["inputs"]["value"] is True
+
+
+# ---------------------------------------------------------------------------
+# 2b. h3_model presets (REF2VA_MODELS): disk-independent checkpoint pinning
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("preset", "unet_name", "steps_full", "steps_lora", "sampler", "scheduler"),
+    [
+        ("prism", "PRISM_DMAD_PDMD_int8.safetensors", 8, 4, "euler", "beta"),
+        (
+            "nvfp4",
+            "minimax_h3_ref2va_pruned_nvfp4.safetensors",
+            20,
+            4,
+            "res_multistep",
+            "simple",
+        ),
+        (
+            "singularity",
+            (
+                "Minimax-h3_SingularityV3_x_10ErosMaxRaw_ref2va_"
+                "TurboFusion8s_pruned_int8_convrot.safetensors"
+            ),
+            8,
+            4,
+            "euler",
+            "beta",
+        ),
+    ],
+)
+def test_patch_ref2va_model_presets_pin_checkpoint_sampler_and_steps(
+    preset: str,
+    unet_name: str,
+    steps_full: int,
+    steps_lora: int,
+    sampler: str,
+    scheduler: str,
+) -> None:
+    """Every preset pins the UNet AND its validated sampler/scheduler/steps,
+    so a preset render is independent of whatever the on-disk workflow JSON
+    carries. The expected values are the validated production contract,
+    hardcoded here on purpose (a tautology against REF2VA_MODELS would not
+    catch a drifted constant)."""
+    patched = _patch_ref2va(h3_model=preset)
+    unet_ids = comfy.find_nodes_by_class(patched, "UNETLoader")
+    assert len(unet_ids) == 1
+    assert patched[unet_ids[0]]["inputs"]["unet_name"] == unet_name
+    sampler_ids = comfy.find_nodes_by_class(patched, "KSamplerSelect")
+    assert len(sampler_ids) == 1
+    assert patched[sampler_ids[0]]["inputs"]["sampler_name"] == sampler
+    scheduler_ids = comfy.find_nodes_by_class(patched, "BasicScheduler")
+    assert len(scheduler_ids) == 1
+    assert patched[scheduler_ids[0]]["inputs"]["scheduler"] == scheduler
+    full_ids = comfy.find_nodes_by_title(patched, "Int (Full)")
+    assert len(full_ids) == 1
+    assert patched[full_ids[0]]["inputs"]["value"] == steps_full
+    lora_ids = comfy.find_nodes_by_title(patched, "Int (Lightning LoRA)")
+    assert len(lora_ids) == 1
+    assert patched[lora_ids[0]]["inputs"]["value"] == steps_lora
+
+
+@pytest.mark.parametrize("hq", [False, True])
+def test_patch_ref2va_nvfp4_follows_the_hq_turbo_contract(hq: bool) -> None:
+    """nvfp4 carries NO distillation marker: it keeps the hq contract —
+    4-step turbo LoRA ON on the fast route, OFF on HQ."""
+    patched = _patch_ref2va(hq=hq, h3_model="nvfp4")
+    turbo = comfy.find_nodes_by_title(patched, "Boolean (Turbo mode)")
+    assert len(turbo) == 1
+    assert patched[turbo[0]]["inputs"]["value"] is (not hq)
+
+
+@pytest.mark.parametrize("preset", ["prism", "singularity"])
+@pytest.mark.parametrize("hq", [False, True])
+def test_patch_ref2va_distilled_presets_keep_turbo_off_on_both_routes(
+    preset: str, hq: bool
+) -> None:
+    """prism and singularity carry distillation markers: the turbo LoRA
+    stays OFF on BOTH routes (baked-in distillation is incompatible with
+    the turbo switch regardless of hq)."""
+    patched = _patch_ref2va(hq=hq, h3_model=preset)
+    turbo = comfy.find_nodes_by_title(patched, "Boolean (Turbo mode)")
+    assert len(turbo) == 1
+    assert patched[turbo[0]]["inputs"]["value"] is False
+
+
+def test_patch_ref2va_rejects_an_unknown_model_preset() -> None:
+    with pytest.raises(ValueError, match="unknown h3_model 'flux'"):
+        _patch_ref2va(h3_model="flux")
+
+
+def test_patch_ref2va_workflow_default_keeps_the_disk_checkpoint() -> None:
+    """h3_model='workflow' (the default) patches ONLY the wiring: the UNet,
+    sampler, scheduler and step primitives stay exactly what the on-disk
+    JSON carries — whatever that is (the disk-state independence of the
+    suite lives in the preset tests above)."""
+    disk = _ref2va_workflow()
+    patched = _patch_ref2va()
+    for class_type, input_key in (
+        ("UNETLoader", "unet_name"),
+        ("KSamplerSelect", "sampler_name"),
+        ("BasicScheduler", "scheduler"),
+    ):
+        assert patched[comfy._require_single(patched, class_type)]["inputs"][
+            input_key
+        ] == disk[comfy._require_single(disk, class_type)]["inputs"][input_key]
+    for title in ("Int (Full)", "Int (Lightning LoRA)"):
+        node_id = comfy.find_nodes_by_title(patched, title)[0]
+        disk_id = comfy.find_nodes_by_title(disk, title)[0]
+        assert patched[node_id]["inputs"]["value"] == disk[disk_id]["inputs"]["value"]
 
 
 def test_patch_ref2va_pins_sizes_to_32_multiples_and_prunes_the_selector() -> None:
@@ -776,6 +889,48 @@ def test_render_clips_explicit_ref2va_renders_one_ref_from_portraits(
     assert state["uploads"] == 1
 
 
+def test_render_clips_scene_h3_model_overrides_the_run_wide_preset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A scene pinned to a preset renders THAT checkpoint even when the
+    run-wide h3_model says otherwise; an 'auto' scene inherits the run-wide
+    choice (the Scene default)."""
+    monkeypatch.setattr(comfy.subprocess, "run", fake_ffmpeg_success)
+    # Scene-level override: prism wins over the run-wide nvfp4.
+    project, manifest = _cast_project(tmp_path, "scene-override", refs=("levi",))
+    manifest.scenes[0].h3_model = "prism"
+    client, state = make_comfy_mock(view_content=b"mp4-bytes")
+    comfy.render_clips(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+        video_backend="minimax_h3_ref2va",
+        h3_model="nvfp4",
+    )
+    workflow = state["workflows"][0]
+    unet = workflow[comfy._require_single(workflow, "UNETLoader")]["inputs"]["unet_name"]
+    assert unet == comfy.REF2VA_MODELS["prism"].unet_name
+
+    # Control: an 'auto' scene (the default) inherits the run-wide preset.
+    project2, manifest2 = _cast_project(tmp_path, "auto-inherit", refs=("levi",))
+    assert manifest2.scenes[0].h3_model == "auto"
+    client2, state2 = make_comfy_mock(view_content=b"mp4-bytes")
+    comfy.render_clips(
+        project2,
+        manifest2,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client2,
+        scene=1,
+        video_backend="minimax_h3_ref2va",
+        h3_model="nvfp4",
+    )
+    workflow2 = state2["workflows"][0]
+    unet2 = workflow2[comfy._require_single(workflow2, "UNETLoader")]["inputs"]["unet_name"]
+    assert unet2 == comfy.REF2VA_MODELS["nvfp4"].unet_name
+
+
 def test_render_clips_explicit_ref2va_without_refs_falls_back_to_fl2va(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -955,6 +1110,28 @@ def test_ref2va_h3_native_script_lists_every_shot_in_retention() -> None:
         single, ["levi"], dialogue_engine="h3_native", language="en"
     )
     assert "appears in [Shot 1]" in single_prompt.split("\n\n")[2]
+
+
+def test_ref2va_h3_native_script_summary_is_photorealistic() -> None:
+    """S4 anti-2D-leak: the mechanical summary never says "anime" — the
+    words H3 reads pull 2D styling into supposedly live-action footage, so
+    the summary anchors photorealistic 35mm cinema with real human actors."""
+    scene = _scene(
+        image_prompt="Picture 1 stands in the rain.",
+        motion_prompt="",
+        narration_text="",
+        sfx_cue="",
+    )
+    prompt = comfy._ref2va_clip_prompt(
+        scene, ["levi"], dialogue_engine="h3_native", language="en"
+    )
+    summary = prompt.split("\n\n")[1]
+    assert summary.startswith("summary: ")
+    assert "photorealistic 35mm live-action" in summary
+    assert "dark-fantasy cinema footage, real human actors" in summary
+    assert "anime" not in summary.lower()
+    # The old 2D-leak phrase is gone from the whole mechanical script.
+    assert "live-action anime sequence" not in prompt
 
 
 def test_ref2va_clip_prompt_multi_body_sheet_phrasing() -> None:
@@ -1148,6 +1325,119 @@ def test_render_and_build_help_advertise_the_ref2va_backend() -> None:
         assert "minimax_h3_ref2va" in result.output
 
 
+def test_render_and_build_help_advertise_h3_model() -> None:
+    from typer.testing import CliRunner
+
+    runner = CliRunner()
+    for command in ("render", "build"):
+        result = runner.invoke(cli.app, [command, "--help"], env={"COLUMNS": "120"})
+        assert result.exit_code == 0
+        assert "--h3-model" in result.output
+
+
+def test_render_and_build_help_advertise_candidates_all() -> None:
+    from typer.testing import CliRunner
+
+    runner = CliRunner()
+    for command in ("render", "build"):
+        result = runner.invoke(cli.app, [command, "--help"], env={"COLUMNS": "120"})
+        assert result.exit_code == 0
+        assert "--candidates-all" in result.output
+
+
+def test_render_cli_passes_h3_model_to_render_clips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "projects" / "ep1"
+    project.mkdir(parents=True)
+    (project / "manifest.json").write_text(
+        json.dumps(make_manifest(project_id="ep1", characters=[])), encoding="utf-8"
+    )
+    captured: list[dict[str, Any]] = []
+    monkeypatch.setattr(cli, "get_settings", lambda: make_settings())
+    monkeypatch.setattr(cli.vram, "check_comfyui_health", lambda **kw: None)
+    monkeypatch.setattr(cli.vram, "free_comfyui", lambda **kw: None)
+    monkeypatch.setattr(
+        comfy, "default_client", lambda: SimpleNamespace(close=lambda: None)
+    )
+    monkeypatch.setattr(
+        comfy, "render_clips", lambda *a, **kw: captured.append(kw) or []
+    )
+    cli.render(project, stage="clips", no_unload=True, no_qa=True, h3_model="prism")
+    assert len(captured) == 1
+    assert captured[0]["h3_model"] == "prism"
+
+
+def test_render_cli_passes_candidates_scope_to_render_clips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--candidates-all maps to candidates_scope="all"; the default
+    (flag off) keeps the "bookends" heuristic."""
+    project = tmp_path / "projects" / "ep1"
+    project.mkdir(parents=True)
+    (project / "manifest.json").write_text(
+        json.dumps(make_manifest(project_id="ep1", characters=[])), encoding="utf-8"
+    )
+    captured: list[dict[str, Any]] = []
+    monkeypatch.setattr(cli, "get_settings", lambda: make_settings())
+    monkeypatch.setattr(cli.vram, "check_comfyui_health", lambda **kw: None)
+    monkeypatch.setattr(cli.vram, "free_comfyui", lambda **kw: None)
+    monkeypatch.setattr(
+        comfy, "default_client", lambda: SimpleNamespace(close=lambda: None)
+    )
+    monkeypatch.setattr(
+        comfy, "render_clips", lambda *a, **kw: captured.append(kw) or []
+    )
+    cli.render(project, stage="clips", no_unload=True, no_qa=True)
+    cli.render(project, stage="clips", no_unload=True, no_qa=True, candidates_all=True)
+    assert [c["candidates_scope"] for c in captured] == ["bookends", "all"]
+
+
+def test_build_cli_forwards_h3_model_to_the_clips_render(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "manifest.json").write_text(
+        json.dumps(make_manifest()), encoding="utf-8"
+    )
+    calls: list[str] = []
+    _patch_build_steps(monkeypatch, calls)
+    render_calls: list[dict[str, Any]] = []
+
+    def fake_render(*args: Any, **kwargs: Any) -> None:
+        render_calls.append(kwargs)
+        calls.append("render")
+
+    monkeypatch.setattr(cli, "render", fake_render)
+    cli.build(project, stage_all=False, no_unload=False, h3_model="nvfp4")
+    # The clips-stage render call carries the preset (the images stage does
+    # not need it).
+    assert any(c.get("h3_model") == "nvfp4" for c in render_calls)
+
+
+def test_build_cli_forwards_candidates_all_to_the_clips_render(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "manifest.json").write_text(
+        json.dumps(make_manifest()), encoding="utf-8"
+    )
+    calls: list[str] = []
+    _patch_build_steps(monkeypatch, calls)
+    render_calls: list[dict[str, Any]] = []
+
+    def fake_render(*args: Any, **kwargs: Any) -> None:
+        render_calls.append(kwargs)
+        calls.append("render")
+
+    monkeypatch.setattr(cli, "render", fake_render)
+    cli.build(project, stage_all=False, no_unload=False, candidates_all=True)
+    # The clips-stage render call carries the all-scenes scope.
+    assert any(c.get("candidates_all") is True for c in render_calls)
+
+
 def _patch_build_steps(
     monkeypatch: pytest.MonkeyPatch, calls: list[str]
 ) -> None:
@@ -1250,6 +1540,181 @@ def test_mcp_render_episode_rejects_a_backend_outside_the_four(
         mcp_server.render_episode(
             "ep1", stage="clips", video_backend="runway", no_unload=True
         )
+
+
+def test_mcp_render_episode_passes_h3_model_to_render_clips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    projects = tmp_path / "projects"
+    project = projects / "ep1"
+    project.mkdir(parents=True)
+    (project / "manifest.json").write_text(
+        json.dumps(make_manifest(project_id="ep1", characters=[])), encoding="utf-8"
+    )
+    captured: dict[str, Any] = {}
+
+    def fake_render_clips(*args: Any, **kwargs: Any) -> list:
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr(
+        mcp_server, "get_settings", lambda: make_settings(projects_dir=projects)
+    )
+    monkeypatch.setattr(vram, "check_comfyui_health", lambda **kw: None)
+    monkeypatch.setattr(vram, "free_comfyui", lambda **kw: None)
+    monkeypatch.setattr(
+        comfy, "default_client", lambda: SimpleNamespace(close=lambda: None)
+    )
+    monkeypatch.setattr(comfy, "render_clips", fake_render_clips)
+    mcp_server.render_episode(
+        "ep1",
+        stage="clips",
+        h3_model="singularity",
+        no_unload=True,
+        auto_qa=False,
+    )
+    assert captured["h3_model"] == "singularity"
+
+
+def test_mcp_render_episode_passes_candidates_scope_to_render_clips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    projects = tmp_path / "projects"
+    project = projects / "ep1"
+    project.mkdir(parents=True)
+    (project / "manifest.json").write_text(
+        json.dumps(make_manifest(project_id="ep1", characters=[])), encoding="utf-8"
+    )
+    captured: dict[str, Any] = {}
+
+    def fake_render_clips(*args: Any, **kwargs: Any) -> list:
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr(
+        mcp_server, "get_settings", lambda: make_settings(projects_dir=projects)
+    )
+    monkeypatch.setattr(vram, "check_comfyui_health", lambda **kw: None)
+    monkeypatch.setattr(vram, "free_comfyui", lambda **kw: None)
+    monkeypatch.setattr(
+        comfy, "default_client", lambda: SimpleNamespace(close=lambda: None)
+    )
+    monkeypatch.setattr(comfy, "render_clips", fake_render_clips)
+    mcp_server.render_episode(
+        "ep1",
+        stage="clips",
+        candidates=3,
+        candidates_scope="all",
+        no_unload=True,
+        auto_qa=False,
+    )
+    assert captured["candidates_scope"] == "all"
+    assert captured["candidates"] == 3
+
+
+def test_mcp_render_episode_rejects_an_unknown_h3_model(
+    tmp_path: Path,
+) -> None:
+    projects = tmp_path / "projects"
+    (projects / "ep1").mkdir(parents=True)
+    (projects / "ep1" / "manifest.json").write_text(
+        json.dumps(make_manifest(project_id="ep1")), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="h3_model must be one of"):
+        mcp_server.render_episode(
+            "ep1", stage="clips", h3_model="flux", no_unload=True
+        )
+
+
+def test_mcp_build_episode_forwards_h3_model_to_the_clips_render(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    projects = tmp_path / "projects"
+    project = projects / "ep1"
+    project.mkdir(parents=True)
+    (project / "manifest.json").write_text(
+        json.dumps(make_manifest(project_id="ep1", characters=[])), encoding="utf-8"
+    )
+    captured: dict[str, Any] = {}
+
+    def fake_render_episode(*args: Any, **kwargs: Any) -> dict:
+        captured.update(kwargs)
+        return {"clips": []}
+
+    monkeypatch.setattr(
+        mcp_server, "get_settings", lambda: make_settings(projects_dir=projects)
+    )
+    monkeypatch.setattr(mcp_server, "render_episode", fake_render_episode)
+    monkeypatch.setattr(mcp_server, "generate_foley", lambda *a, **kw: {"foley": []})
+    monkeypatch.setattr(mcp_server, "generate_music", lambda *a, **kw: "music")
+    monkeypatch.setattr(mcp_server, "generate_subtitles", lambda *a, **kw: "subs")
+    monkeypatch.setattr(mcp_server, "assemble_episode", lambda *a, **kw: "draft")
+    monkeypatch.setattr(
+        mcp_server, "_music_pending", lambda project_dir, *, stage_all: False
+    )
+    mcp_server.build_episode("ep1", no_unload=True, h3_model="nvfp4")
+    # The clips-stage render_episode call carries the preset (the images
+    # stage call does not).
+    assert captured["h3_model"] == "nvfp4"
+
+
+def test_mcp_build_episode_forwards_candidates_scope_to_the_clips_render(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    projects = tmp_path / "projects"
+    project = projects / "ep1"
+    project.mkdir(parents=True)
+    (project / "manifest.json").write_text(
+        json.dumps(make_manifest(project_id="ep1", characters=[])), encoding="utf-8"
+    )
+    captured: dict[str, Any] = {}
+
+    def fake_render_episode(*args: Any, **kwargs: Any) -> dict:
+        captured.update(kwargs)
+        return {"clips": []}
+
+    monkeypatch.setattr(
+        mcp_server, "get_settings", lambda: make_settings(projects_dir=projects)
+    )
+    monkeypatch.setattr(mcp_server, "render_episode", fake_render_episode)
+    monkeypatch.setattr(mcp_server, "generate_foley", lambda *a, **kw: {"foley": []})
+    monkeypatch.setattr(mcp_server, "generate_music", lambda *a, **kw: "music")
+    monkeypatch.setattr(mcp_server, "generate_subtitles", lambda *a, **kw: "subs")
+    monkeypatch.setattr(mcp_server, "assemble_episode", lambda *a, **kw: "draft")
+    monkeypatch.setattr(
+        mcp_server, "_music_pending", lambda project_dir, *, stage_all: False
+    )
+    mcp_server.build_episode(
+        "ep1", no_unload=True, candidates=2, candidates_scope="all"
+    )
+    # The clips-stage render_episode call carries the scope (the images
+    # stage call does not).
+    assert captured["candidates_scope"] == "all"
+    assert captured["candidates"] == 2
+
+
+def test_mcp_build_episode_rejects_an_unknown_h3_model(
+    tmp_path: Path,
+) -> None:
+    projects = tmp_path / "projects"
+    (projects / "ep1").mkdir(parents=True)
+    (projects / "ep1" / "manifest.json").write_text(
+        json.dumps(make_manifest(project_id="ep1")), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="h3_model must be one of"):
+        mcp_server.build_episode("ep1", h3_model="flux")
+
+
+def test_mcp_build_episode_rejects_a_bad_candidates_scope(
+    tmp_path: Path,
+) -> None:
+    projects = tmp_path / "projects"
+    (projects / "ep1").mkdir(parents=True)
+    (projects / "ep1" / "manifest.json").write_text(
+        json.dumps(make_manifest(project_id="ep1")), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="candidates_scope must be one of"):
+        mcp_server.build_episode("ep1", candidates_scope="everybody")
 
 
 # ---------------------------------------------------------------------------
@@ -1406,3 +1871,292 @@ def test_ref2va_prompt_h3_native_augments_verbatim_script_with_extra_refs() -> N
     # The Director's own cast subject and shots stay verbatim.
     assert "<Subject 1> is the character from <Picture 1>." in prompt
     assert "[Shot 1] At 00:00.000, wide shot of the arena." in prompt
+
+
+# ---------------------------------------------------------------------------
+# Bloque A: staged Ref2VA, sigma shift, kinetic pacing
+# ---------------------------------------------------------------------------
+
+
+def test_shift_h3_slot_refs_moves_subjects_and_pictures_together() -> None:
+    """Both slot families shift by the same offset: the Subject<->Picture
+    numbering invariant survives the staged-route slot-1 reservation."""
+    text = "<Subject 1> is from <Picture 1>; <Subject 2> from <Picture 2>."
+    shifted = comfy._shift_h3_slot_refs(text, 1)
+    assert shifted == "<Subject 2> is from <Picture 2>; <Subject 3> from <Picture 3>."
+    # Offset 0 is a no-op (and never rewrites anything).
+    assert comfy._shift_h3_slot_refs(text, 0) == text
+
+
+def test_scene_has_dialogue_detects_narration_and_h3_tags() -> None:
+    """The pacing guard fires on either narration text or an h3_script <d>
+    tag — both carry spoken content that must keep its full length."""
+    assert comfy._scene_has_dialogue(_scene(narration_text="Run."))
+    assert comfy._scene_has_dialogue(
+        _scene(h3_script='... says: <d>[Japanese]-hashire!</d> ...')
+    )
+    assert not comfy._scene_has_dialogue(_scene())
+    assert not comfy._scene_has_dialogue(_scene(narration_text="   "))
+
+
+def test_effective_clip_duration_pacing_only_for_dialogue_free_scenes(
+    tmp_path: Path,
+) -> None:
+    """action_pace_ratio compresses dialogue-free scenes and NEVER spoken
+    ones; 1.0 (the default) keeps the historical duration untouched."""
+    quiet = _scene(scene_id=1, duration_sec=4.0, action_pace_ratio=0.6)
+    spoken = _scene(scene_id=2, duration_sec=4.0, action_pace_ratio=0.6,
+                    narration_text="Stand and fight.")
+    tagged = _scene(scene_id=3, duration_sec=4.0, action_pace_ratio=0.6,
+                    h3_script="... <d>[Japanese] Ugh!</d> ...")
+    neutral = _scene(scene_id=4, duration_sec=4.0)  # default 1.0
+    assert comfy._effective_clip_duration(tmp_path, quiet) == pytest.approx(2.4)
+    assert comfy._effective_clip_duration(tmp_path, spoken) == pytest.approx(4.0)
+    assert comfy._effective_clip_duration(tmp_path, tagged) == pytest.approx(4.0)
+    assert comfy._effective_clip_duration(tmp_path, neutral) == pytest.approx(4.0)
+
+
+def test_schema_accepts_staged_ref2va_and_validates_pace_ratio() -> None:
+    """The Scene contract carries the new route literal and the bounded
+    pacing ratio; out-of-range values are rejected by Pydantic."""
+    scene = Scene.model_validate(make_scene(clip_route="staged_ref2va"))
+    assert scene.clip_route == "staged_ref2va"
+    assert scene.action_pace_ratio == 1.0  # default keeps history untouched
+    bounded = Scene.model_validate(make_scene(action_pace_ratio=0.55))
+    assert bounded.action_pace_ratio == 0.55
+    for bad in (0.54, 1.01, 0.0, -1.0):
+        with pytest.raises(ValueError):
+            Scene.model_validate(make_scene(action_pace_ratio=bad))
+
+
+def test_patch_ref2va_sigma_shift_injects_one_node_and_rewires_consumers() -> None:
+    """Providing either shift value injects ONE MiniMaxH3SigmaShift fed by
+    the switch node, and every model consumer that read the switch (the
+    validated graph's BasicScheduler + BasicGuider) now reads the shift."""
+    patched = _patch_ref2va(sigma_shift_video=8.0, sigma_shift_audio=4.0)
+    sigma_ids = comfy.find_nodes_by_class(patched, "MiniMaxH3SigmaShift")
+    assert len(sigma_ids) == 1
+    sigma_id = sigma_ids[0]
+    switch_ids = set(comfy.find_nodes_by_class(patched, "ComfySwitchNode"))
+    assert patched[sigma_id]["inputs"]["model"][0] in switch_ids
+    assert patched[sigma_id]["inputs"]["shift_video"] == 8.0
+    assert patched[sigma_id]["inputs"]["shift_audio"] == 4.0
+    # No model consumer still reads a switch output: the injection rewired them.
+    for node_id, node in patched.items():
+        source = comfy._link_target(node.get("inputs", {}).get("model"))
+        assert source not in switch_ids or node_id == sigma_id
+
+
+def test_patch_ref2va_sigma_shift_partial_value_falls_back_to_template_defaults() -> None:
+    """One provided value is enough to inject; the other falls back to the
+    continuum template defaults (video 12.0, audio 3.0)."""
+    video_only = _patch_ref2va(sigma_shift_video=6.0)
+    sigma = comfy.find_nodes_by_class(video_only, "MiniMaxH3SigmaShift")
+    assert len(sigma) == 1
+    assert video_only[sigma[0]]["inputs"]["shift_video"] == 6.0
+    assert video_only[sigma[0]]["inputs"]["shift_audio"] == 3.0
+    audio_only = _patch_ref2va(sigma_shift_audio=2.5)
+    sigma = comfy.find_nodes_by_class(audio_only, "MiniMaxH3SigmaShift")
+    assert len(sigma) == 1
+    assert audio_only[sigma[0]]["inputs"]["shift_video"] == 12.0
+    assert audio_only[sigma[0]]["inputs"]["shift_audio"] == 2.5
+
+
+def test_patch_ref2va_no_sigma_node_without_shift_params() -> None:
+    """Omitting BOTH shift flags leaves the validated workflow untouched:
+    no MiniMaxH3SigmaShift is ever injected by default."""
+    patched = _patch_ref2va()
+    assert comfy.find_nodes_by_class(patched, "MiniMaxH3SigmaShift") == []
+
+
+def test_patch_ref2va_sigma_shift_rejects_negative_values() -> None:
+    for kwargs in ({"sigma_shift_video": -1.0}, {"sigma_shift_audio": -0.5}):
+        with pytest.raises(ValueError, match="non-negative"):
+            _patch_ref2va(**kwargs)
+
+
+def test_render_clips_staged_ref2va_uploads_keyframe_first_and_shifts_cast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """clip_route='staged_ref2va' with a keyframe on disk: the keyframe is
+    uploaded FIRST (picture 1), the h3_native script's cast tokens shift one
+    slot right and the keyframe claims slot 1 with its composition lock."""
+    project, manifest = _cast_project(tmp_path, "staged", keyframe=True)
+    manifest.scenes[0].clip_route = "staged_ref2va"
+    manifest.dialogue_engine = "h3_native"
+    manifest.scenes[0].h3_script = _AUGMENT_SCRIPT
+    monkeypatch.setattr(comfy.subprocess, "run", fake_ffmpeg_success)
+    client, state = make_comfy_mock(view_content=b"mp4-bytes")
+    results = comfy.render_clips(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+        video_backend="minimax_h3_ref2va",
+    )
+    assert results[0].status == "rendered"
+    assert "(minimax h3 ref2va)" in results[0].detail
+    assert state["uploads"] == 3  # keyframe + two portraits
+    workflow = state["workflows"][0]
+    r2v = comfy._require_single(workflow, "MiniMaxH3ReferenceToVideo")
+    prompt_node = comfy._link_target(workflow[r2v]["inputs"]["prompt"])
+    prompt_text = workflow[prompt_node]["inputs"]["value"]
+    # The keyframe claims slot 1 and locks the composition.
+    assert (
+        "<Subject 1> is the scene's reviewed keyframe from <Picture 1>"
+        in prompt_text
+    )
+    # The Director's cast moved one slot right.
+    assert "<Subject 2> is the character from <Picture 2>" in prompt_text
+
+
+def test_render_clips_staged_ref2va_missing_keyframe_degrades_to_plain_ref2va(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A staged scene WITHOUT a keyframe on disk warns and renders plain
+    ref2va (the first portrait becomes <Picture 1>) instead of failing."""
+    project, manifest = _cast_project(tmp_path, "staged_nokey", keyframe=False)
+    manifest.scenes[0].clip_route = "staged_ref2va"
+    monkeypatch.setattr(comfy.subprocess, "run", fake_ffmpeg_success)
+    client, state = make_comfy_mock(view_content=b"mp4-bytes")
+    with pytest.warns(UserWarning, match="staged_ref2va"):
+        results = comfy.render_clips(
+            project,
+            manifest,
+            settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+            client=client,
+            scene=1,
+            video_backend="minimax_h3_ref2va",
+        )
+    assert results[0].status == "rendered"
+    assert state["uploads"] == 2  # portraits only: no keyframe slot consumed
+
+
+def test_render_images_does_not_skip_staged_ref2va_scenes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The images-stage ref2va keyframe skip applies ONLY to plain ref2va:
+    a staged_ref2va scene MUST render its keyframe (it is the composition
+    anchor the clip renders FROM), even with full cast portraits on disk."""
+    project, manifest = _cast_project(tmp_path, "images_staged", keyframe=False)
+    manifest.scenes[0].clip_route = "staged_ref2va"
+    monkeypatch.setattr(
+        comfy, "minimax_h3_ref2va_workflow_path", lambda: Path("/fake/ref2va.json")
+    )
+    rendered: list[int] = []
+
+    def fake_render_one_image(*args: Any, **kwargs: Any) -> tuple[Path, int]:
+        rendered.append(args[1].scene_id)
+        return Path("scene_01.png"), 123
+
+    monkeypatch.setattr(comfy, "_render_one_image", fake_render_one_image)
+    client, _ = make_comfy_mock(view_content=b"x")
+    results = comfy.render_images(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+        force=True,
+    )
+    assert results[0].status == "rendered"
+    assert rendered == [1]  # the keyframe WAS rendered, not skipped
+    # Contrast: the SAME scene as plain ref2va IS skipped (keyframe-free).
+    manifest.scenes[0].clip_route = "ref2va"
+    results = comfy.render_images(
+        project,
+        manifest,
+        settings=make_settings(comfyui_url=DEAD_COMFYUI_URL),
+        client=client,
+        scene=1,
+        force=True,
+    )
+    assert results[0].status == "skipped"
+    assert "Ref2VA" in results[0].detail
+
+
+def test_ref2va_scene_refs_accepts_staged_route_with_one_ref(
+    tmp_path: Path,
+) -> None:
+    """staged_ref2va gets the explicit ref2va eligibility: >=1 portrait, no
+    body-sheet gate, backend != wan."""
+    project, manifest = _cast_project(
+        tmp_path, "staged_refs", refs=("levi",), keyframe=False
+    )
+    manifest.scenes[0].character_refs = ["levi"]
+    manifest.scenes[0].clip_route = "staged_ref2va"
+    refs = comfy._ref2va_scene_refs(
+        project,
+        manifest.scenes[0],
+        video_backend="auto",
+        dialogue_engine=manifest.dialogue_engine,
+    )
+    assert refs is not None
+    assert len(refs) == 1
+    assert refs[0].name == "levi_real.png"
+    # The wan backend never rides Ref2VA, staged or not.
+    assert (
+        comfy._ref2va_scene_refs(
+            project,
+            manifest.scenes[0],
+            video_backend="wan",
+            dialogue_engine=manifest.dialogue_engine,
+        )
+        is None
+    )
+
+
+def test_ref2va_clip_prompt_staged_shifts_mechanical_path_and_scale_note() -> None:
+    """Mechanical (tts) path: bare Picture tokens become slots, then the
+    staged shift moves the cast right and prepends the composition lock."""
+    scene = _scene(
+        image_prompt="Levi slashes at the beast, Picture 1 close, Picture 2 wide.",
+        motion_prompt="Fast cuts.",
+    )
+    prompt = comfy._ref2va_clip_prompt(
+        scene, ["levi", "beast"], keyframe_picture=1
+    )
+    assert "reviewed keyframe <Picture 1>" in prompt
+    # Cast slots shifted: the prompt references <Picture 2>/<Picture 3>.
+    assert "<Picture 2>" in prompt
+    assert "<Picture 1> close" not in prompt
+
+
+def test_augment_h3_script_adds_keyframe_subject_pair() -> None:
+    """The staged keyframe gains its own mechanical subject definition and
+    fully_preserved retention line. The augmentation skips slots the script
+    already mentions, so the caller shifts the cast FIRST (the real order):
+    after the shift the script no longer mentions <Picture 1> and the
+    keyframe pair lands for slot 1."""
+    shifted = comfy._shift_h3_slot_refs(_AUGMENT_SCRIPT, 1)
+    augmented = comfy._augment_h3_script_with_extra_refs(
+        shifted, keyframe_picture=1
+    )
+    subject_line = _section(augmented, "subject_definitions")
+    retention_line = _section(augmented, "retention_analysis")
+    assert "<Subject 1> is the scene's reviewed keyframe from <Picture 1>" in subject_line
+    assert "<Subject 1>: fully_preserved - composition" in retention_line
+    # The Director's own cast subject rode the shift (slot 1 -> slot 2).
+    assert "<Subject 2> is the character from <Picture 2>." in augmented
+    # An UN-shifted script that already claims <Picture 1> is left alone:
+    # the augmentation never duplicates a mentioned slot.
+    assert (
+        comfy._augment_h3_script_with_extra_refs(
+            _AUGMENT_SCRIPT, keyframe_picture=1
+        )
+        == _AUGMENT_SCRIPT
+    )
+
+
+def test_ref2va_prompt_h3_native_staged_shifts_script_before_augmentation() -> None:
+    """h3_native verbatim path: the Director's cast tokens shift one slot
+    right and the keyframe subject pair is appended for slot 1."""
+    scene = _scene(h3_script=_AUGMENT_SCRIPT, narration_text="")
+    prompt = comfy._ref2va_clip_prompt(
+        scene, ["levi"], dialogue_engine="h3_native", keyframe_picture=1
+    )
+    subject_line = _section(prompt, "subject_definitions")
+    # The cast moved to slot 2; slot 1 is the keyframe.
+    assert "<Subject 2> is the character from <Picture 2>" in subject_line
+    assert "<Subject 1> is the scene's reviewed keyframe from <Picture 1>" in subject_line

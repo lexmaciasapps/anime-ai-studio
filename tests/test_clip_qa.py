@@ -205,8 +205,10 @@ def _real_frames(tmp_path: Path, count: int = 3) -> list[Path]:
 
 
 def test_clip_audit_defect_vocabulary() -> None:
-    """The five mid-clip defects (plus 'none') exist in BOTH the defect tuple
-    and the audit prompt — the VLM can only answer with this vocabulary."""
+    """The mid-clip defect vocabulary exists in BOTH the defect tuple and the
+    audit prompts — the VLM can only answer with what the prompts spell out.
+    The standard three-frame prompt carries the five historical defects; the
+    Bloque B detailed prompt adds ``world_state_mismatch`` (six frames)."""
     expected = {
         "none",
         "identity_drift",
@@ -214,9 +216,12 @@ def test_clip_audit_defect_vocabulary() -> None:
         "wardrobe_morph",
         "ghost_cut",
         "physics_or_mouth_glitch",
+        "world_state_mismatch",
     }
     assert set(vision.CLIP_AUDIT_DEFECTS) == expected
     for defect in expected:
+        assert defect in vision.CLIP_AUDIT_PROMPT_DETAILED
+    for defect in expected - {"world_state_mismatch"}:
         assert defect in vision.CLIP_AUDIT_PROMPT
 
 
@@ -238,7 +243,9 @@ def test_audit_clips_pass_fail_and_persistence(
     )
     frames = _real_frames(tmp_path)
     monkeypatch.setattr(
-        vision, "_extract_clip_frames", lambda clip, temp: list(frames)
+        vision,
+        "_extract_clip_frames",
+        lambda clip, temp, ratios=vision.CLIP_AUDIT_FRAME_RATIOS: list(frames),
     )
     processor = _VerdictProcessor([_PASS_VERDICT, _IDENTITY_FAIL_VERDICT])
     results = vision.audit_clips(
@@ -287,7 +294,9 @@ def test_audit_clips_h3_native_suppresses_ghost_cut(
     project = _project(tmp_path, manifest, clips={1: b"clip"}, portraits=["levi"])
     frames = _real_frames(tmp_path)
     monkeypatch.setattr(
-        vision, "_extract_clip_frames", lambda clip, temp: list(frames)
+        vision,
+        "_extract_clip_frames",
+        lambda clip, temp, ratios=vision.CLIP_AUDIT_FRAME_RATIOS: list(frames),
     )
     processor = _VerdictProcessor([_GHOST_CUT_VERDICT])
     results = vision.audit_clips(
@@ -320,7 +329,9 @@ def test_audit_clips_tts_keeps_the_ghost_cut_verdict(
     project = _project(tmp_path, manifest, clips={1: b"clip"}, portraits=["levi"])
     frames = _real_frames(tmp_path)
     monkeypatch.setattr(
-        vision, "_extract_clip_frames", lambda clip, temp: list(frames)
+        vision,
+        "_extract_clip_frames",
+        lambda clip, temp, ratios=vision.CLIP_AUDIT_FRAME_RATIOS: list(frames),
     )
     processor = _VerdictProcessor([_GHOST_CUT_VERDICT])
     results = vision.audit_clips(
@@ -337,6 +348,135 @@ def test_audit_clips_tts_keeps_the_ghost_cut_verdict(
     assert "MULTI-SHOT BLOCK" not in processor.prompts[0]
 
 
+_WORLD_STATE_MISMATCH_VERDICT = (
+    '{"pass": false, "defect": "world_state_mismatch", '
+    '"reason": "the contract grounds the character but the clip renders '
+    'him flying"}'
+)
+
+
+def test_audit_clips_detailed_world_state_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bloque B detailed audit (``detailed=True``): SIX frames at the
+    detailed ratios, the world_state contract rides the context brief, and a
+    ``world_state_mismatch`` verdict flips the clip to ``needs_redo`` with
+    the manifest persisted — the render contradicts the ground truth."""
+    world_state = {
+        "environment_zone": "ruined rooftop, night rain",
+        "characters": {
+            "levi": {
+                "location": "roof ridge",
+                "altitude": "grounded",
+                "form": "",
+                "weapon": "",
+                "on_screen": True,
+                "facing": "camera left",
+            }
+        },
+        "allies": [["levi"]],
+        "opponents": [],
+        "transition_delta": "rain intensified",
+    }
+    manifest = _manifest(
+        [
+            _scene_dict(scene_id=1, character_refs=["levi"], world_state=world_state),
+            _scene_dict(scene_id=2, clip_path="02_clips/scene_02.mp4"),
+        ]
+    )
+    project = _project(
+        tmp_path, manifest, clips={1: b"clip", 2: b"clip"}, portraits=["levi"]
+    )
+    frames = _real_frames(tmp_path, count=6)
+    seen_ratios: list[tuple[float, ...]] = []
+
+    def fake_extract(clip: Path, temp: Path, ratios: tuple[float, ...]) -> list[Path]:
+        seen_ratios.append(tuple(ratios))
+        return list(frames)
+
+    monkeypatch.setattr(vision, "_extract_clip_frames", fake_extract)
+    processor = _VerdictProcessor([_WORLD_STATE_MISMATCH_VERDICT, _PASS_VERDICT])
+    results = vision.audit_clips(
+        project,
+        manifest,
+        settings=make_settings(vision_device="cpu"),
+        model=_FakeModel(),
+        processor=processor,
+        no_unload=True,
+        detailed=True,
+    )
+
+    assert [result["scene_id"] for result in results] == [1, 2]
+    assert results[0]["pass"] is False
+    assert results[0]["defect"] == "world_state_mismatch"
+    # Only the mismatching clip flips; the plain clip keeps rendered.
+    assert manifest.scenes[0].clip_status == "needs_redo"
+    assert manifest.scenes[1].clip_status == "rendered"
+    saved = json.loads((project / "manifest.json").read_text(encoding="utf-8"))
+    assert saved["scenes"][0]["clip_status"] == "needs_redo"
+    # SIX frames at the DETAILED ratios for every clip.
+    assert seen_ratios == [vision.CLIP_AUDIT_FRAME_RATIOS_DETAILED] * 2
+    # The detailed prompt + the contract facts ride the brief.
+    prompt = processor.prompts[0]
+    assert "SIX frames extracted" in prompt
+    assert "FRAME 5%" in prompt and "FRAME 95%" in prompt
+    assert "Check these six objective defects" in prompt
+    assert "WORLD CONTINUITY CONTRACT" in prompt
+    assert "Environment zone: ruined rooftop, night rain" in prompt
+    assert (
+        "'levi': location: roof ridge, altitude: grounded, weapon: unarmed, "
+        "facing: camera left" in prompt
+    )
+    assert "Allies (same side)" in prompt
+    assert "Changed since the previous scene: rain intensified" in prompt
+    assert "The remaining 6 images" in prompt
+    # Image order: one portrait first, then the six frames.
+    assert processor.image_counts == [7, 6]
+
+
+def test_audit_clips_detailed_default_off_keeps_three_frame_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``detailed`` defaults to False: the historical three-frame audit
+    (20/55/85%) and the five-defect prompt stay untouched, even on a scene
+    that carries a world_state contract (the contract facts ride the brief,
+    but the historical verdict vocabulary does not grow)."""
+    manifest = _manifest(
+        [
+            _scene_dict(
+                scene_id=1,
+                character_refs=["levi"],
+                world_state={"characters": {"levi": {"altitude": "grounded"}}},
+            )
+        ]
+    )
+    project = _project(tmp_path, manifest, clips={1: b"clip"}, portraits=["levi"])
+    frames = _real_frames(tmp_path)
+    seen_ratios: list[tuple[float, ...]] = []
+
+    def fake_extract(clip: Path, temp: Path, ratios: tuple[float, ...]) -> list[Path]:
+        seen_ratios.append(tuple(ratios))
+        return list(frames)
+
+    monkeypatch.setattr(vision, "_extract_clip_frames", fake_extract)
+    processor = _VerdictProcessor([_PASS_VERDICT])
+    results = vision.audit_clips(
+        project,
+        manifest,
+        settings=make_settings(vision_device="cpu"),
+        model=_FakeModel(),
+        processor=processor,
+        no_unload=True,
+    )
+    assert results[0]["pass"] is True
+    assert seen_ratios == [vision.CLIP_AUDIT_FRAME_RATIOS]
+    prompt = processor.prompts[0]
+    assert "THREE frames extracted" in prompt
+    assert "SIX frames extracted" not in prompt
+    assert "Check these five objective defects" in prompt
+    assert "Check these six objective defects" not in prompt
+
+
 def test_clip_audit_context_multishot_note_only_for_h3_native() -> None:
     """``_clip_audit_context`` appends the multi-shot brief for h3_native
     clips only: tts context stays the plain image-order map."""
@@ -349,6 +489,54 @@ def test_clip_audit_context_multishot_note_only_for_h3_native() -> None:
     assert "MULTI-SHOT BLOCK" not in tts_context
     assert "INTENTIONAL" in native_context
     assert "ghost_cut" in native_context
+
+
+def test_clip_audit_context_world_state_facts() -> None:
+    """``_clip_audit_context`` folds the world_state contract into the
+    brief: environment zone, per-character facts (unarmed when the weapon
+    is empty, OFF-SCREEN when on_screen=False), factions and the frame
+    count. Scenes WITHOUT a contract carry no world section at all — the
+    historical brief for old manifests."""
+    from studio.schemas import Scene
+
+    plain = vision._clip_audit_context(
+        Scene.model_validate(_scene_dict(scene_id=1)), 0
+    )
+    assert "WORLD CONTINUITY CONTRACT" not in plain
+
+    scene = Scene.model_validate(
+        _scene_dict(
+            scene_id=1,
+            character_refs=["levi", "kite"],
+            world_state={
+                "environment_zone": "flooded street",
+                "characters": {
+                    "levi": {"altitude": "grounded", "weapon": "odachi"},
+                    "kite": {"altitude": "airborne", "on_screen": False},
+                },
+                "allies": [["levi"]],
+                "opponents": [["kite"]],
+                "transition_delta": "",
+            },
+        )
+    )
+    brief = vision._clip_audit_context(
+        scene, 2, frame_ratios=vision.CLIP_AUDIT_FRAME_RATIOS_DETAILED
+    )
+    assert "WORLD CONTINUITY CONTRACT" in brief
+    assert "Environment zone: flooded street" in brief
+    assert "'levi': altitude: grounded, weapon: odachi" in brief
+    assert (
+        "'kite': altitude: airborne, weapon: unarmed, "
+        "OFF-SCREEN (must NOT be visibly rendered)" in brief
+    )
+    assert "Allies (same side)" in brief
+    assert "Opponents (fighting each other)" in brief
+    # An empty transition_delta rides no line; the frame line follows the
+    # ratios the caller passes (six detailed moments here).
+    assert "Changed since the previous scene" not in brief
+    assert "The remaining 6 images" in brief
+    assert "5%, 24%" in brief
 
 
 def test_audit_clips_no_clip_on_disk_is_noop(tmp_path: Path) -> None:
@@ -385,7 +573,7 @@ def test_audit_clips_fails_open_on_extraction_error(
     failure noted: auto-QA never blocks the pipeline over tooling hiccups and
     never burns a VLM inference on a clip it cannot see."""
 
-    def _boom(clip: Path, temp: Path) -> list[Path]:
+    def _boom(clip: Path, temp: Path, ratios: tuple[float, ...]) -> list[Path]:
         raise RuntimeError("ffmpeg frame export failed: invalid data")
 
     monkeypatch.setattr(vision, "_extract_clip_frames", _boom)
@@ -414,7 +602,9 @@ def test_audit_clips_fails_open_on_unparseable_verdict(
     """Prose instead of JSON fails open (pass=True, defect 'none')."""
     frames = _real_frames(tmp_path)
     monkeypatch.setattr(
-        vision, "_extract_clip_frames", lambda clip, temp: list(frames)
+        vision,
+        "_extract_clip_frames",
+        lambda clip, temp, ratios=vision.CLIP_AUDIT_FRAME_RATIOS: list(frames),
     )
     manifest = _manifest([_scene_dict()])
     project = _project(tmp_path, manifest, clips={1: b"clip"})
@@ -440,7 +630,9 @@ def test_audit_clips_unknown_defect_degrades_to_none(
     'none' but keeps pass=False (the VLM clearly saw something wrong)."""
     frames = _real_frames(tmp_path)
     monkeypatch.setattr(
-        vision, "_extract_clip_frames", lambda clip, temp: list(frames)
+        vision,
+        "_extract_clip_frames",
+        lambda clip, temp, ratios=vision.CLIP_AUDIT_FRAME_RATIOS: list(frames),
     )
     manifest = _manifest([_scene_dict()])
     project = _project(tmp_path, manifest, clips={1: b"clip"})

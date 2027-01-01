@@ -375,6 +375,63 @@ def test_update_scene_clip_fields_flip_clip_only(
     assert persisted["scenes"][1]["duration_sec"] == 4.5
 
 
+def test_update_scene_accepts_the_h3_model_preset_and_reflips_clip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """h3_model is a whitelisted scene field: setting a preset persists it
+    and flips clip_status to needs_redo (the clip must re-render on the new
+    checkpoint), mirroring clip_route. An unknown preset is rejected."""
+    project = write_project(
+        tmp_path,
+        make_manifest(
+            scenes=[
+                make_scene(scene_id=1, clip_status="rendered"),
+                make_scene(scene_id=2),
+                make_scene(scene_id=3),
+                make_scene(scene_id=4),
+            ]
+        ),
+    )
+    patch_settings(monkeypatch, tmp_path / "projects")
+
+    result = mcp_server.update_scene("mcp_parity", 1, {"h3_model": "prism"})
+
+    assert result["auto_marked_needs_redo"] == ["clip_status"]
+    persisted = load_manifest_dict(project)
+    assert persisted["scenes"][0]["h3_model"] == "prism"
+    assert persisted["scenes"][0]["clip_status"] == "needs_redo"
+
+    with pytest.raises(Exception, match="h3_model"):
+        mcp_server.update_scene("mcp_parity", 1, {"h3_model": "flux"})
+
+
+def test_update_scene_accepts_use_env_plate_and_reflips_clip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """use_env_plate is a whitelisted scene field: disabling it persists and
+    flips clip_status to needs_redo (the clip must re-render WITHOUT the
+    plate), mirroring h3_model. Unknown keys stay rejected by the whitelist."""
+    project = write_project(
+        tmp_path,
+        make_manifest(
+            scenes=[
+                make_scene(scene_id=1, clip_status="rendered"),
+                make_scene(scene_id=2),
+                make_scene(scene_id=3),
+                make_scene(scene_id=4),
+            ]
+        ),
+    )
+    patch_settings(monkeypatch, tmp_path / "projects")
+
+    result = mcp_server.update_scene("mcp_parity", 1, {"use_env_plate": False})
+
+    assert result["auto_marked_needs_redo"] == ["clip_status"]
+    persisted = load_manifest_dict(project)
+    assert persisted["scenes"][0]["use_env_plate"] is False
+    assert persisted["scenes"][0]["clip_status"] == "needs_redo"
+
+
 def test_update_scene_respects_explicit_status(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -693,12 +750,14 @@ def test_render_episode_clips_stage_skips_casting_preflight(
 def test_render_episode_rejects_bad_params(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """stage/candidates/video_backend validation happens before anything
-    else (no settings, no disk)."""
+    """stage/candidates/candidates_scope/video_backend validation happens
+    before anything else (no settings, no disk)."""
     with pytest.raises(ValueError, match="stage must be one of"):
         mcp_server.render_episode("x", stage="bogus")
     with pytest.raises(ValueError, match="candidates must be between 1 and 5"):
         mcp_server.render_episode("x", candidates=9)
+    with pytest.raises(ValueError, match="candidates_scope must be one of"):
+        mcp_server.render_episode("x", candidates_scope="everybody")
     with pytest.raises(ValueError, match="unknown video_backend"):
         mcp_server.render_episode("x", video_backend="sora")
 

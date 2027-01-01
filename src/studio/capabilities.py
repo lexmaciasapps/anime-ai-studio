@@ -228,12 +228,124 @@ def _static_catalog() -> dict[str, list[dict[str, Any]]]:
                 requires_workflow="minimax_h3_ref2va",
             ),
         ],
+        "h3_models": [
+            _option(
+                "h3_model",
+                scope="render",
+                type_="enum",
+                values=["workflow", "prism", "nvfp4", "singularity"],
+                default="workflow",
+                value="workflow",
+                what_it_does=(
+                    "Renders whatever workflows/minimax_h3_ref2va_api.json "
+                    "carries (no checkpoint pinning)."
+                ),
+                when_to_use="The default: your disk workflow is already the checkpoint you validated.",
+                when_not_to_use="When the disk JSON drifted or you want a reproducible preset.",
+                requires_workflow="minimax_h3_ref2va",
+            ),
+            _option(
+                "h3_model",
+                scope="render",
+                type_="enum",
+                values=["workflow", "prism", "nvfp4", "singularity"],
+                default="workflow",
+                value="prism",
+                what_it_does=(
+                    "Pins PRISM_DMAD_PDMD_int8.safetensors at 8 steps, "
+                    "euler/beta; the distilled checkpoint keeps the turbo "
+                    "LoRA OFF on both routes."
+                ),
+                when_to_use="When you validated PRISM and want it independent of the disk JSON.",
+                when_not_to_use="When the PRISM checkpoint is not installed in ComfyUI.",
+                requires_workflow="minimax_h3_ref2va",
+            ),
+            _option(
+                "h3_model",
+                scope="render",
+                type_="enum",
+                values=["workflow", "prism", "nvfp4", "singularity"],
+                default="workflow",
+                value="nvfp4",
+                what_it_does=(
+                    "Pins minimax_h3_ref2va_pruned_nvfp4.safetensors: 20 "
+                    "steps with --hq, the 4-step turbo LoRA on the fast "
+                    "route; res_multistep/simple."
+                ),
+                when_to_use="The VRAM-lean NVFP4 checkpoint with the full hq contract.",
+                when_not_to_use="When the NVFP4 checkpoint is not installed in ComfyUI.",
+                requires_workflow="minimax_h3_ref2va",
+            ),
+            _option(
+                "h3_model",
+                scope="render",
+                type_="enum",
+                values=["workflow", "prism", "nvfp4", "singularity"],
+                default="workflow",
+                value="singularity",
+                what_it_does=(
+                    "Pins the SingularityV3 TurboFusion8s Ref2VA checkpoint "
+                    "at 8 steps, euler/beta; the baked-in distillation keeps "
+                    "the turbo LoRA OFF on both routes."
+                ),
+                when_to_use="When you validated Singularity and want it independent of the disk JSON.",
+                when_not_to_use="When the Singularity checkpoint is not installed in ComfyUI.",
+                requires_workflow="minimax_h3_ref2va",
+            ),
+            _option(
+                "h3_model",
+                scope="scene",
+                type_="enum",
+                values=["auto", "workflow", "prism", "nvfp4", "singularity"],
+                default="auto",
+                value="auto",
+                what_it_does=(
+                    "Per-scene checkpoint override: 'auto' (default) inherits "
+                    "the run-wide --h3-model; any preset pins just this scene."
+                ),
+                when_to_use="A/B-testing one checkpoint against another scene by scene.",
+                when_not_to_use="Uniform episodes — set the run-wide --h3-model instead.",
+            ),
+            _option(
+                "sigma_shift_video",
+                scope="render",
+                type_="float",
+                default=None,
+                rng=">=0",
+                what_it_does=(
+                    "Injects a MiniMaxH3SigmaShift node into the Ref2VA "
+                    "workflow with this shift_video value (the validated JSON "
+                    "carries none by default; the continuum template uses "
+                    "12.0). Omitting BOTH shift flags leaves the workflow's "
+                    "own schedule untouched."
+                ),
+                when_to_use="Tuning the noise schedule of validated Ref2VA renders.",
+                when_not_to_use="Default renders — the validated workflow schedule is the reference.",
+                requires_workflow="minimax_h3_ref2va",
+            ),
+            _option(
+                "sigma_shift_audio",
+                scope="render",
+                type_="float",
+                default=None,
+                rng=">=0",
+                what_it_does=(
+                    "Injects a MiniMaxH3SigmaShift node into the Ref2VA "
+                    "workflow with this shift_audio value (continuum template "
+                    "default 3.0). Providing only one of the two shift flags "
+                    "falls back to the template default for the other."
+                ),
+                when_to_use="Tuning the audio-side noise schedule of Ref2VA renders.",
+                when_not_to_use="Default renders — the validated workflow schedule is the reference.",
+                requires_workflow="minimax_h3_ref2va",
+            ),
+        ],
         "scene_routes": [
             _option(
                 "clip_route",
                 scope="scene",
                 type_="enum",
-                values=["auto", "ref2va", "fl2va"],
+                values=["auto", "ref2va", "staged_ref2va", "fl2va"],
                 default="auto",
                 value="auto",
                 what_it_does=(
@@ -248,7 +360,7 @@ def _static_catalog() -> dict[str, list[dict[str, Any]]]:
                 "clip_route",
                 scope="scene",
                 type_="enum",
-                values=["auto", "ref2va", "fl2va"],
+                values=["auto", "ref2va", "staged_ref2va", "fl2va"],
                 default="auto",
                 value="ref2va",
                 what_it_does=(
@@ -263,7 +375,26 @@ def _static_catalog() -> dict[str, list[dict[str, Any]]]:
                 "clip_route",
                 scope="scene",
                 type_="enum",
-                values=["auto", "ref2va", "fl2va"],
+                values=["auto", "ref2va", "staged_ref2va", "fl2va"],
+                default="auto",
+                value="staged_ref2va",
+                what_it_does=(
+                    "Staged Ref2VA: renders the scene's keyframe FIRST (the "
+                    "images stage does NOT skip it), then the clip animates "
+                    "that reviewed keyframe as <Picture 1> — the composition, "
+                    "framing and pose staging anchor — with the cast portraits "
+                    "shifted one slot right. A missing keyframe degrades to "
+                    "plain ref2va with a warning."
+                ),
+                when_to_use="Action or composition-critical scenes you want to review before the GPU-heavy clip render.",
+                when_not_to_use="Scenes with no character_refs, or v2v scenes (source segment wins).",
+                requires_workflow="minimax_h3_ref2va",
+            ),
+            _option(
+                "clip_route",
+                scope="scene",
+                type_="enum",
+                values=["auto", "ref2va", "staged_ref2va", "fl2va"],
                 default="auto",
                 value="fl2va",
                 what_it_does=(
@@ -606,6 +737,53 @@ def _static_catalog() -> dict[str, list[dict[str, Any]]]:
                     "reference they consume."
                 ),
             ),
+            _option(
+                "world_state",
+                scope="scene",
+                type_="dict-or-null",
+                default=None,
+                what_it_does=(
+                    "Bloque B continuity contract per scene: environment zone, "
+                    "every character's location/altitude/form/weapon/on_screen/"
+                    "facing, the allied and opposing groups, and the change "
+                    "from the previous scene (transition_delta). The linter "
+                    "rejects prompts that contradict it (spatial teleport, "
+                    "equipment, friendly fire, off-screen refs) and the "
+                    "detailed clip audit judges the render against it "
+                    "(world_state_mismatch)."
+                ),
+                when_to_use=(
+                    "Fights or v2v adaptations where characters move between "
+                    "levels, hold weapons or switch sides — the contract keeps "
+                    "every cut physically honest."
+                ),
+                when_not_to_use=(
+                    "Simple narrative reels — null (the default) keeps the "
+                    "historical behavior; old manifests load unchanged."
+                ),
+            ),
+            _option(
+                "forensic_vision",
+                scope="from-video",
+                type_="bool",
+                default=False,
+                what_it_does=(
+                    "Bloque B forensic pass for `studio from-video`: three "
+                    "uncropped frames per segment (15%/50%/85%) go through one "
+                    "VLM load and answer a strict-JSON world contract, attached "
+                    "to the segment as forensic_hint and folded into "
+                    "visual_hint so the Director casts from real spatial facts."
+                ),
+                when_to_use=(
+                    "v2v sources with ambiguous staging (who is airborne, who "
+                    "holds what) — the forensic hint is ground truth the "
+                    "Director may never contradict."
+                ),
+                when_not_to_use=(
+                    "Fast drafts or VISION_ENABLED=false — the pass fails open "
+                    "and stays off by default."
+                ),
+            ),
         ],
         "quality_and_selection": [
             _option(
@@ -625,6 +803,27 @@ def _static_catalog() -> dict[str, list[dict[str, Any]]]:
                 when_not_to_use=(
                     "Full-episode renders (budget); and note the automatic "
                     "clip-QA is SKIPPED with candidates > 1 — selection is human."
+                ),
+            ),
+            _option(
+                "candidates_scope",
+                scope="render",
+                type_="str",
+                default="bookends",
+                values=["bookends", "all"],
+                what_it_does=(
+                    "Which scenes receive the --candidates Best-of-N takes: "
+                    "'bookends' (default) the HOOK/CLIMAX scenes (every scene "
+                    "when the reel has <= 4 scenes, or exactly --scene N); "
+                    "'all' every selected scene."
+                ),
+                when_to_use=(
+                    "Style experiments or VFX-heavy episodes where EVERY "
+                    "scene's look is worth N renders."
+                ),
+                when_not_to_use=(
+                    "Budget-conscious full-episode renders — 'all' multiplies "
+                    "the GPU cost by N x the whole episode."
                 ),
             ),
             _option(
@@ -809,6 +1008,21 @@ def _static_catalog() -> dict[str, list[dict[str, Any]]]:
                 when_not_to_use="n/a (fixed).",
             ),
             _option(
+                "native_audio_deharsh",
+                scope="assemble",
+                type_="command",
+                default=False,
+                what_it_does=(
+                    "Softens MiniMax H3 native-audio harshness (sibilance and "
+                    "brittle highs) BEFORE the final loudnorm: a gentle -2 dB "
+                    "presence cut at 3.2 kHz plus a -4 dB high-shelf at "
+                    "7.5 kHz. Loudness still lands on the same -14 LUFS "
+                    "platform target."
+                ),
+                when_to_use="h3_native reels whose native track sounds sharp or brittle.",
+                when_not_to_use="tts-engine reels (the voice is already clean) — the cut only dulls the mix.",
+            ),
+            _option(
                 "trim_start_sec",
                 scope="scene",
                 type_="float",
@@ -837,6 +1051,23 @@ def _static_catalog() -> dict[str, list[dict[str, Any]]]:
                 ),
                 when_to_use="Clips with dead tail frames (freeze, drift after the beat).",
                 when_not_to_use="The tail carries the scene's last beat — trimming cuts it.",
+            ),
+            _option(
+                "action_pace_ratio",
+                scope="scene",
+                type_="float",
+                default=1.0,
+                rng="0.55-1.0",
+                what_it_does=(
+                    "Kinetic pacing: dialogue-free scenes (no narration_text "
+                    "and no h3_script <d> tag) compress their clip duration to "
+                    "duration_sec * action_pace_ratio, so fast action cuts land "
+                    "tighter. Spoken scenes are NEVER compressed (lip-sync and "
+                    "native H3 audio ride the rendered duration); 1.0 keeps the "
+                    "historical duration."
+                ),
+                when_to_use="Pure-action scenes (slash volleys, chase beats) that need faster cuts.",
+                when_not_to_use="Any narrated or h3_native dialogue scene — pacing would desync the voice.",
             ),
             _option(
                 "impact_timestamps_sec",
@@ -1069,8 +1300,9 @@ def get_studio_capabilities(
         catalog is pure static + filesystem reads — safe and instant.
 
     Returns a dict with the option categories (dialogue_engines,
-    video_backends, scene_routes, visual_presets, framing_and_subtitles,
-    casting_and_continuity, quality_and_selection, audio_and_pacing),
+    video_backends, h3_models, scene_routes, visual_presets,
+    framing_and_subtitles, casting_and_continuity, quality_and_selection,
+    audio_and_pacing),
     ``grade_looks`` (the human description of every ``grade_preset``),
     ``workflows`` (installed/missing per JSON), ``commands`` and — when
     ``check_services`` — ``services`` (Strata is probed at the SERVER ROOT,

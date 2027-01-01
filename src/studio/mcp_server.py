@@ -425,11 +425,13 @@ def create_from_video(
     aspect: str = "9:16",
     style: str = "story",
     no_vision: bool = False,
+    forensic_vision: bool = False,
     strict_v2v: bool = False,
     max_scenes: int = 18,
     script: str | None = None,
     use_gemini: bool | None = None,
     plan_json: str | None = None,
+    dialogue_engine: str = "tts",
     grade_preset: str = "none",
     subtitle_style: str = "karaoke",
     show_hook: bool = True,
@@ -450,6 +452,10 @@ def create_from_video(
     ``subtitle_lang``: "en" or "es" subtitle language for "ja" reels.
     ``aspect``: "9:16" or "16:9". ``style``: "story" or "trailer".
     ``no_vision``: skip the Bloque 8 VLM frame analysis (local route only).
+    ``forensic_vision``: True enables the Bloque B forensic world-state
+    pass (local route only; ignored with ``no_vision=True``) — three
+    uncropped frames per segment answer a strict-JSON world contract whose
+    facts are folded into ``visual_hint`` for the Director.
     ``strict_v2v``: True pins the Bloque 7 frame-first chain (v2v_mode=True);
     False (default) is the Live-Action Actor-First route — the Director casts
     live-action actors from the character_profiles sheets and every keyframe
@@ -465,6 +471,11 @@ def create_from_video(
     pasted into Google AI Studio web). When given, the Gemini API call and
     the local Director are both skipped; no GEMINI_API_KEY and no idea are
     required.
+    ``dialogue_engine`` ("tts" or "h3_native") selects the audio pipeline on
+    the Gemini plan route: "h3_native" stamps the MiniMax H3 native A/V
+    engine, drops each scene's Wan VACE source clip (keeping the video/frame
+    references) and defaults character scenes to the ref2va route. The local
+    Director route only supports "tts" (it raises on "h3_native").
 
     Cinematic look: ``grade_preset`` ("none", "amber_epic" or "cold_noir"),
     ``subtitle_style`` ("karaoke", "cinema" or "none"), ``show_hook``,
@@ -500,6 +511,9 @@ def create_from_video(
         raise ValueError(msg)
     if subtitle_style not in ("karaoke", "cinema", "none"):
         msg = "subtitle_style must be one of: karaoke, cinema, none"
+        raise ValueError(msg)
+    if dialogue_engine not in ("tts", "h3_native"):
+        msg = "dialogue_engine must be one of: tts, h3_native"
         raise ValueError(msg)
     if tiktok_frame:
         # Cinema v7: the widescreen-in-vertical format is produced at native
@@ -605,11 +619,17 @@ def create_from_video(
             fetch_start = fetch_end = None
             section_start_sec = 0.0
         fetch_source_video(project_dir, source, start=fetch_start, end=fetch_end)
+        seg_overrides: dict[str, float] = {}
+        if dialogue_engine == "h3_native":
+            # MiniMax H3 native multi-shot blocks run up to 15 s; the Wan
+            # VACE 5 s planned-window trim would gut them.
+            seg_overrides["max_seg_sec"] = comfy.H3_MAX_CLIP_SEC
         segments = extract_planned_segments(
             project_dir,
             plan.scenes,
             section_start_sec=section_start_sec,
             aspect_ratio=aspect,
+            **seg_overrides,
         )
         manifest = plan_to_manifest(
             plan,
@@ -623,6 +643,7 @@ def create_from_video(
             # Live-Action Actor-First default; strict_v2v opts into the
             # Bloque 7 frame-first chain.
             v2v_mode=strict_v2v,
+            dialogue_engine=dialogue_engine,
             grade_preset=grade_preset,
             subtitle_style=subtitle_style,
             show_hook=show_hook,
@@ -632,6 +653,13 @@ def create_from_video(
             style_bible=style_bible or None,
         )
     else:
+        if dialogue_engine == "h3_native":
+            msg = (
+                "dialogue_engine='h3_native' requires the Gemini plan route "
+                "(set GEMINI_API_KEY, use_gemini=True or pass plan_json); the "
+                "local Director route only supports 'tts'."
+            )
+            raise ValueError(msg)
         fetch_source_video(project_dir, source, start=start, end=end)
         segments = segment_source_video(
             project_dir,
@@ -639,6 +667,9 @@ def create_from_video(
             describe_visuals=not no_vision,
             max_segments=max_scenes,
             vision_context=idea,
+            # --no-vision skips EVERY VLM pass, forensic included (same
+            # semantics as the CLI's --forensic-vision flag).
+            forensic_vision=forensic_vision and not no_vision,
         )
         manifest = generate_v2v_manifest(
             idea,
@@ -748,6 +779,10 @@ def render_episode(
     web_refs: bool = True,
     depth_mode: str = "lite",
     candidates: int = 1,
+    candidates_scope: str = "bookends",
+    h3_model: str = "workflow",
+    sigma_shift_video: float | None = None,
+    sigma_shift_audio: float | None = None,
     upscale: bool | None = None,
     supervise: bool = False,
 ) -> dict:
@@ -767,6 +802,11 @@ def render_episode(
     Wan 2.2/VACE routes, "minimax_h3" forces the H3 FL2VA keyframe route
     and "minimax_h3_ref2va" forces direct portrait animation (each H3
     backend degrades to Wan with a warning when its JSON is missing).
+    ``h3_model`` selects the Ref2VA checkpoint preset: "workflow" (default)
+    renders whatever ``minimax_h3_ref2va_api.json`` carries;
+    "prism"/"nvfp4"/"singularity" pin the validated checkpoint plus its
+    sampler/scheduler/steps, so the render no longer depends on the disk
+    state.
     ``auto_qa`` (default True) runs the VLM keyframe audit after the images
     stage and smart-retries each failed keyframe once (targeted positive
     reinforcement + fresh seed) before any clip renders; single-``scene``
@@ -786,7 +826,10 @@ def render_episode(
     scenes, or exactly ``scene`` when given: candidates park in
     ``02_clips/candidates/`` with a ``02_clips/review_candidates.html``
     gallery; candidate 1 is auto-promoted and any winner is swappable with
-    ``pick_candidate``. ``upscale`` decouples the MiniMax H3 native latent
+    ``pick_candidate``. ``candidates_scope`` ("bookends" default / "all")
+    overrides that targeting: "all" renders the N takes for EVERY selected
+    scene (N x full-episode GPU budget). ``upscale`` decouples the MiniMax
+    H3 native latent
     upscale from ``hq`` (None follows hq; True/False force the 1.5x/1.0x
     refine factor). ``no_refs``
     renders keyframes from picture 1 (the source
@@ -812,6 +855,12 @@ def render_episode(
         raise ValueError("scene must be >= 1")
     if not 1 <= candidates <= 5:
         raise ValueError("candidates must be between 1 and 5")
+    if candidates_scope not in ("bookends", "all"):
+        raise ValueError("candidates_scope must be one of: bookends, all")
+    if h3_model not in ("workflow", *comfy.REF2VA_MODELS):
+        raise ValueError(
+            "h3_model must be one of: workflow, prism, nvfp4, singularity"
+        )
     if video_backend not in ("auto", "wan", "minimax_h3", "minimax_h3_ref2va"):
         raise ValueError(
             f"unknown video_backend {video_backend!r}: "
@@ -1064,6 +1113,10 @@ def render_episode(
                 use_vace=use_vace,
                 video_backend=video_backend,
                 candidates=candidates,
+                candidates_scope=candidates_scope,
+                h3_model=h3_model,
+                sigma_shift_video=sigma_shift_video,
+                sigma_shift_audio=sigma_shift_audio,
             )
             summary["clips"] = _asset_rows(raw_clip_results)
             if candidates > 1:
@@ -1725,6 +1778,7 @@ def assemble_episode(
     no_music: bool = False,
     cinema_grade: bool = True,
     fast_nvenc: bool = False,
+    native_audio_deharsh: bool = False,
 ) -> dict:
     """Assemble the draft reel ``05_output/draft.mp4`` with FFmpeg.
 
@@ -1737,6 +1791,8 @@ def assemble_episode(
     fallback — audio tracks only). ``cinema_grade=False`` skips the Bloque 6
     35mm grade (contrast/vignette/grain) before subtitles. ``fast_nvenc=True``
     encodes with h264_nvenc (GPU) instead of the default libx264 HQ CPU encode.
+    ``native_audio_deharsh=True`` softens H3 native-audio harshness (sibilance
+    and brittle highs) before the final loudnorm.
     """
     project_dir = _resolve_project_dir(project)
     music_path: Path | None = None
@@ -1755,6 +1811,7 @@ def assemble_episode(
         letterbox=letterbox,
         tiktok_frame=tiktok_frame,
         no_music=no_music,
+        native_audio_deharsh=native_audio_deharsh,
     )
     return {
         "project_id": manifest.project_id,
@@ -1773,11 +1830,16 @@ def build_episode(
     vace: bool = False,
     backend: str = "auto",
     candidates: int = 1,
+    candidates_scope: str = "bookends",
+    h3_model: str = "workflow",
+    sigma_shift_video: float | None = None,
+    sigma_shift_audio: float | None = None,
     upscale_clips: bool = False,
     dialogue_engine: str | None = None,
     foley_source: str = "auto",
     music: str | None = None,
     no_music: bool = False,
+    native_audio_deharsh: bool = False,
     stop_after_images: bool = False,
     cinema_grade: bool = True,
     auto_qa: bool = True,
@@ -1798,10 +1860,14 @@ def build_episode(
     foley pass — the H3 native audio track owns the full sound design.
     ``backend``: clip video backend ("auto" prefers MiniMax H3 when its
     workflows are installed, "wan" pins Wan 2.2/VACE, "minimax_h3" and
-    "minimax_h3_ref2va" force the H3 routes). ``foley_source``: "auto" runs
+    "minimax_h3_ref2va" force the H3 routes). ``h3_model``: the Ref2VA
+    checkpoint preset forwarded to the clips stage ("workflow" default;
+    "prism"/"nvfp4"/"singularity" pin the validated checkpoint).
+    ``foley_source``: "auto" runs
     MMAudio when installed and no H3 backend is active, "mmaudio" always
     runs it, "h3" never does. ``hq``/``upscale``/``vace``/``candidates``/
-    ``depth_mode``/``auto_qa``/``auto_clip_qa``/``supervise`` behave exactly
+    ``candidates_scope``/``depth_mode``/``auto_qa``/``auto_clip_qa``/
+    ``supervise`` behave exactly
     as in ``render_episode``. ``upscale_clips`` adds the optional neural
     RealESRGAN stage after the clips. ``music``/``no_music`` own the
     soundtrack (the ACE-Step stage is skipped when either is given).
@@ -1812,6 +1878,12 @@ def build_episode(
     """
     if not 1 <= candidates <= 5:
         raise ValueError("candidates must be between 1 and 5")
+    if candidates_scope not in ("bookends", "all"):
+        raise ValueError("candidates_scope must be one of: bookends, all")
+    if h3_model not in ("workflow", *comfy.REF2VA_MODELS):
+        raise ValueError(
+            "h3_model must be one of: workflow, prism, nvfp4, singularity"
+        )
     if backend not in ("auto", "wan", "minimax_h3", "minimax_h3_ref2va"):
         msg = "backend must be one of: auto, wan, minimax_h3, minimax_h3_ref2va"
         raise ValueError(msg)
@@ -1890,6 +1962,10 @@ def build_episode(
         auto_clip_qa=auto_clip_qa,
         upscale=upscale,
         candidates=candidates,
+        candidates_scope=candidates_scope,
+        h3_model=h3_model,
+        sigma_shift_video=sigma_shift_video,
+        sigma_shift_audio=sigma_shift_audio,
     )
     if upscale_clips:
         if comfy.video_upscale_workflow_path() is None:
@@ -1944,6 +2020,7 @@ def build_episode(
         fast_nvenc=fast_nvenc,
         cinema_grade=cinema_grade,
         no_music=no_music,
+        native_audio_deharsh=native_audio_deharsh,
     )
     return summary
 

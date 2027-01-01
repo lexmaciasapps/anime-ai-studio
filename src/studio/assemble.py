@@ -82,6 +82,14 @@ VOICE_CLARITY_FILTERS = "highpass=f=85,equalizer=f=3000:t=q:w=1.5:g=2.0"
 CINEMA_GRADE_FILTERS = (
     "eq=contrast=1.05:saturation=0.92,vignette=PI/5,noise=alls=2:allf=t+u"
 )
+#: Bloque A native de-harsh: MiniMax H3's native audio track can carry harsh
+#: sibilance and brittle high frequencies. A gentle -2 dB presence cut at
+#: 3.2 kHz plus a -4 dB high-shelf at 7.5 kHz soften them WITHOUT touching
+#: the intelligibility band; the chain rides BEFORE loudnorm so the final
+#: mix still lands exactly on the -14 LUFS platform target.
+NATIVE_AUDIO_DEHARSH_FILTERS = (
+    "equalizer=f=3200:t=q:w=2.0:g=-2.0,highshelf=f=7500:g=-4.0"
+)
 #: Cinematic color-grade presets (35mm-style equivalents), applied INSTEAD OF
 #: the Bloque 6 grade and BEFORE the subtitle burn (stacking both would
 #: double-contrast the image and crush the shadows — levi_vs_beast_v4 audit).
@@ -265,6 +273,7 @@ def render_final(
     burn_subtitles: bool = True,
     music_volume: float | None = None,
     no_music: bool = False,
+    native_audio_deharsh: bool = False,
 ) -> ProjectManifest:
     """Assemble the draft reel and record ``final_video_path`` in the manifest.
 
@@ -301,6 +310,11 @@ def render_final(
     ``music_volume`` overrides swell/attenuate it inside each scene's content
     window. Per-scene ``trim_start_sec``/``trim_end_sec`` cut dead clip
     frames; h3_native reels assemble with the native L-cut audio path.
+
+    Bloque A: ``native_audio_deharsh=True`` (CLI ``assemble
+    --native-audio-deharsh``) softens H3's harsh native highs (a -2 dB 3.2 kHz
+    presence cut + a -4 dB 7.5 kHz high-shelf, see
+    :data:`NATIVE_AUDIO_DEHARSH_FILTERS`) before the final loudnorm.
     """
     settings = settings or get_settings()
     manifest = load_manifest(project_dir)
@@ -384,6 +398,7 @@ def render_final(
         no_music=no_music,
         music_start_sec=float(manifest.music_start_sec),
         scene_music_windows=scene_music_windows or None,
+        native_audio_deharsh=native_audio_deharsh,
     )
     output = project_dir / OUTPUT_SUBDIR / DRAFT_FILENAME
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -759,6 +774,23 @@ def _impact_video_fx(item: _ScenePlan, *, target_w: int, target_h: int) -> list[
     ]
 
 
+def _final_mix_loudnorm(source: str, *, native_audio_deharsh: bool) -> str:
+    """The final loudnorm stage -> ``[mixout]`` (Bloque A: optional de-harsh).
+
+    ``source`` is the already-bracketed filter label (``"[ca]``/``"[mixed]"``).
+    ``native_audio_deharsh`` inserts :data:`NATIVE_AUDIO_DEHARSH_FILTERS`
+    BEFORE loudnorm so the de-harshed mix is normalized to the same
+    ``-14 LUFS`` platform target as the untouched one — the filter never
+    changes the delivery loudness, only its high-frequency harshness.
+    """
+    if native_audio_deharsh:
+        return (
+            f"{source}{NATIVE_AUDIO_DEHARSH_FILTERS},"
+            "loudnorm=I=-14:TP=-1.5:LRA=11[mixout]"
+        )
+    return f"{source}loudnorm=I=-14:TP=-1.5:LRA=11[mixout]"
+
+
 def _build_graph(
     plan: list[_ScenePlan],
     total: float,
@@ -777,6 +809,7 @@ def _build_graph(
     no_music: bool = False,
     music_start_sec: float = 0.0,
     scene_music_windows: list[tuple[float, float, float]] | None = None,
+    native_audio_deharsh: bool = False,
 ) -> tuple[list[str], str, str]:
     """Build the ffmpeg input list, the filter_complex graph and the video output label (S7).
 
@@ -1075,7 +1108,9 @@ def _build_graph(
             scene_music_windows=scene_music_windows,
         )
     if clean_audio:
-        filters.append("[ca]loudnorm=I=-14:TP=-1.5:LRA=11[mixout]")
+        filters.append(
+            _final_mix_loudnorm("[ca]", native_audio_deharsh=native_audio_deharsh)
+        )
     elif native_av_mode:
         # H3 native A/V mode WITH a real music bed: the native track is the
         # mix's lead (unity gain, never ducked or muted — it IS the dialogue
@@ -1090,7 +1125,7 @@ def _build_graph(
         filters.append(
             "[ca_mix][msc_ducked]amix=inputs=2:duration=first:normalize=0[mixed]"
         )
-        filters.append("[mixed]loudnorm=I=-14:TP=-1.5:LRA=11[mixout]")
+        filters.append(_final_mix_loudnorm("[mixed]", native_audio_deharsh=native_audio_deharsh))
     else:
         # Cinema v6: soft vocal-band carve on the music bed — the score keeps
         # its body while the narration sits in a clean pocket at 2.8 kHz.
@@ -1160,7 +1195,7 @@ def _build_graph(
         filters.append(
             f"{mixed}amix=inputs={len(mix_labels)}:duration=first:normalize=0[mixed]"
         )
-        filters.append("[mixed]loudnorm=I=-14:TP=-1.5:LRA=11[mixout]")
+        filters.append(_final_mix_loudnorm("[mixed]", native_audio_deharsh=native_audio_deharsh))
     video_out = "[cv]"
     # Cinematic look, before the subtitle burn so grain and vignette never
     # touch the text. A preset REPLACES the Bloque 6 grade (never stacks: two

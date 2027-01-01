@@ -367,6 +367,127 @@ def describe_frames(
 
 
 # ---------------------------------------------------------------------------
+# Bloque B: forensic multi-frame world-state extraction for v2v segments
+# ---------------------------------------------------------------------------
+
+#: Strict-JSON forensic prompt for :func:`describe_segment_forensics`: THREE
+#: uncropped frames of ONE source segment (15% / 50% / 85%) -> ONE world
+#: contract dict. The verdict shape mirrors the manifest's ``WorldState``
+#: contract (environment zone, per-character location/altitude/form/weapon/
+#: on_screen/facing, allied and opposing groups, transition delta) so the
+#: v2v Director can read it as ground truth — lists of objects, never open
+#: dicts. ``RECONCILE_MAX_NEW_TOKENS`` caps the generation (JSON payload,
+#: not a 2-3 sentence description).
+FORENSIC_PROMPT = (
+    "You are a forensic continuity analyst for THREE frames of the SAME "
+    "video segment, in playback order (early, middle, late). Reply with "
+    "ONE single JSON object and nothing else, matching exactly this "
+    "structure: "
+    '{"environment_zone": "one short phrase", '
+    '"characters": [{"name": "character name", "location": "where they '
+    'physically are", "altitude": "grounded", "form": "body form", '
+    '"weapon": "weapon literally held", "on_screen": true, "facing": '
+    '"direction they face"}], '
+    '"allies": [["names fighting on the same side"]], '
+    '"opponents": [["names fighting against each other"]], '
+    '"transition_delta": "what visibly changed between the first and the '
+    'last frame"} '
+    "Rules: describe ONLY what is literally visible across these three "
+    "frames — never invent characters, weapons, positions or factions. "
+    "altitude must be one of: 'grounded' (feet on a surface), 'airborne' "
+    "(off every surface), 'submerged' (below water), 'unknown'. weapon is "
+    "the empty string unless a weapon is literally held in a hand. "
+    "on_screen is true only when the character is visibly present in the "
+    "frames. Use 'unknown' or the empty string for anything not clearly "
+    "visible. allies and opponents list ONLY groups you actually see "
+    "interacting as one side versus another; empty lists when the frames "
+    "show no conflict."
+)
+
+#: Lenient ``{...}`` extraction for the forensic verdict (same shape as
+#: :func:`_parse_audit_response`: first JSON block wins, anything else
+#: fails open).
+_FORENSIC_JSON_RE = re.compile(r"\{.*\}", re.DOTALL)
+
+
+def _parse_forensic_json(text: str) -> dict[str, Any]:
+    """Lenient extraction of the forensic verdict; ``{}`` when unparseable."""
+    match = _FORENSIC_JSON_RE.search(text)
+    if match is None:
+        return {}
+    try:
+        data = json.loads(match.group(0))
+    except json.JSONDecodeError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def describe_segment_forensics(
+    frame_groups: Sequence[Sequence[Path | str]],
+    *,
+    settings: Settings | None = None,
+    model: Any | None = None,
+    processor: Any | None = None,
+    no_unload: bool = False,
+) -> list[dict[str, Any]]:
+    """Forensic world-state extraction for v2v segments (Bloque B).
+
+    One group per source segment (three uncropped frames each, in playback
+    order): ONE VLM load answers EVERY group with the strict-JSON
+    :data:`FORENSIC_PROMPT` and returns one dict per group, in order.
+
+    FAILS OPEN: vision disabled or an empty group yields ``{}``; an
+    unparseable verdict or a per-group generation error (corrupt frame,
+    CUDA hiccup) yields ``{}`` for THAT group only — the forensic pass
+    must never abort segmentation. Same VRAM discipline as
+    :func:`describe_frames` (on CUDA: Strata unloaded unless ``no_unload``
+    and ComfyUI freed before the load; ``model``/``processor`` may be
+    injected as a pair for tests; model, processor and the CUDA cache are
+    always released in ``finally``).
+    """
+    from studio.config import get_settings
+
+    settings = settings or get_settings()
+    groups = [[Path(path) for path in group] for group in frame_groups]
+    if not groups or not settings.vision_enabled:
+        return [{} for _ in groups]
+
+    uses_cuda = settings.vision_device.startswith("cuda")
+    if uses_cuda:
+        if not no_unload:
+            unload_strata(settings=settings)
+        free_comfyui(settings=settings)
+
+    if model is None or processor is None:
+        model, processor = _load_vlm(settings.vision_model, settings.vision_device)
+
+    try:
+        hints: list[dict[str, Any]] = []
+        for group in groups:
+            if not group:
+                hints.append({})
+                continue
+            try:
+                text = _generate_for_images(
+                    model,
+                    processor,
+                    group,
+                    FORENSIC_PROMPT,
+                    max_new_tokens=RECONCILE_MAX_NEW_TOKENS,
+                )
+            except (RuntimeError, OSError, ValueError):
+                hints.append({})
+                continue
+            hints.append(_parse_forensic_json(text))
+        return hints
+    finally:
+        # Drop our references (injected objects survive for the caller) and
+        # hand the VRAM back before the next GPU stage allocates.
+        del model, processor
+        _release_vram(uses_cuda)
+
+
+# ---------------------------------------------------------------------------
 # Casting-reference ground truth: describe a refs directory before scripting
 # ---------------------------------------------------------------------------
 
@@ -595,6 +716,7 @@ CLIP_AUDIT_DEFECTS = (
     "wardrobe_morph",
     "ghost_cut",
     "physics_or_mouth_glitch",
+    "world_state_mismatch",
 )
 
 #: Moments of the clip's OWN timeline the three audit frames are extracted
@@ -602,6 +724,13 @@ CLIP_AUDIT_DEFECTS = (
 #: to catch a face/wardrobe mutation or a ghost cut without clustering on
 #: the (usually clean) opening frame.
 CLIP_AUDIT_FRAME_RATIOS = (0.20, 0.55, 0.85)
+
+#: Moments of the clip's OWN timeline the SIX detailed-audit frames are
+#: extracted at (Bloque B): denser coverage of the whole clip so a
+#: world_state_mismatch (a grounded contract rendered flying, an unarmed
+#: contract holding a weapon, allies attacking each other) cannot hide
+#: between three samples.
+CLIP_AUDIT_FRAME_RATIOS_DETAILED = (0.05, 0.24, 0.42, 0.62, 0.80, 0.95)
 
 #: Strict QC prompt for the clip audit: five OBJECTIVE mid-clip defects only,
 #: one short JSON verdict per clip. The images ride in a fixed order — the
@@ -631,6 +760,45 @@ CLIP_AUDIT_PROMPT = (
     "else's face between the frames; "
     "physics_or_mouth_glitch — the mouth spits fire or objects, broken "
     "anatomy, or extra limbs. "
+    "Judge ONLY what is literally visible; never invent defects. If none "
+    "of the defects is visible, answer pass=true with defect 'none'."
+)
+
+#: Bloque B detailed-audit prompt: the SAME five objective mid-clip defects
+#: plus ``world_state_mismatch``, judged over SIX frames (the denser
+#: :data:`CLIP_AUDIT_FRAME_RATIOS_DETAILED` moments). The world continuity
+#: contract rides the context brief (:func:`_clip_audit_context`), so the
+#: inspector compares the rendered clip against the manifest's ground truth.
+CLIP_AUDIT_PROMPT_DETAILED = (
+    "You are a strict quality-control inspector for ONE generated video "
+    "clip. The images are, in order: the character reference portraits "
+    "(the cast's real live-action faces — ground-truth identity), then "
+    "SIX frames extracted from the SAME clip in playback order: FRAME "
+    "5%, FRAME 24%, FRAME 42%, FRAME 62%, FRAME 80%, FRAME 95%. Reply "
+    "with ONE single JSON object and nothing else, matching exactly this "
+    "structure: "
+    '{"pass": true, "defect": "none", "reason": "short sentence"} or '
+    '{"pass": false, "defect": "<defect name>", "reason": "short '
+    'sentence"}. The defect field must be exactly one of: none, '
+    "identity_drift, eye_artifact, wardrobe_morph, ghost_cut, "
+    "physics_or_mouth_glitch, world_state_mismatch. Check these six "
+    "objective defects ACROSS the six frames: "
+    "identity_drift — the face or species mutates mid-clip (a bald "
+    "character grows hair or a mane, the face becomes unrecognizable or "
+    "switches to another person when compared to the reference portraits); "
+    "eye_artifact — eyes roll back into the head, severe strabismus, or "
+    "rays/lasers shoot from or cross the eyes; "
+    "wardrobe_morph — clothing changes mid-clip or contradicts the "
+    "reference portraits; "
+    "ghost_cut — an unrequested hard cut inserts another shot or someone "
+    "else's face between the frames; "
+    "physics_or_mouth_glitch — the mouth spits fire or objects, broken "
+    "anatomy, or extra limbs; "
+    "world_state_mismatch — the clip contradicts the world continuity "
+    "contract given in the brief above: a character the contract grounds "
+    "is rendered flying or airborne, a character the contract leaves "
+    "unarmed holds a weapon, declared allies attack each other, or a "
+    "character the contract marks off-screen is visibly rendered. "
     "Judge ONLY what is literally visible; never invent defects. If none "
     "of the defects is visible, answer pass=true with defect 'none'."
 )
@@ -1070,17 +1238,24 @@ def _clip_duration(path: Path) -> float:
         raise RuntimeError(f"ffprobe returned no duration for {path}") from exc
 
 
-def _extract_clip_frames(clip_path: Path, temp_dir: Path) -> list[Path]:
-    """One frame at each :data:`CLIP_AUDIT_FRAME_RATIOS` moment of the clip.
+def _extract_clip_frames(
+    clip_path: Path,
+    temp_dir: Path,
+    ratios: tuple[float, ...] = CLIP_AUDIT_FRAME_RATIOS,
+) -> list[Path]:
+    """One frame at each moment of ``ratios`` of the clip's OWN timeline.
 
     The seek runs on the clip's OWN timeline (:func:`_clip_duration`), never
     at source time, and lands in ``temp_dir`` (the caller's TemporaryDirectory
-    cleans every frame up). Fails loudly: the caller treats an extraction
-    failure as a fail-open pass, never as a defect.
+    cleans every frame up). ``ratios`` defaults to the standard three audit
+    moments; the Bloque B detailed pass passes
+    :data:`CLIP_AUDIT_FRAME_RATIOS_DETAILED` for denser coverage. Fails
+    loudly: the caller treats an extraction failure as a fail-open pass,
+    never as a defect.
     """
     duration = _clip_duration(clip_path)
     frames: list[Path] = []
-    for index, ratio in enumerate(CLIP_AUDIT_FRAME_RATIOS):
+    for index, ratio in enumerate(ratios):
         frame = temp_dir / f"frame_{index}.png"
         command = [
             "ffmpeg",
@@ -1124,8 +1299,18 @@ def _clip_cast_portraits(project_dir: Path, scene: Scene) -> list[Path]:
     return portraits
 
 
-def _clip_audit_context(scene: Scene, n_portraits: int, dialogue_engine: str = "tts") -> str:
-    """Mechanical image-order map so the inspector never guesses roles."""
+def _clip_audit_context(
+    scene: Scene,
+    n_portraits: int,
+    dialogue_engine: str = "tts",
+    frame_ratios: tuple[float, ...] = CLIP_AUDIT_FRAME_RATIOS,
+) -> str:
+    """Mechanical image-order map so the inspector never guesses roles.
+
+    Bloque B: when the scene carries a ``world_state`` contract, its facts
+    ride the brief too — the detailed auditor judges the render against the
+    manifest's ground truth (``world_state_mismatch``).
+    """
     lines = [
         "Clip audit (ground truth from the manifest):",
         (
@@ -1136,7 +1321,7 @@ def _clip_audit_context(scene: Scene, n_portraits: int, dialogue_engine: str = "
     if dialogue_engine == "h3_native":
         # MiniMax H3 native-audio clips are MULTI-SHOT blocks: the model
         # authors the internal [Shot N] cuts itself, so a hard cut between
-        # two of the three audit frames is the INTENDED edit, never a
+        # two audit frames is the INTENDED edit, never a
         # defect. The context tells the inspector up front; any surviving
         # ghost_cut verdict is suppressed mechanically in _audit_one_clip.
         lines.append(
@@ -1151,10 +1336,41 @@ def _clip_audit_context(scene: Scene, n_portraits: int, dialogue_engine: str = "
             "portrait(s), in character_refs order — ground-truth identity "
             "and wardrobe."
         )
+    world = scene.world_state
+    if world is not None:
+        lines.append(
+            "- WORLD CONTINUITY CONTRACT (ground truth — the clip MUST "
+            "obey it; any contradiction is world_state_mismatch):"
+        )
+        if world.environment_zone:
+            lines.append(f"  - Environment zone: {world.environment_zone}")
+        for slug, state in sorted(world.characters.items()):
+            facts = []
+            if state.location:
+                facts.append(f"location: {state.location}")
+            facts.append(f"altitude: {state.altitude}")
+            if state.form:
+                facts.append(f"form: {state.form}")
+            facts.append(
+                f"weapon: {state.weapon}" if state.weapon else "weapon: unarmed"
+            )
+            if not state.on_screen:
+                facts.append("OFF-SCREEN (must NOT be visibly rendered)")
+            if state.facing:
+                facts.append(f"facing: {state.facing}")
+            lines.append(f"  - '{slug}': " + ", ".join(facts))
+        if world.allies:
+            lines.append(f"  - Allies (same side): {world.allies}")
+        if world.opponents:
+            lines.append(f"  - Opponents (fighting each other): {world.opponents}")
+        if world.transition_delta:
+            lines.append(
+                f"  - Changed since the previous scene: {world.transition_delta}"
+            )
     lines.append(
-        f"- The remaining {len(CLIP_AUDIT_FRAME_RATIOS)} images are frames "
+        f"- The remaining {len(frame_ratios)} images are frames "
         "of the SAME clip in playback order: "
-        + ", ".join(f"{ratio:.0%}" for ratio in CLIP_AUDIT_FRAME_RATIOS)
+        + ", ".join(f"{ratio:.0%}" for ratio in frame_ratios)
         + "."
     )
     return "\n".join(lines)
@@ -1168,12 +1384,15 @@ def _audit_one_clip(
     frames: list[Path],
     *,
     dialogue_engine: str = "tts",
+    detailed: bool = False,
 ) -> dict[str, Any]:
-    """One clip's three frames -> one QC verdict dict.
+    """One clip's frames -> one QC verdict dict.
 
     ONE inference per clip through :func:`_generate_for_images`: the cast
-    portraits (when on disk) ride first, then the three frames, with the
-    strict :data:`CLIP_AUDIT_PROMPT` verdict contract.
+    portraits (when on disk) ride first, then the frames, with the strict
+    audit verdict prompt (:data:`CLIP_AUDIT_PROMPT`, or
+    :data:`CLIP_AUDIT_PROMPT_DETAILED` when ``detailed`` — the Bloque B
+    world_state-aware six-frame critic).
 
     ``dialogue_engine="h3_native"`` suppresses ``ghost_cut`` verdicts:
     h3_native clips are multi-shot blocks whose internal cuts are intended
@@ -1183,9 +1402,18 @@ def _audit_one_clip(
     """
     portraits = _clip_cast_portraits(project_dir, scene)
     images = [*portraits, *frames]
-    context = _clip_audit_context(scene, len(portraits), dialogue_engine=dialogue_engine)
+    frame_ratios = (
+        CLIP_AUDIT_FRAME_RATIOS_DETAILED if detailed else CLIP_AUDIT_FRAME_RATIOS
+    )
+    audit_prompt = CLIP_AUDIT_PROMPT_DETAILED if detailed else CLIP_AUDIT_PROMPT
+    context = _clip_audit_context(
+        scene,
+        len(portraits),
+        dialogue_engine=dialogue_engine,
+        frame_ratios=frame_ratios,
+    )
     text = _generate_for_images(
-        model, processor, images, f"{context}\n\n{CLIP_AUDIT_PROMPT}"
+        model, processor, images, f"{context}\n\n{audit_prompt}"
     )
     parsed = _parse_audit_response(text, CLIP_AUDIT_DEFECTS)
     if (
@@ -1213,18 +1441,25 @@ def audit_clips(
     model: Any | None = None,
     processor: Any | None = None,
     no_unload: bool = False,
+    detailed: bool = False,
 ) -> list[dict[str, Any]]:
     """Audit every existing clip with the local VLM (clip-level auto-QA).
 
     One VLM load (single VRAM handshake, same discipline as
     :func:`audit_keyframes`) reviews every scene whose ``clip_path`` exists
-    on disk: ffmpeg extracts three frames at 20% / 55% / 85% of the clip's
+    on disk: ffmpeg extracts one frame at each audit moment of the clip's
     REAL duration into a TemporaryDirectory, and ONE inference per clip sees
-    ``[cast portraits..., frame_20, frame_55, frame_85]`` against the strict
-    :data:`CLIP_AUDIT_PROMPT` (five mid-clip defects:
-    :data:`CLIP_AUDIT_DEFECTS`). Failed clips are marked ``clip_status =
-    "needs_redo"`` and the manifest is persisted so the next render stage
-    re-animates exactly those clips with a fresh seed.
+    ``[cast portraits..., frames...]`` against the strict clip audit prompt
+    (:data:`CLIP_AUDIT_DEFECTS` defect vocabulary). Failed clips are marked
+    ``clip_status = "needs_redo"`` and the manifest is persisted so the next
+    render stage re-animates exactly those clips with a fresh seed.
+
+    Bloque B ``detailed=True`` switches to the six-frame world_state-aware
+    critic: frames are extracted at
+    :data:`CLIP_AUDIT_FRAME_RATIOS_DETAILED` moments, the prompt is
+    :data:`CLIP_AUDIT_PROMPT_DETAILED` (adds ``world_state_mismatch``) and
+    every scene's ``world_state`` contract rides the context brief. The
+    default stays the historical three-frame / 20-55-85% audit.
 
     The audit FAILS OPEN everywhere: an unparseable JSON verdict passes, and
     a clip whose frames cannot be extracted (corrupt file, missing ffmpeg)
@@ -1257,6 +1492,9 @@ def audit_clips(
     if not targets:
         return []
 
+    frame_ratios = (
+        CLIP_AUDIT_FRAME_RATIOS_DETAILED if detailed else CLIP_AUDIT_FRAME_RATIOS
+    )
     uses_cuda = settings.vision_device.startswith("cuda")
     if uses_cuda:
         if not no_unload:
@@ -1271,7 +1509,9 @@ def audit_clips(
         with tempfile.TemporaryDirectory(prefix="studio_clip_audit_") as temp_dir:
             for scene, clip_path in targets:
                 try:
-                    frames = _extract_clip_frames(clip_path, Path(temp_dir))
+                    frames = _extract_clip_frames(
+                        clip_path, Path(temp_dir), frame_ratios
+                    )
                 except (RuntimeError, OSError) as exc:
                     results.append(
                         {
@@ -1292,6 +1532,7 @@ def audit_clips(
                     scene,
                     frames,
                     dialogue_engine=manifest.dialogue_engine,
+                    detailed=detailed,
                 )
                 results.append(verdict)
                 if not verdict["pass"]:

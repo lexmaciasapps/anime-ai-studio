@@ -114,6 +114,100 @@ def timestamp_to_sec(value: str | float) -> float:
     return hours * 3600.0 + minutes * 60.0 + seconds
 
 
+class GeminiCharacterWorldState(BaseModel):
+    """One character's world contract as Gemini fills it.
+
+    Developer-API-safe boundary model: the world contract rides as a LIST of
+    these objects (never an open dict), because the structured-output schema
+    rejects extra properties on object maps. ``plan_to_manifest``
+    slugifies ``name`` into the manifest's keyed dict.
+    """
+
+    name: str = Field(
+        description=(
+            "Character display name (must match the shot's character_refs); "
+            "plan_to_manifest slugifies it into the world_state key."
+        ),
+    )
+    location: str = Field(
+        default="",
+        max_length=80,
+        description=(
+            "Where the character physically is in this shot (e.g. 'roof "
+            "ridge', 'street level'). Empty when unknown."
+        ),
+    )
+    altitude: Literal["grounded", "airborne", "submerged", "unknown"] = Field(
+        default="unknown",
+        description=(
+            "Vertical state observed in the frames: 'grounded' feet on a "
+            "surface, 'airborne' off every surface, 'submerged' below water, "
+            "'unknown' undetermined."
+        ),
+    )
+    form: str = Field(
+        default="",
+        max_length=80,
+        description=(
+            "Body/form state (e.g. 'human', 'shadow specter'). Empty when "
+            "unknown."
+        ),
+    )
+    weapon: str = Field(
+        default="",
+        max_length=80,
+        description=(
+            "Weapon LITERALLY held in a hand (empty string = unarmed). Never "
+            "invent one the frames do not show."
+        ),
+    )
+    on_screen: bool = Field(
+        default=True,
+        description="True when the character is physically visible in this shot.",
+    )
+    facing: str = Field(
+        default="",
+        max_length=80,
+        description="Direction the character faces. Advisory only.",
+    )
+
+
+class GeminiWorldState(BaseModel):
+    """Per-shot world continuity contract as Gemini fills it (Bloque B).
+
+    Lists of objects only — the Developer API response schema rejects open
+    dict maps, so ``characters`` is a list of :class:`GeminiCharacterWorldState`
+    and ``allies``/``opponents`` are lists of name lists; ``plan_to_manifest``
+    slugifies every name into the manifest contract.
+    """
+
+    environment_zone: str = Field(
+        default="",
+        max_length=120,
+        description="The shot's environment zone in one short phrase.",
+    )
+    characters: list[GeminiCharacterWorldState] = Field(
+        default_factory=list,
+        description="One entry per character visible (or referenced) in the shot.",
+    )
+    allies: list[list[str]] = Field(
+        default_factory=list,
+        description="Groups of character names fighting ON THE SAME SIDE.",
+    )
+    opponents: list[list[str]] = Field(
+        default_factory=list,
+        description="Groups of character names fighting AGAINST EACH OTHER.",
+    )
+    transition_delta: str = Field(
+        default="",
+        max_length=160,
+        description=(
+            "What visibly CHANGED between the previous shot and this one "
+            "(empty when the world stays frozen)."
+        ),
+    )
+
+
 class GeminiPlannedScene(BaseModel):
     """One iconic shot planned by Gemini from the real video pixels/audio."""
 
@@ -146,6 +240,16 @@ class GeminiPlannedScene(BaseModel):
         default=None,
         max_length=220,
         description="Natural translation of the narration for ja reels; None otherwise.",
+    )
+    h3_script: str = Field(
+        default="",
+        description=(
+            "H3-Context-IR 6-section script for dialogue_engine='h3_native' "
+            "scenes (subject_definitions / summary / retention_analysis / "
+            "detailed_description / overall_soundscape / non_diegetic_music). "
+            "Empty on tts routes; plan_to_manifest stamps it onto the scene "
+            "when the engine is h3_native."
+        ),
     )
     voice_instruct: str | None = Field(
         default=None,
@@ -245,6 +349,17 @@ class GeminiPlannedScene(BaseModel):
             "forward so damage never resets between cuts. Empty = pristine."
         ),
     )
+    world_state: GeminiWorldState | None = Field(
+        default=None,
+        description=(
+            "Bloque B continuity contract for this shot: the environment zone, "
+            "every character's location/altitude/form/weapon/on_screen/facing, "
+            "the allied and opposing groups, and the change from the previous "
+            "shot. Fill it from the REAL pixels (forensic hints included); "
+            "never invent positions or weapons. Null when the shot carries no "
+            "spatial contract (old plans stay valid)."
+        ),
+    )
     continue_from_scene: int | None = Field(
         default=None,
         description=(
@@ -256,14 +371,16 @@ class GeminiPlannedScene(BaseModel):
             "plan_to_manifest (this LLM-facing boundary stays lenient)."
         ),
     )
-    clip_route: Literal["auto", "ref2va", "fl2va"] = Field(
+    clip_route: Literal["auto", "ref2va", "staged_ref2va", "fl2va"] = Field(
         default="auto",
         description=(
             "Per-scene MiniMax H3 route override: 'auto' lets the backend "
             "resolve Ref2VA vs FL2VA automatically (historical routing); "
-            "'ref2va' forces the direct portrait-animation route; 'fl2va' "
-            "forces the keyframe route. Leave 'auto' unless the shot truly "
-            "demands one route."
+            "'ref2va' forces the direct portrait-animation route; "
+            "'staged_ref2va' anchors the animation on the scene's reviewed "
+            "keyframe (<Picture 1>) with the cast portraits shifted one "
+            "slot right; 'fl2va' forces the keyframe route. Leave 'auto' "
+            "unless the shot truly demands one route."
         ),
     )
     chain_last_frame: bool = Field(
@@ -911,6 +1028,15 @@ object.
 - `damage_state` is the CUMULATIVE wardrobe/wound state at that point of the
   reel (e.g. "blood streak on the left cheek, torn cloak"): once damage
   appears it is carried forward and never resets between cuts.
+- `world_state` is the shot's PHYSICAL continuity contract (Bloque B): fill
+  it from the real pixels ONLY — `environment_zone` (one short phrase), one
+  entry per visible character (`name` must match character_refs; `location`,
+  `altitude` grounded/airborne/submerged/unknown, `form`, `weapon` ONLY when
+  literally held, `on_screen`, `facing`), the `allies`/`opponents` name groups
+  and the `transition_delta` from the previous shot. A faceless glowing-eyed
+  silhouette is ONE character (form "shadow specter"), never a crowd. Leave
+  it null when the shot has no spatial contract; never invent positions,
+  weapons or factions the frames do not show.
 - `continue_from_scene` marks a shot that DIRECTLY continues the previous
   one (same fight beat, same location, continuous action): set it to the
   1-based index of that shot. It must be a BACKWARD reference (lower than
@@ -1698,6 +1824,44 @@ def _with_color_atmosphere(image_prompt: str, color_atmosphere: str) -> str:
     return f"{image_prompt.rstrip()} Color atmosphere: {atmosphere}."
 
 
+def _world_state_payload(scene: GeminiPlannedScene) -> dict[str, Any] | None:
+    """Convert the LLM-facing world contract into the manifest dict (Bloque B).
+
+    ``None`` when the plan carries no contract (old plans / shots without a
+    spatial contract stay valid). Otherwise a clean ``WorldState``-shaped dict:
+    ``characters`` keyed by the SLUGIFIED name (the manifest contract), and
+    ``allies``/``opponents`` slugified too so every identity map uses the same
+    keys. The Pydantic validator re-normalizes defensively; this keeps the
+    stamped manifest already slug-clean.
+    """
+    world_state = scene.world_state
+    if world_state is None:
+        return None
+    characters: dict[str, Any] = {}
+    for character in world_state.characters:
+        slug = slugify_name(character.name)
+        if not slug:
+            continue
+        characters[slug] = {
+            "location": character.location,
+            "altitude": character.altitude,
+            "form": character.form,
+            "weapon": character.weapon,
+            "on_screen": character.on_screen,
+            "facing": character.facing,
+        }
+    return {
+        "environment_zone": world_state.environment_zone,
+        "characters": characters,
+        "allies": [[slugify_name(name) for name in group if slugify_name(name)] for group in world_state.allies],
+        "opponents": [
+            [slugify_name(name) for name in group if slugify_name(name)]
+            for group in world_state.opponents
+        ],
+        "transition_delta": world_state.transition_delta,
+    }
+
+
 def plan_to_manifest(
     plan: GeminiVideoPlan,
     segments: list[dict[str, Any]],
@@ -1709,6 +1873,7 @@ def plan_to_manifest(
     subtitle_language: str | None,
     source_video_path: str,
     v2v_mode: bool = False,
+    dialogue_engine: str = "tts",
     grade_preset: str = "none",
     subtitle_style: str = "karaoke",
     show_hook: bool = True,
@@ -1734,6 +1899,15 @@ def plan_to_manifest(
     stamped for traceability but do not drive the keyframes). ``--strict-
     v2v`` passes True to pin the Bloque 7 frame-first chain.
 
+    ``dialogue_engine="h3_native"`` (with ``v2v_mode=False``) switches the
+    reel to MiniMax H3 native A/V: the manifest stamps
+    ``dialogue_engine="h3_native"``, each scene drops its ``source_clip_path``
+    (the ``source_video_path``/``source_frame_path`` references stay for
+    traceability and to avoid an accidental Wan VACE fallback), and scenes
+    carrying ``character_refs`` default their ``clip_route`` to ``ref2va``
+    (the direct portrait-animation route). The plan's per-scene ``h3_script``
+    rides through onto the manifest scenes.
+
     The cinematic-look kwargs (``subtitle_style``, ``show_hook``,
     ``letterbox``) are stamped onto the manifest here. ``grade_preset`` and
     ``color_atmosphere`` follow caller-first precedence: an explicit caller
@@ -1754,6 +1928,12 @@ def plan_to_manifest(
     # its default ("none" / "" mean no preference).
     grade = grade_preset if grade_preset != "none" else plan.grade_preset
     atmosphere = color_atmosphere.strip() or plan.color_atmosphere.strip()
+    # h3_native native A/V route (Live-Action Actor-First only): the manifest
+    # stamps the engine, scenes drop their Wan VACE source clip (keeping the
+    # video/frame references for traceability and to avoid an accidental VACE
+    # fallback) and character scenes default to the ref2va portrait route.
+    # strict v2v keeps the historical frame-first chain untouched.
+    h3_native_route = dialogue_engine == "h3_native" and not v2v_mode
     stamped: list[dict[str, Any]] = []
     for index, (scene, segment) in enumerate(zip(plan.scenes, segments), start=1):
         # Scene-local picture indices: the Gemini plan may have written the
@@ -1796,8 +1976,13 @@ def plan_to_manifest(
                 "sfx_cue": scene.sfx_cue,
                 "character_refs": scene.character_refs,
                 "voice_instruct": scene.voice_instruct,
-                "source_clip_path": segment["source_clip_path"],
+                "source_clip_path": (
+                    None if h3_native_route else segment["source_clip_path"]
+                ),
                 "source_frame_path": segment["source_frame_path"],
+                # H3-Context-IR script (h3_native route): rides through from
+                # the plan; empty on tts routes (the Scene default).
+                "h3_script": scene.h3_script,
                 # Gemini watched the real pixels: its visual_hint is observed
                 # ground truth, stamped from the segment (carried by
                 # extract_planned_segments) exactly like the local VLM hint.
@@ -1813,11 +1998,20 @@ def plan_to_manifest(
                 "location_id": scene.location_id,
                 "screen_direction": scene.screen_direction,
                 "damage_state": scene.damage_state,
+                # Bloque B world continuity contract (slugified keys; None
+                # keeps the historical behavior for old plans).
+                "world_state": _world_state_payload(scene),
                 "continue_from_scene": continue_ref,
                 # Chained hybrid route + per-scene render/audio overrides:
                 # defaults keep the historical behavior bit-identical.
                 "chain_last_frame": scene.chain_last_frame and continue_ref is not None,
-                "clip_route": scene.clip_route,
+                "clip_route": (
+                    "ref2va"
+                    if h3_native_route
+                    and scene.character_refs
+                    and scene.clip_route == "auto"
+                    else scene.clip_route
+                ),
                 "trim_start_sec": scene.trim_start_sec,
                 "trim_end_sec": scene.trim_end_sec,
                 "impact_timestamps_sec": scene.impact_timestamps_sec,
@@ -1901,6 +2095,9 @@ def plan_to_manifest(
         # classic Qwen Edit character path with the cast portraits. True is
         # the --strict-v2v opt-in for the Bloque 7 frame-first chain.
         "v2v_mode": v2v_mode,
+        # MiniMax H3 native A/V engine (h3_native route only; strict v2v and
+        # the tts default keep the historical "tts" engine).
+        "dialogue_engine": "h3_native" if h3_native_route else "tts",
         # Cinematic-look choices: caller-first precedence for grade and
         # atmosphere (the plan only fills the caller's defaults).
         "grade_preset": grade,

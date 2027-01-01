@@ -469,6 +469,410 @@ def test_segment_source_video_describe_visuals_false_skips_vision(
 
 
 # ---------------------------------------------------------------------------
+# Bloque B: forensic multi-frame world-state extraction
+# ---------------------------------------------------------------------------
+
+
+_VERDICT_JSON = json.dumps(
+    {
+        "environment_zone": "ruined rooftop, night rain",
+        "characters": [
+            {
+                "name": "Levi",
+                "location": "roof ridge",
+                "altitude": "grounded",
+                "form": "human",
+                "weapon": "",
+                "on_screen": True,
+                "facing": "camera left",
+            }
+        ],
+        "allies": [["Levi"]],
+        "opponents": [],
+        "transition_delta": "",
+    }
+)
+
+
+def test_describe_segment_forensics_parses_strict_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One VLM call per group over the THREE frames, with the forensic
+    prompt capped at RECONCILE_MAX_NEW_TOKENS; the strict-JSON verdict is
+    parsed into one dict per group, in order."""
+    frame = tmp_path / "frame_01.png"
+    frame.write_bytes(png_bytes())
+    calls: list[dict[str, Any]] = []
+
+    def fake_generate(
+        model: Any,
+        processor: Any,
+        image_paths: Any,
+        prompt_text_block: str,
+        *,
+        max_new_tokens: int = 256,
+    ) -> str:
+        calls.append(
+            {
+                "n_images": len(list(image_paths)),
+                "prompt": prompt_text_block,
+                "max_new_tokens": max_new_tokens,
+            }
+        )
+        return _VERDICT_JSON
+
+    monkeypatch.setattr(vision, "_generate_for_images", fake_generate)
+
+    hints = vision.describe_segment_forensics(
+        [[frame, frame, frame]],
+        settings=make_settings(vision_device="cpu"),
+    )
+
+    assert len(calls) == 1
+    assert calls[0]["n_images"] == 3
+    assert calls[0]["prompt"] == vision.FORENSIC_PROMPT
+    assert calls[0]["max_new_tokens"] == vision.RECONCILE_MAX_NEW_TOKENS
+    assert hints == [json.loads(_VERDICT_JSON)]
+
+
+def test_describe_segment_forensics_fails_open_per_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unparseable verdict or a per-group generation error yields {}
+    for THAT group only; an empty group never reaches generation; the
+    forensic pass must never abort segmentation."""
+    frame = tmp_path / "frame_01.png"
+    frame.write_bytes(png_bytes())
+    generated: list[int] = []
+
+    def fake_generate(
+        model: Any,
+        processor: Any,
+        image_paths: Any,
+        prompt_text_block: str,
+        *,
+        max_new_tokens: int = 256,
+    ) -> str:
+        n = len(list(image_paths))
+        generated.append(n)
+        if n == 1:
+            raise RuntimeError("CUDA hiccup on a corrupt frame")
+        return "I cannot answer that. (no JSON here)"
+
+    monkeypatch.setattr(vision, "_generate_for_images", fake_generate)
+
+    hints = vision.describe_segment_forensics(
+        [[frame, frame, frame], [frame], []],
+        settings=make_settings(vision_device="cpu"),
+    )
+
+    # Garbage verdict -> {}, generation error -> {}, empty group -> {}
+    # (and the empty group never reached the VLM).
+    assert hints == [{}, {}, {}]
+    assert generated == [3, 1]
+
+
+def test_describe_segment_forensics_disabled_returns_blanks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """VISION_ENABLED=false: no handshake, no model load, one {} per group."""
+    frame = tmp_path / "frame_01.png"
+    frame.write_bytes(png_bytes())
+
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("disabled vision must not touch the GPU stack")
+
+    original_load = vision._load_vlm
+    vision._load_vlm = _boom  # type: ignore[assignment]
+    try:
+        hints = vision.describe_segment_forensics(
+            [[frame, frame, frame]],
+            settings=make_settings(vision_enabled=False, vision_device="cuda:0"),
+        )
+    finally:
+        vision._load_vlm = original_load  # type: ignore[assignment]
+    assert hints == [{}]
+
+
+def test_describe_segment_forensics_cuda_handshake_and_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Same VRAM discipline as describe_frames: Strata unloaded first, then
+    ComfyUI freed, model loaded from settings, VRAM released in finally."""
+    frame = tmp_path / "frame_01.png"
+    frame.write_bytes(png_bytes())
+    settings = make_settings(vision_model="test/vlm", vision_device="cuda:0")
+
+    calls: list[str] = []
+    model = _FakeModel()
+    processor = _FakeProcessor(_VERDICT_JSON)
+
+    def fake_unload(*, settings: Any) -> bool:
+        calls.append("unload_strata")
+        return True
+
+    def fake_free(*, settings: Any) -> bool:
+        calls.append("free_comfyui")
+        return True
+
+    def fake_load(model_id: str, device: str) -> tuple[Any, Any]:
+        calls.append(f"load:{model_id}")
+        return model, processor
+
+    cache_calls: list[int] = []
+    monkeypatch.setattr(vision, "unload_strata", fake_unload)
+    monkeypatch.setattr(vision, "free_comfyui", fake_free)
+    monkeypatch.setattr(vision, "_load_vlm", fake_load)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: cache_calls.append(1))
+
+    hints = vision.describe_segment_forensics(
+        [[frame, frame, frame]], settings=settings
+    )
+
+    assert hints == [json.loads(_VERDICT_JSON)]
+    assert calls[:2] == ["unload_strata", "free_comfyui"]
+    assert "load:test/vlm" in calls
+    # The generation carries the forensic prompt's JSON cap.
+    assert model.generate_calls[0]["max_new_tokens"] == vision.RECONCILE_MAX_NEW_TOKENS
+    assert cache_calls == [1]  # VRAM released after the pass
+
+
+def _forensic_segment_mocks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[list[float]], list[list[Path]]]:
+    """Segmentation + full-frame export mocks for the forensic pass:
+    records every _export_full_frames_for_vlm timestamp batch (call order:
+    Bloque 8 description pass first, forensic pass second)."""
+    timestamps_batches: list[list[float]] = []
+    temp_dirs: list[Path] = []
+
+    def fake_export_frame(video: Path, dest: Path, length: float) -> float:
+        dest.write_bytes(b"frame")
+        return 0.4
+
+    monkeypatch.setattr(v2v, "_export_frame", fake_export_frame)
+
+    def fake_full_frames(
+        source: Path,
+        ts: list[float],
+        dest_dir: Path,
+        *,
+        fallback_paths: list[Path] | None = None,
+    ) -> list[Path]:
+        timestamps_batches.append(list(ts))
+        temp_dirs.append(dest_dir)
+        return [dest_dir / f"full_{index:02d}.png" for index in range(len(ts))]
+
+    monkeypatch.setattr(v2v, "_export_full_frames_for_vlm", fake_full_frames)
+    return timestamps_batches, temp_dirs
+
+
+def test_segment_source_video_forensic_vision_attaches_hints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """forensic_vision=True: THREE uncropped frames per segment at 15%/50%/
+    85% of the segment's OWN duration, ONE describe_segment_forensics load
+    for ALL groups; the strict-JSON verdict attaches as forensic_hint and
+    enriches visual_hint (blank verdicts stay omitted)."""
+    project = _make_project(tmp_path)
+    _segmentation_mocks(monkeypatch, cuts=[2.5, 5.0, 7.5])
+    timestamps_batches, _temp_dirs = _forensic_segment_mocks(monkeypatch)
+
+    # Bloque 8 description pass stays: segment 1 gets a visual_hint the
+    # forensic facts are APPENDED to; segments 2-4 stay blank.
+    monkeypatch.setattr(
+        vision,
+        "describe_frames",
+        lambda paths, **kwargs: ["young boy in the rain", "", "", ""],
+    )
+
+    groups_seen: list[list[list[Path]]] = []
+    verdicts: list[dict[str, Any]] = [
+        json.loads(_VERDICT_JSON),
+        {},  # blank verdict: the segment stays forensic-free
+        {"environment_zone": "rooftop"},
+        {},
+    ]
+
+    def fake_forensics(
+        frame_groups: Any, *, settings: Any = None, no_unload: bool = False
+    ) -> list[dict[str, Any]]:
+        groups_seen.append([[Path(p) for p in group] for group in frame_groups])
+        return verdicts
+
+    monkeypatch.setattr(vision, "describe_segment_forensics", fake_forensics)
+
+    segments = v2v.segment_source_video(
+        project, settings=make_settings(), forensic_vision=True
+    )
+
+    assert len(segments) == 4
+    # ONE VLM load for ALL groups: three frames per segment, in order.
+    assert len(groups_seen) == 1
+    assert len(groups_seen[0]) == 4
+    assert all(len(group) == 3 for group in groups_seen[0])
+    # Two export batches: the Bloque 8 winning frames (0.4 ratio) first,
+    # then the forensic 15%/50%/85% timestamps of each segment's OWN span.
+    assert len(timestamps_batches) == 2
+    assert timestamps_batches[0] == pytest.approx([1.0, 3.5, 6.0, 8.5])
+    assert timestamps_batches[1] == pytest.approx(
+        [
+            0.375, 1.25, 2.125,  # seg 1: (0, 2.5)
+            2.875, 3.75, 4.625,  # seg 2: (2.5, 5)
+            5.375, 6.25, 7.125,  # seg 3: (5, 7.5)
+            7.875, 8.75, 9.625,  # seg 4: (7.5, 10)
+        ]
+    )
+    # Verdict 1: forensic_hint attached, visual_hint ENRICHED (base kept).
+    assert segments[0]["forensic_hint"] == json.loads(_VERDICT_JSON)
+    assert segments[0]["visual_hint"].startswith("young boy in the rain")
+    assert "Forensic world state:" in segments[0]["visual_hint"]
+    assert "roof ridge" in segments[0]["visual_hint"]
+    # Verdict 2 (blank): no forensic_hint, no enrichment.
+    assert "forensic_hint" not in segments[1]
+    assert "visual_hint" not in segments[1]
+    # Verdict 3: no Bloque 8 base, so the forensic summary stands alone.
+    assert segments[2]["forensic_hint"] == {"environment_zone": "rooftop"}
+    assert segments[2]["visual_hint"] == "Forensic world state: rooftop"
+    # Verdict 4 (blank): untouched Bloque 7 shape.
+    assert "forensic_hint" not in segments[3]
+    assert "visual_hint" not in segments[3]
+
+
+def test_segment_source_video_forensic_vision_fails_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed forensic frame export leaves every segment Bloque-7-shaped:
+    no forensic_hint, no enrichment, no abort (describe_visuals=False keeps
+    the forensic pass as the only VLM consumer)."""
+    project = _make_project(tmp_path)
+    _segmentation_mocks(monkeypatch, cuts=[5.0])
+
+    def fake_export_frame(video: Path, dest: Path, length: float) -> float:
+        dest.write_bytes(b"frame")
+        return 0.4
+
+    monkeypatch.setattr(v2v, "_export_frame", fake_export_frame)
+
+    def boom(
+        source: Path,
+        ts: list[float],
+        dest_dir: Path,
+        *,
+        fallback_paths: list[Path] | None = None,
+    ) -> list[Path]:
+        raise RuntimeError("ffmpeg frame export failed: invalid data")
+
+    monkeypatch.setattr(v2v, "_export_full_frames_for_vlm", boom)
+
+    def _boom_forensics(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("the forensic VLM must not run after a failed export")
+
+    monkeypatch.setattr(vision, "describe_segment_forensics", _boom_forensics)
+
+    segments = v2v.segment_source_video(
+        project, describe_visuals=False, forensic_vision=True
+    )
+
+    assert len(segments) == 2
+    assert all("forensic_hint" not in segment for segment in segments)
+    assert all("visual_hint" not in segment for segment in segments)
+
+
+def test_segment_source_video_forensic_vision_off_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """forensic_vision defaults to False: the forensic pass never runs and
+    segments keep the exact Bloque 7/8 shape."""
+    project = _make_project(tmp_path)
+    _segmentation_mocks(monkeypatch, cuts=[5.0])
+    _forensic_segment_mocks(monkeypatch)
+
+    def _boom_forensics(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("forensic_vision=False must not run the pass")
+
+    monkeypatch.setattr(vision, "describe_segment_forensics", _boom_forensics)
+    monkeypatch.setattr(
+        vision, "describe_frames", lambda paths, **kwargs: ["hint"] * 2
+    )
+
+    segments = v2v.segment_source_video(project, settings=make_settings())
+
+    assert len(segments) == 2
+    assert all("forensic_hint" not in segment for segment in segments)
+    assert segments[0]["visual_hint"] == "hint"
+
+
+def test_forensic_hint_summary_is_deterministic() -> None:
+    """_forensic_hint_summary folds the verdict into one stable line: zone
+    first, then one parenthesised fact bundle per character; unknown/empty
+    tokens are dropped and off-screen characters are called out."""
+    summary = v2v._forensic_hint_summary(
+        {
+            "environment_zone": "ruined rooftop, night rain",
+            "characters": [
+                {
+                    "name": "Levi",
+                    "location": "roof ridge",
+                    "altitude": "grounded",
+                    "form": "",
+                    "weapon": "",
+                    "on_screen": True,
+                    "facing": "camera left",
+                },
+                {
+                    "name": "Kite",
+                    "location": "unknown",
+                    "altitude": "unknown",
+                    "form": "shadow specter",
+                    "weapon": "axe",
+                    "on_screen": False,
+                    "facing": "",
+                },
+                {"name": ""},  # nameless entry: dropped
+                "not-a-dict",  # malformed entry: dropped
+            ],
+            "allies": [["Levi"]],
+            "opponents": [],
+            "transition_delta": "rain intensified",
+        }
+    )
+    assert summary == (
+        "ruined rooftop, night rain; "
+        "Levi (location=roof ridge, altitude=grounded, facing=camera left); "
+        "Kite (form=shadow specter, weapon=axe, off-screen)"
+    )
+    # Same dict -> same line (order-stable).
+    assert v2v._forensic_hint_summary(
+        {
+            "environment_zone": "ruined rooftop, night rain",
+            "characters": [
+                {
+                    "name": "Levi",
+                    "location": "roof ridge",
+                    "altitude": "grounded",
+                    "form": "",
+                    "weapon": "",
+                    "on_screen": True,
+                    "facing": "camera left",
+                },
+                {
+                    "name": "Kite",
+                    "location": "unknown",
+                    "altitude": "unknown",
+                    "form": "shadow specter",
+                    "weapon": "axe",
+                    "on_screen": False,
+                    "facing": "",
+                },
+            ],
+        }
+    ) == summary
+    # An empty verdict folds to nothing.
+    assert v2v._forensic_hint_summary({}) == ""
+
+
+# ---------------------------------------------------------------------------
 # Bloque 8: v2v Director prompt injection + mechanical stamping
 # ---------------------------------------------------------------------------
 
@@ -628,6 +1032,8 @@ def test_cli_from_video_help_lists_no_vision() -> None:
     result = CliRunner().invoke(cli.app, ["from-video", "--help"])
     assert result.exit_code == 0
     assert "--no-vision" in result.output
+    # Bloque B: the forensic world-state pass is an explicit opt-in flag.
+    assert "--forensic-vision" in result.output
 
 
 def _cli_v2v_mocks(
@@ -692,6 +1098,34 @@ def test_cli_from_video_passes_describe_visuals(
     assert no_vision_run.exit_code == 0, no_vision_run.output
     assert seen[-1]["describe_visuals"] is False
 
+    forensic_run = runner.invoke(
+        cli.app,
+        [
+            "from-video",
+            "/videos/source.mp4",
+            "--idea",
+            "Pain returns again",
+            "--forensic-vision",
+        ],
+    )
+    assert forensic_run.exit_code == 0, forensic_run.output
+    assert seen[-1]["forensic_vision"] is True
+
+    # --no-vision skips EVERY VLM pass, forensic included.
+    both_run = runner.invoke(
+        cli.app,
+        [
+            "from-video",
+            "/videos/source.mp4",
+            "--idea",
+            "Pain returns thrice",
+            "--no-vision",
+            "--forensic-vision",
+        ],
+    )
+    assert both_run.exit_code == 0, both_run.output
+    assert seen[-1]["forensic_vision"] is False
+
 
 def test_mcp_create_from_video_no_vision_opt_out(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -726,6 +1160,21 @@ def test_mcp_create_from_video_no_vision_opt_out(
 
     mcp_server.create_from_video("/videos/source.mp4", "Naruto defends")
     assert seen[-1]["describe_visuals"] is True
+
+    # Bloque B: the forensic world-state pass is an explicit opt-in.
+    mcp_server.create_from_video(
+        "/videos/source.mp4", "Pain returns again", forensic_vision=True
+    )
+    assert seen[-1]["forensic_vision"] is True
+
+    # no_vision=True skips EVERY VLM pass, forensic included.
+    mcp_server.create_from_video(
+        "/videos/source.mp4",
+        "Pain returns thrice",
+        no_vision=True,
+        forensic_vision=True,
+    )
+    assert seen[-1]["forensic_vision"] is False
 
 
 # ---------------------------------------------------------------------------

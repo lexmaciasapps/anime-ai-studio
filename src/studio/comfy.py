@@ -40,7 +40,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, NamedTuple
 
 import httpx
 import websockets.asyncio.client
@@ -124,6 +124,55 @@ H3_MAX_CLIP_SEC = 15.0
 #: anchor plate. Both Ref2VA patchers, ``render_h3_script`` and
 #: ``_ref2va_scene_refs`` honor this cap.
 REF2VA_MAX_REFS = 9
+
+
+class _Ref2VAPreset(NamedTuple):
+    """One validated Ref2VA checkpoint preset: the checkpoint file plus the
+    sampler/scheduler/steps it was validated with, so a preset render is
+    independent of whatever the on-disk workflow JSON happens to carry."""
+
+    unet_name: str
+    steps_full: int
+    steps_lora: int
+    sampler_name: str
+    scheduler: str
+
+
+#: Ref2VA model presets: ``h3_model="workflow"`` (default) renders whatever
+#: ``workflows/minimax_h3_ref2va_api.json`` carries; a preset pins the UNet
+#: AND its validated sampler/scheduler/steps — the patcher rewrites
+#: UNETLoader, KSamplerSelect, BasicScheduler and the Int (Full) /
+#: Int (Lightning LoRA) step primitives BEFORE the distilled-turbo guard
+#: reads ``unet_name``. prism ("prism") and singularity ("turbofusion")
+#: carry distillation markers, so their turbo LoRA stays OFF on BOTH
+#: routes; nvfp4 has no marker and follows the hq contract (fast route =
+#: 4-step turbo LoRA, HQ = 20 full steps).
+REF2VA_MODELS: dict[str, _Ref2VAPreset] = {
+    "prism": _Ref2VAPreset(
+        unet_name="PRISM_DMAD_PDMD_int8.safetensors",
+        steps_full=8,
+        steps_lora=4,
+        sampler_name="euler",
+        scheduler="beta",
+    ),
+    "nvfp4": _Ref2VAPreset(
+        unet_name="minimax_h3_ref2va_pruned_nvfp4.safetensors",
+        steps_full=20,
+        steps_lora=4,
+        sampler_name="res_multistep",
+        scheduler="simple",
+    ),
+    "singularity": _Ref2VAPreset(
+        unet_name=(
+            "Minimax-h3_SingularityV3_x_10ErosMaxRaw_ref2va_"
+            "TurboFusion8s_pruned_int8_convrot.safetensors"
+        ),
+        steps_full=8,
+        steps_lora=4,
+        sampler_name="euler",
+        scheduler="beta",
+    ),
+}
 
 #: Continuum model presets: the ONLY difference between the two presets is
 #: ``unet_name`` plus the BlockSparseAttention selection — fasth3 rides VSA
@@ -1225,6 +1274,9 @@ def patch_minimax_h3_ref2va_workflow(
     seed: int,
     hq: bool = False,
     upscale: bool | None = None,
+    h3_model: str = "workflow",
+    sigma_shift_video: float | None = None,
+    sigma_shift_audio: float | None = None,
 ) -> dict[str, Any]:
     """Patch the MiniMax H3 Ref2VA workflow for 1-9 uploaded references.
 
@@ -1262,6 +1314,21 @@ def patch_minimax_h3_ref2va_workflow(
       ``upscale`` DECOUPLES the latent upscale from ``hq``: ``None``
       follows ``hq`` (HQ = latent upscale ON at factor 1.5, fast route OFF
       at factor 1.0); ``True``/``False`` force it independently.
+    - ``h3_model`` selects the Ref2VA checkpoint preset: ``"workflow"``
+      (default) keeps whatever the on-disk JSON carries;
+      ``"prism"``/``"nvfp4"``/``"singularity"`` (:data:`REF2VA_MODELS`)
+      pin the UNet plus its validated sampler/scheduler/steps, so the
+      render no longer depends on the disk state.
+    - ``sigma_shift_video``/``sigma_shift_audio`` (Bloque A) inject a
+      ``MiniMaxH3SigmaShift`` node ONLY when at least one value is provided
+      (the validated JSON carries none by default). The injection is
+      structural — no hardcoded node ids: every model consumer (BasicScheduler
+      /BasicGuider/...) whose ``model`` link reads a ``ComfySwitchNode``
+      output is rewired behind ONE injected shift node fed by that switch.
+      A provided value of ``None`` falls back to the continuum template
+      defaults (video 12.0, audio 3.0); a workflow that ALREADY carries a
+      ``MiniMaxH3SigmaShift`` node gets its shift values set instead of
+      stacking a second node.
     """
     if not 1 <= len(ref_images) <= REF2VA_MAX_REFS:
         raise ValueError(
@@ -1323,6 +1390,49 @@ def patch_minimax_h3_ref2va_workflow(
         raise ValueError(
             f"expected exactly one 'Boolean (Turbo mode)' node, found {len(turbo_ids)}"
         )
+    # Model presets: pin the checkpoint AND its validated sampler/
+    # scheduler/steps BEFORE the distilled guard below runs, so the guard
+    # reads the PRESET's unet_name — prism ("prism") and singularity
+    # ("turbofusion") keep the turbo LoRA OFF on both routes, nvfp4 has no
+    # marker and follows the hq contract.
+    if h3_model != "workflow":
+        preset = REF2VA_MODELS.get(h3_model)
+        if preset is None:
+            raise ValueError(
+                f"unknown h3_model {h3_model!r}: expected 'workflow', "
+                f"'prism', 'nvfp4' or 'singularity'"
+            )
+        unet_ids = find_nodes_by_class(patched, "UNETLoader")
+        if len(unet_ids) != 1:
+            raise ValueError(
+                f"expected exactly one UNETLoader node, found {len(unet_ids)}"
+            )
+        patched[unet_ids[0]]["inputs"]["unet_name"] = preset.unet_name
+        sampler_ids = find_nodes_by_class(patched, "KSamplerSelect")
+        if len(sampler_ids) != 1:
+            raise ValueError(
+                f"expected exactly one KSamplerSelect node, found {len(sampler_ids)}"
+            )
+        patched[sampler_ids[0]]["inputs"]["sampler_name"] = preset.sampler_name
+        scheduler_ids = find_nodes_by_class(patched, "BasicScheduler")
+        if len(scheduler_ids) != 1:
+            raise ValueError(
+                f"expected exactly one BasicScheduler node, found {len(scheduler_ids)}"
+            )
+        patched[scheduler_ids[0]]["inputs"]["scheduler"] = preset.scheduler
+        full_ids = find_nodes_by_title(patched, "Int (Full)")
+        if len(full_ids) != 1:
+            raise ValueError(
+                f"expected exactly one 'Int (Full)' node, found {len(full_ids)}"
+            )
+        patched[full_ids[0]]["inputs"]["value"] = preset.steps_full
+        lora_ids = find_nodes_by_title(patched, "Int (Lightning LoRA)")
+        if len(lora_ids) != 1:
+            raise ValueError(
+                "expected exactly one 'Int (Lightning LoRA)' node, "
+                f"found {len(lora_ids)}"
+            )
+        patched[lora_ids[0]]["inputs"]["value"] = preset.steps_lora
     # Checkpoints with distillation/turbo already baked in (the PRISM,
     # TurboFusion and FastH3 families) are INCOMPATIBLE with the turbo
     # LoRA: the baked-in accelerator collapses the sampler. When the
@@ -1359,6 +1469,63 @@ def patch_minimax_h3_ref2va_workflow(
             clone["inputs"]["image"] = ref
             patched[clone_id] = clone
             r2v_inputs[slot] = [clone_id, 0]
+
+    # Bloque A SigmaShift: injected ONLY when the operator provides shift
+    # values (the validated JSON carries none; an unshifted schedule keeps
+    # the backend's own defaults). STRUCTURAL discovery — no hardcoded node
+    # ids: the model consumers whose `model` link reads a ComfySwitchNode
+    # output (BasicScheduler/BasicGuider in the validated Ref2VA graph) are
+    # rewired behind ONE injected MiniMaxH3SigmaShift fed by that switch,
+    # BEFORE pruning so the new node stays reachable. Unspecified values fall
+    # back to the continuum template defaults (video 12.0, audio 3.0).
+    if sigma_shift_video is not None or sigma_shift_audio is not None:
+        for name, value in (
+            ("sigma_shift_video", sigma_shift_video),
+            ("sigma_shift_audio", sigma_shift_audio),
+        ):
+            if value is not None and not value >= 0:
+                raise ValueError(
+                    f"{name} must be a non-negative number, got {value!r}"
+                )
+        shift_video = 12.0 if sigma_shift_video is None else float(sigma_shift_video)
+        shift_audio = 3.0 if sigma_shift_audio is None else float(sigma_shift_audio)
+        existing_sigma = find_nodes_by_class(patched, "MiniMaxH3SigmaShift")
+        if existing_sigma:
+            # A hand-authored workflow already carries the node: set the
+            # provided shifts on it instead of stacking a second one.
+            for sigma_id in existing_sigma:
+                sigma_inputs = patched[sigma_id]["inputs"]
+                if sigma_shift_video is not None:
+                    sigma_inputs["shift_video"] = shift_video
+                if sigma_shift_audio is not None:
+                    sigma_inputs["shift_audio"] = shift_audio
+        else:
+            switch_ids = set(find_nodes_by_class(patched, "ComfySwitchNode"))
+            model_source: str | None = None
+            consumers: list[str] = []
+            for node_id, node in patched.items():
+                source_id = _link_target(node.get("inputs", {}).get("model"))
+                if source_id is not None and source_id in switch_ids:
+                    if model_source is None:
+                        model_source = source_id
+                    consumers.append(node_id)
+            if model_source is None or not consumers:
+                raise ValueError(
+                    "cannot inject MiniMaxH3SigmaShift: no model consumer "
+                    "reads a ComfySwitchNode output in the Ref2VA workflow"
+                )
+            sigma_id = _next_clone_id(patched)
+            patched[sigma_id] = {
+                "inputs": {
+                    "model": [model_source, 0],
+                    "shift_video": shift_video,
+                    "shift_audio": shift_audio,
+                },
+                "class_type": "MiniMaxH3SigmaShift",
+                "_meta": {"title": "H3 Sigma Shift"},
+            }
+            for consumer_id in consumers:
+                patched[consumer_id]["inputs"]["model"] = [sigma_id, 0]
 
     return _prune_unreachable_nodes(patched)
 
@@ -2880,8 +3047,26 @@ ENVIRONMENT_ANCHOR_PROMPT = (
 ENV_SAFE_NEGATIVE = (
     V2V_SAFE_NEGATIVE
     + ", person, human, character, crowd, portrait, silhouette, "
-    "shack, sign, signboard, hut, bush, shrub"
+    "shack, sign, signboard, hut, bush, shrub, "
+    "neon puddles, glowing paint, energy beam, laser beam"
 )
+
+# Production finding (asta_yuno_vs_licht_canon): static-VFX plates grew
+# "neon puddle"/"energy beam" artifacts and fairy-tale castles the location
+# never asked for. The VFX blockers ride ENV_SAFE_NEGATIVE unconditionally;
+# the castle blockers are appended per description by
+# :func:`_env_safe_negative` UNLESS the description explicitly asks for a
+# castle (blocking castles in a castle location fights the plate itself).
+_ENV_CASTLE_BLOCKERS = "medieval castle, fairytale castle"
+_CASTLE_REQUEST_RE = re.compile(r"\bcastles?\b", re.IGNORECASE)
+
+
+def _env_safe_negative(description: str) -> str:
+    """The plate negative plus castle blockers, unless the location
+    description (or a phase prompt over it) explicitly requests a castle."""
+    if _CASTLE_REQUEST_RE.search(description or ""):
+        return ENV_SAFE_NEGATIVE
+    return f"{ENV_SAFE_NEGATIVE}, {_ENV_CASTLE_BLOCKERS}"
 
 # Evolving environment phases: picture 1 is the BASE location plate
 # (00_refs/env_<base>.png) and the phase changes ONLY sky/lighting/weather/
@@ -2957,6 +3142,32 @@ def _strip_negative_noun_clauses(description: str) -> str:
     text = re.sub(r"\s+([.;])", r"\1", text)
     text = re.sub(r"\s{2,}", " ", text)
     return text.strip(" ,;.")
+
+
+# Production finding (asta_yuno_vs_licht_canon): 2D style words inside
+# color_atmosphere ("anime grading", "cel-shaded highlights") leak 2D
+# rendering into the supposedly photorealistic environment plates. The
+# atmosphere phrase must describe ONLY real-world light/color, so the style
+# tokens are stripped before the atmosphere is stamped into the plate prompt.
+_2D_STYLE_TOKEN_RE = re.compile(
+    r"\b(?:anime|manga|cel[-\s]?shaded|2d)\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_2d_style_tokens(text: str) -> str:
+    """Drop 2D-style tokens from a color-atmosphere phrase (2D-leak guard).
+
+    ``"anime teal grading, cel-shaded rim light"`` becomes ``"teal grading,
+    rim light"``: every anime/manga/cel-shaded/2d token vanishes (any case,
+    ``cel shaded`` included), leftover separators and whitespace are cleaned.
+    Only the style tokens are removed — the real light/color words stay.
+    """
+    cleaned = _2D_STYLE_TOKEN_RE.sub(" ", text)
+    cleaned = re.sub(r"\s+,", ",", cleaned)
+    cleaned = re.sub(r",\s*,+", ",", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    return cleaned.strip(" ,;.")
 
 
 def _find_environment_image(project_dir: Path, location_id: str | None) -> Path | None:
@@ -3039,14 +3250,18 @@ def render_environments(
                     # never reach the image model — only what EXISTS does.
                     description=_strip_negative_noun_clauses(description)
                 )
-                atmosphere = (manifest.color_atmosphere or "").strip()
+                # 2D-leak guard: color_atmosphere style words ("anime",
+                # "cel-shaded") must never reach the photorealistic plate.
+                atmosphere = _strip_2d_style_tokens(
+                    (manifest.color_atmosphere or "").strip()
+                )
                 if atmosphere:
                     prompt = f"{prompt} Color atmosphere: {atmosphere}."
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 workflow = patch_z_image_workflow(
                     load_workflow(Z_IMAGE_WORKFLOW),
                     prompt=prompt,
-                    negative_prompt=ENV_SAFE_NEGATIVE,
+                    negative_prompt=_env_safe_negative(description),
                     width=width,
                     height=height,
                     seed=_new_seed(),
@@ -3118,7 +3333,10 @@ def render_environments(
                     # nouns never reach the image model.
                     phase_prompt=_strip_negative_noun_clauses(spec.prompt)
                 )
-                atmosphere = (manifest.color_atmosphere or "").strip()
+                # 2D-leak guard: same strip as the base plates.
+                atmosphere = _strip_2d_style_tokens(
+                    (manifest.color_atmosphere or "").strip()
+                )
                 if atmosphere:
                     prompt = f"{prompt} Color atmosphere: {atmosphere}."
                 dest.parent.mkdir(parents=True, exist_ok=True)
@@ -3127,7 +3345,12 @@ def render_environments(
                     load_workflow(QWEN_WORKFLOW),
                     uploaded_images=[uploaded],
                     prompt=prompt,
-                    negative_prompt=ENV_SAFE_NEGATIVE,
+                    # Castle blockers consider BOTH the phase prompt and the
+                    # base location description: a phase evolving a castle
+                    # base must not block the castles it inherits.
+                    negative_prompt=_env_safe_negative(
+                        f"{spec.prompt} {manifest.locations.get(spec.base, '')}"
+                    ),
                     width=width,
                     height=height,
                     seed=_new_seed(),
@@ -4240,6 +4463,7 @@ def render_images(
             if (
                 not manifest.v2v_mode
                 and minimax_h3_ref2va_workflow_path() is not None
+                and target.clip_route != "staged_ref2va"
                 and _ref2va_scene_refs(
                     project_dir,
                     target,
@@ -4250,7 +4474,10 @@ def render_images(
             ):
                 # Ref2VA animates the cast portraits directly: this scene
                 # needs NO keyframe (and no Auto-QA/Supervisor pass over a
-                # prompt that will never reach Qwen Edit).
+                # prompt that will never reach Qwen Edit). The staged
+                # sibling (clip_route="staged_ref2va") is the exception: its
+                # keyframe is the composition anchor the clip renders FROM,
+                # so it MUST be rendered (and reviewed) here first.
                 results.append(
                     SceneRenderResult(
                         target.scene_id,
@@ -4869,6 +5096,26 @@ def _resolve_vace_clip_size(
 #: on purpose (the other direction would be a circular import).
 NARRATION_TAIL_SEC = 0.35
 
+#: The validated ``<d>[Language] line</d>`` vocal syntax opening tag inside a
+#: Director-written ``h3_script`` — its presence marks the scene as speaking.
+#: Detection is the bare ``<d>`` opening tag (same fail-safe substring the
+#: linter uses): any stray ``<d>`` counts as dialogue, so pacing can NEVER
+#: compress a speaking scene by a detection miss.
+_H3_DIALOGUE_TAG_RE = re.compile(r"<d\s*>", re.IGNORECASE)
+
+
+def _scene_has_dialogue(scene: Scene) -> bool:
+    """True when the scene carries spoken content (Bloque A pacing guard).
+
+    Either narration text (the TTS engine speaks it) or an h3_script ``<d>``
+    tag (MiniMax H3 native dialogue) counts: those scenes MUST keep their
+    full planned length because lip-sync and the native audio track ride the
+    rendered clip duration — compressing them desyncs voice from motion.
+    """
+    if (scene.narration_text or "").strip():
+        return True
+    return bool(_H3_DIALOGUE_TAG_RE.search(scene.h3_script or ""))
+
 
 def _effective_clip_duration(
     project_dir: Path, scene: Scene, *, max_duration: float = 6.0
@@ -4885,8 +5132,15 @@ def _effective_clip_duration(
     MiniMax H3 routes pass ``H3_MAX_CLIP_SEC`` (15.0 s native multi-shot
     block). Scenes without a wav on disk (``audio_path`` unset or the file
     missing) keep their planned ``duration_sec``.
+
+    Bloque A kinetic pacing: dialogue-free scenes (no narration, no h3_script
+    ``<d>`` tag) additionally compress to ``duration_sec * action_pace_ratio``
+    so fast action cuts land tighter. Spoken scenes are NEVER compressed
+    (lip-sync/native audio would desync), and ``action_pace_ratio=1.0`` (the
+    default) keeps the historical duration untouched.
     """
     audio_rel = scene.audio_path
+    duration: float
     if audio_rel:
         audio_path = project_dir / audio_rel
         if audio_path.is_file():
@@ -4894,8 +5148,14 @@ def _effective_clip_duration(
 
             info = sf.info(str(audio_path))
             narration = float(info.duration) + NARRATION_TAIL_SEC
-            return round(min(max_duration, max(float(scene.duration_sec), narration)), 3)
-    return float(scene.duration_sec)
+            duration = min(max_duration, max(float(scene.duration_sec), narration))
+        else:
+            duration = float(scene.duration_sec)
+    else:
+        duration = float(scene.duration_sec)
+    if scene.action_pace_ratio < 1.0 and not _scene_has_dialogue(scene):
+        duration *= scene.action_pace_ratio
+    return round(duration, 3)
 
 
 def _render_one_vace_clip(
@@ -5329,6 +5589,28 @@ _REF2VA_COLOSSAL_RE = re.compile(
 #: existing ``<Picture 1>`` is never double-wrapped.
 _REF2VA_PICTURE_RE = re.compile(r"(?<!<)\bPicture\s+(\d+)\b(?!>)", re.IGNORECASE)
 
+#: Angle-bracketed ``<Subject N>``/``<Picture N>`` slot tokens inside a
+#: Director-written h3_script (both forms the H3-Context-IR uses). The
+#: staged Ref2VA route shifts EVERY slot one position right (Subject AND
+#: Picture together, preserving the Subject<->Picture numbering invariant)
+#: so the reviewed keyframe can claim ``<Picture 1>``/``<Subject 1>``.
+_H3_SLOT_REF_RE = re.compile(r"<(Subject|Picture)\s+(\d+)>")
+
+
+def _shift_h3_slot_refs(text: str, offset: int) -> str:
+    """Shift every ``<Subject N>``/``<Picture N>`` token by ``offset`` slots.
+
+    Subject and Picture numbers move TOGETHER by the same offset: the staged
+    Ref2VA route feeds the keyframe as ``<Picture 1>``, so the cast the
+    Director wrote as ``<Picture 1..N>`` must land on ``<Picture 2..N+1>``
+    with their ``<Subject N>`` definitions following one slot behind.
+    """
+    if offset == 0:
+        return text
+    return _H3_SLOT_REF_RE.sub(
+        lambda match: f"<{match.group(1)} {int(match.group(2)) + offset}>", text
+    )
+
 
 def _ref2va_scale_note(
     ref_slugs: list[str], character_profiles: dict[str, str] | None
@@ -5433,8 +5715,12 @@ def _ref2va_h3_native_script(
             "lighting, ground and color palette."
         )
     summary = (
-        "[reference generation] A gritty 35mm live-action anime sequence "
-        f"animated directly from {len(subject_lines)} reference pictures, "
+        # S4 anti-2D-leak: the mechanical summary never says "anime" —
+        # H3 renders the words it reads, and "live-action anime sequence"
+        # pulled 2D styling into supposedly live-action footage.
+        "[reference generation] A photorealistic 35mm live-action "
+        "dark-fantasy cinema footage, real human actors, animated "
+        f"directly from {len(subject_lines)} reference pictures, "
         "preserving every subject's identity, wardrobe and the environment "
         "exactly as defined."
     )
@@ -5466,8 +5752,9 @@ def _augment_h3_script_with_extra_refs(
     *,
     body_sheet_pictures: tuple[int, ...] = (),
     env_picture: int | None = None,
+    keyframe_picture: int | None = None,
 ) -> str:
-    """Append body-sheet and environment-anchor subjects to a Director-written script.
+    """Append body-sheet, environment-anchor and staged-keyframe subjects.
 
     The Director writes ``h3_script`` knowing only the cast portraits
     (``<Picture 1..N>`` for ``character_refs``), but the renderer resolves
@@ -5478,19 +5765,50 @@ def _augment_h3_script_with_extra_refs(
     retention line, so H3 invents their identity instead of copying the
     wardrobe/environment (the adult_gon_vs_meruem v5 hallucination route).
 
+    ``keyframe_picture`` is the staged Ref2VA slot (Bloque A): the scene's
+    REVIEWED keyframe rides as that picture and anchors the animation, so it
+    gains its own composition-locking subject definition + retention line.
+    Callers shift the script's own cast tokens BEFORE calling this helper
+    (:func:`_shift_h3_slot_refs`), which is why the keyframe slot is always
+    the one the script never mentions.
+
     This helper appends — to the ``subject_definitions:`` and
     ``retention_analysis:`` sections, matching the exact line shapes
-    :func:`_ref2va_h3_native_script` produces — one headless body-sheet pair
-    and one environment-anchor pair, but ONLY for pictures the script does
-    not mention yet (``<Picture {n}>`` absent): a Director script that
-    already defines a slot keeps its own wording, never duplicated. Scripts
-    without both section labels (a non-Ref2VA ``h3_script``) pass through
-    untouched; the rest of the script is always verbatim.
+    :func:`_ref2va_h3_native_script` produces — one headless body-sheet pair,
+    one environment-anchor pair and one staged-keyframe pair, but ONLY for
+    pictures the script does not mention yet (``<Picture {n}>`` absent): a
+    Director script that already defines a slot keeps its own wording, never
+    duplicated. Scripts without both section labels (a non-Ref2VA
+    ``h3_script``) pass through untouched; the rest of the script is always
+    verbatim.
     """
     if "subject_definitions:" not in script or "retention_analysis:" not in script:
         return script
 
     additions: list[tuple[str, str]] = []
+    if keyframe_picture is not None and f"<Picture {keyframe_picture}>" not in script:
+        additions.append(
+            (
+                "subject_definitions",
+                (
+                    f"<Subject {keyframe_picture}> is the scene's reviewed "
+                    f"keyframe from <Picture {keyframe_picture}>: reproduce "
+                    "its composition, camera framing, pose staging and "
+                    "lighting exactly — the animation stays inside this "
+                    "frame and never re-stages it."
+                ),
+            )
+        )
+        additions.append(
+            (
+                "retention_analysis",
+                (
+                    f"<Subject {keyframe_picture}>: fully_preserved - "
+                    "composition, camera framing, pose staging and lighting "
+                    "of the keyframe."
+                ),
+            )
+        )
     for picture in body_sheet_pictures:
         if f"<Picture {picture}>" in script:
             continue
@@ -5576,6 +5894,7 @@ def _ref2va_clip_prompt(
     *,
     body_sheet_pictures: tuple[int, ...] = (),
     env_picture: int | None = None,
+    keyframe_picture: int | None = None,
     dialogue_engine: str = "tts",
     language: str = "ja",
 ) -> str:
@@ -5600,6 +5919,13 @@ def _ref2va_clip_prompt(
     materials/silhouette are copied from them and their heads/faces are
     NEVER used (the cast portraits own the faces).
 
+    ``keyframe_picture`` (Bloque A staged Ref2VA) marks the scene's reviewed
+    keyframe riding as that picture slot: every cast ``<Subject N>``/
+    ``<Picture N>`` token the Director wrote (or the mechanical path built)
+    shifts ONE slot right (:func:`_shift_h3_slot_refs`), the caller-supplied
+    body-sheet/environment slots are already shifted by the renderer, and a
+    composition-locking line pins the animation to the keyframe's framing.
+
     ``dialogue_engine="h3_native"`` switches to the validated 6-section
     Ref2VA shape (:func:`format_h3_ref2va_prompt` via
     :func:`_ref2va_h3_native_script`): subject definitions and retention
@@ -5616,10 +5942,16 @@ def _ref2va_clip_prompt(
             # mechanically-resolved body sheets and environment plate still
             # need their <Subject N> definitions and retention lines, or H3
             # invents their identity (never duplicated for mentioned slots).
+            # Staged Ref2VA: the keyframe claims slot 1, so the cast tokens
+            # shift one slot right BEFORE the augmentation runs (the
+            # caller-supplied body/env slots are already shifted).
+            if keyframe_picture is not None:
+                script = _shift_h3_slot_refs(script, 1)
             return _augment_h3_script_with_extra_refs(
                 script,
                 body_sheet_pictures=body_sheet_pictures,
                 env_picture=env_picture,
+                keyframe_picture=keyframe_picture,
             )
     image = (scene.image_prompt or "").strip()
     motion = (scene.motion_prompt or "").strip()
@@ -5633,11 +5965,26 @@ def _ref2va_clip_prompt(
             "— MiniMax H3 Ref2VA needs a visual direction to animate"
         )
     visual = _REF2VA_PICTURE_RE.sub(r"<Picture \1>", visual)
+    if keyframe_picture is not None:
+        # Staged Ref2VA: every cast slot the mechanical path just built moves
+        # one position right (the keyframe owns <Picture 1>), and the render
+        # is pinned to the keyframe's composition before the direction.
+        visual = _shift_h3_slot_refs(visual, 1)
+        visual = (
+            f"Reproduce the composition, camera framing and pose staging of "
+            f"the reviewed keyframe <Picture {keyframe_picture}> exactly; "
+            f"animate the cast within that framing. {visual}"
+        )
     scale_note = _ref2va_scale_note(ref_slugs, character_profiles)
-    if scale_note and "human-scale" not in visual.lower():
-        # The visual direction already states the human scale: appending the
-        # note a second time would duplicate it in the prompt.
-        visual = f"{visual} {scale_note}"
+    if scale_note:
+        if keyframe_picture is not None:
+            # The scale note numbers the CAST pictures (ref order); staged
+            # mode moved them one slot right.
+            scale_note = _shift_h3_slot_refs(scale_note, 1)
+        if "human-scale" not in visual.lower():
+            # The visual direction already states the human scale: appending the
+            # note a second time would duplicate it in the prompt.
+            visual = f"{visual} {scale_note}"
     if body_sheet_pictures:
         # Cinema v5 headless body sheet(s): the extra <Picture N> slot(s)
         # carry full-body costume sheet(s) — wardrobe/materials/silhouette
@@ -5797,14 +6144,17 @@ def _ref2va_scene_refs(
     ``clip_route="ref2va"`` forces the direct portrait route with the bar
     at >= 1 reference and WITHOUT the auto/tts body-sheet gate (the
     director's explicit override supersedes it) on any backend except
-    ``"wan"``.
+    ``"wan"``. ``clip_route="staged_ref2va"`` (Bloque A) gets the SAME
+    eligibility as ``"ref2va"`` — the keyframe slot is resolved at render
+    time (a missing keyframe degrades to plain ref2va with a warning), so
+    eligibility stays purely about the cast portraits on disk.
     """
     # Chained hybrid + explicit route overrides: a scene that chains from
     # the previous clip's last frame (chain_last_frame) or explicitly pins
     # the FL2VA keyframe route (clip_route="fl2va") NEVER rides Ref2VA.
     if scene.chain_last_frame or scene.clip_route == "fl2va":
         return None
-    explicit_ref2va = scene.clip_route == "ref2va"
+    explicit_ref2va = scene.clip_route in ("ref2va", "staged_ref2va")
     if video_backend == "wan":
         return None
     if not explicit_ref2va and video_backend not in ("auto", "minimax_h3_ref2va"):
@@ -5858,6 +6208,9 @@ def _render_one_clip_h3_ref2va(
     dialogue_engine: str = "tts",
     language: str = "ja",
     upscale: bool | None = None,
+    h3_model: str = "workflow",
+    sigma_shift_video: float | None = None,
+    sigma_shift_audio: float | None = None,
 ) -> tuple[Path, int]:
     """One MiniMax H3 Ref2VA clip: 00_refs portraits -> mp4 (no keyframe).
 
@@ -5871,6 +6224,12 @@ def _render_one_clip_h3_ref2va(
     mp4 carries the NATIVE stereo audio track H3 generates with the video
     (extracted as foley by :func:`_extract_clip_foley`).
 
+    ``clip_route="staged_ref2va"`` (Bloque A) makes the exception: the
+    scene's REVIEWED keyframe uploads FIRST as ``<Picture 1>`` (composition/
+    pose staging anchor), every cast portrait shifts one slot right, and the
+    prompt locks the animation to the keyframe's framing. A missing keyframe
+    degrades to plain ref2va with a warning.
+
     An optional set of headless body sheets (``00_refs/<slug>_body.*``)
     rides along AFTER the cast portraits while the 9-reference budget
     allows: the prompt copies their wardrobe/materials/silhouette and
@@ -5878,7 +6237,10 @@ def _render_one_clip_h3_ref2va(
     overrides the narration-exact length from
     :func:`_effective_clip_duration`. ``upscale`` decouples the workflow's
     native latent upscale from ``hq`` (``None`` follows ``hq``;
-    ``True``/``False`` force the 1.5x/1.0x refine factor).
+    ``True``/``False`` force the 1.5x/1.0x refine factor). ``sigma_shift_
+    video``/``sigma_shift_audio`` inject the MiniMaxH3SigmaShift node into
+    the workflow (unspecified = the workflow keeps its own schedule; see
+    :func:`patch_minimax_h3_ref2va_workflow`).
     """
     base_url = settings.comfyui_url
     client_id = uuid.uuid4().hex
@@ -5891,19 +6253,47 @@ def _render_one_clip_h3_ref2va(
         if duration_sec is not None
         else _effective_clip_duration(project_dir, scene, max_duration=H3_MAX_CLIP_SEC)
     )
+    # Bloque A staged Ref2VA: the reviewed keyframe claims <Picture 1> and
+    # anchors the composition; the cast portraits shift one slot right.
+    # Fail-soft: no keyframe on disk degrades to plain ref2va (warning) —
+    # the images stage is what renders it first.
+    staged = scene.clip_route == "staged_ref2va"
+    keyframe_path = _resolve_keyframe(project_dir, scene) if staged else None
+    if staged and keyframe_path is None:
+        warnings.warn(
+            f"scene {scene.scene_id}: clip_route='staged_ref2va' but no "
+            "keyframe on disk — falling back to plain ref2va (the first "
+            "cast portrait becomes <Picture 1>). Render the images stage "
+            "first to stage the composition.",
+            UserWarning,
+            stacklevel=2,
+        )
+        staged = False
+    keyframe_picture = 1 if staged else None
     body_sheets = _ref2va_body_sheets(project_dir, ref_slugs)
-    # Budget: portraits first, then as many body sheets as the 9-slot
-    # workflow allows (the environment plate may still claim the last one).
-    body_budget = max(0, REF2VA_MAX_REFS - len(ref_paths))
+    # Budget: keyframe slot first (staged), then portraits, then as many
+    # body sheets as the 9-slot workflow allows (the environment plate may
+    # still claim the last one).
+    body_budget = max(
+        0, REF2VA_MAX_REFS - len(ref_paths) - (1 if keyframe_picture else 0)
+    )
     body_sheets = body_sheets[:body_budget]
     body_sheet_pictures = tuple(
-        len(ref_paths) + index + 1 for index in range(len(body_sheets))
+        len(ref_paths) + (1 if keyframe_picture else 0) + index + 1
+        for index in range(len(body_sheets))
     )
     with TemporaryDirectory(prefix="studio_ref2va_") as tmp_dir:
-        upload_paths = [
+        upload_paths: list[Path] = []
+        if keyframe_path is not None:
+            upload_paths.append(
+                _normalize_ref_aspect(
+                    keyframe_path, landscape=landscape, dest_dir=Path(tmp_dir)
+                )
+            )
+        upload_paths.extend(
             _normalize_ref_aspect(path, landscape=landscape, dest_dir=Path(tmp_dir))
             for path in ref_paths
-        ]
+        )
         for _, sheet_path in body_sheets:
             upload_paths.append(
                 _normalize_ref_aspect(
@@ -5917,11 +6307,14 @@ def _render_one_clip_h3_ref2va(
         # cut"). Continuity now stays TEXT-ONLY (the per-character damage
         # clause in :func:`_ref2va_clip_prompt`); the remaining slot budget
         # goes to the environment plate, which anchors location without
-        # re-staging the previous shot.
+        # re-staging the previous shot. ``use_env_plate=False`` is the
+        # production escape hatch for leaky 2D / static-VFX plates: no
+        # upload, no mechanical environment anchor, slot freed for refs.
         env_picture: int | None = None
         if (
             manifest is not None
             and scene.location_id
+            and scene.use_env_plate
             and len(upload_paths) < REF2VA_MAX_REFS
         ):
             env_plate = _find_environment_image(project_dir, scene.location_id)
@@ -5934,10 +6327,15 @@ def _render_one_clip_h3_ref2va(
             character_profiles,
             body_sheet_pictures=body_sheet_pictures,
             env_picture=env_picture,
+            keyframe_picture=keyframe_picture,
             dialogue_engine=dialogue_engine,
             language=language,
         )
         uploaded_refs = [upload_image(client, base_url, path) for path in upload_paths]
+        # Per-scene preset override: a scene pinned to a Ref2VA checkpoint
+        # preset wins over the run-wide h3_model; "auto" (the Scene
+        # default) inherits the run-wide choice.
+        scene_h3_model = scene.h3_model if scene.h3_model != "auto" else h3_model
         workflow = patch_minimax_h3_ref2va_workflow(
             load_workflow(MINIMAX_H3_REF2VA_WORKFLOW),
             ref_images=uploaded_refs,
@@ -5948,6 +6346,9 @@ def _render_one_clip_h3_ref2va(
             seed=seed,
             hq=hq,
             upscale=upscale,
+            h3_model=scene_h3_model,
+            sigma_shift_video=sigma_shift_video,
+            sigma_shift_audio=sigma_shift_audio,
         )
         prompt_id = queue_prompt(client, base_url, workflow, client_id)
         entry = wait_for_completion(client, base_url, prompt_id, client_id=client_id)
@@ -6018,6 +6419,7 @@ def render_h3_script(
     hq: bool = False,
     fl2va: bool = False,
     upscale: bool | None = None,
+    h3_model: str = "workflow",
     dest: Path,
 ) -> tuple[Path, int]:
     """One-off MiniMax H3 render from an OFFICIAL H3-Context-IR script.
@@ -6098,6 +6500,7 @@ def render_h3_script(
                 seed=seed,
                 hq=hq,
                 upscale=upscale,
+                h3_model=h3_model,
             )
         client_id = uuid.uuid4().hex
         prompt_id = queue_prompt(client, base_url, workflow, client_id)
@@ -6797,6 +7200,10 @@ def render_clips(
     use_vace: bool = False,
     video_backend: str = "auto",
     candidates: int = 1,
+    candidates_scope: str = "bookends",
+    h3_model: str = "workflow",
+    sigma_shift_video: float | None = None,
+    sigma_shift_audio: float | None = None,
 ) -> list[SceneRenderResult]:
     """Render Wan 2.2 I2V clips for scenes that already have a keyframe.
 
@@ -6824,6 +7231,13 @@ def render_clips(
     warns and falls back to the other routes. While an H3 route is active the
     Wan VACE/FLF2V routes are disabled.
 
+    Ref2VA checkpoint preset (``h3_model``): ``"workflow"`` (default) renders
+    whatever ``minimax_h3_ref2va_api.json`` carries; ``"prism"``/``"nvfp4"``/
+    ``"singularity"`` (:data:`REF2VA_MODELS`) pin the UNet plus its validated
+    sampler/scheduler/steps, so the render no longer depends on the disk
+    state. A scene whose ``Scene.h3_model`` is not ``"auto"`` overrides the
+    run-wide choice for that scene only.
+
     Wan 2.2 I2V (keyframe -> clip via ``wan22_i2v_api.json``) is the safe
     DEFAULT route everywhere, ``v2v_mode`` projects included: the VACE depth
     preprocessor can misread burned-in subtitles and 2D cel art as 3D bumps,
@@ -6847,7 +7261,9 @@ def render_clips(
     parking them in ``02_clips/candidates/`` with a per-scene seed manifest
     (``scene_XX_meta.json``) and promoting candidate 1 as the active clip;
     ``02_clips/review_candidates.html`` is written at the end so the operator
-    can swap the winner with ``studio pick``.
+    can swap the winner with ``studio pick``. ``candidates_scope="all"``
+    overrides the bookends heuristic: EVERY selected scene renders the N
+    takes (N x full-episode GPU budget).
     """
     settings = settings or get_settings()
     if video_backend not in ("auto", "wan", "minimax_h3", "minimax_h3_ref2va"):
@@ -6859,6 +7275,16 @@ def render_clips(
         raise ValueError(f"candidates must be >= 1 (got {candidates})")
     if candidates > 5:
         raise ValueError(f"candidates must be <= 5 (got {candidates})")
+    if h3_model not in ("workflow", *REF2VA_MODELS):
+        raise ValueError(
+            f"unknown h3_model {h3_model!r}: expected 'workflow', "
+            f"'prism', 'nvfp4' or 'singularity'"
+        )
+    if candidates_scope not in ("bookends", "all"):
+        raise ValueError(
+            f"unknown candidates_scope {candidates_scope!r}: expected "
+            "'bookends' or 'all'"
+        )
     # Backend resolution: "auto" prefers MiniMax H3 when its workflow JSON is
     # installed; an explicit "minimax_h3" without the JSON warns and degrades
     # to Wan instead of failing the whole render. The Bloque 7 VACE route is
@@ -6897,9 +7323,13 @@ def render_clips(
     # Best-of-N targets: an explicit --scene takes exactly that scene; small
     # reels (<= 4 scenes) get every scene; larger ones only the HOOK (first)
     # and CLIMAX (last) — the middles keep the single-take route below.
+    # ``candidates_scope="all"`` overrides the bookends heuristic: every
+    # selected scene renders the N takes.
     candidate_ids: set[int] = set()
     if candidates > 1:
-        if scene is not None:
+        if candidates_scope == "all":
+            candidate_ids = set(selected)
+        elif scene is not None:
             candidate_ids = {scene}
         elif len(manifest.scenes) <= 4:
             candidate_ids = {s.scene_id for s in manifest.scenes}
@@ -6996,6 +7426,9 @@ def render_clips(
                         manifest=manifest,
                         dialogue_engine=manifest.dialogue_engine,
                         language=manifest.language,
+                        h3_model=h3_model,
+                        sigma_shift_video=sigma_shift_video,
+                        sigma_shift_audio=sigma_shift_audio,
                     )
                 except _RENDER_ERRORS as exc:
                     _sink.append(

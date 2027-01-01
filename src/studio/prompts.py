@@ -228,6 +228,20 @@ CINEMATIC_CONTINUITY_RULES = """\
   (never from the sky back to the ground). Each scene continues physically
   from the previous one.
 
+# WORLD STATE CONTINUITY (Bloque B — THE CONTRACT IS LAW)
+- When a scene carries a `world_state` contract, EVERY prompt field obeys it
+  exactly: a character the contract grounds (`altitude: grounded`) is never
+  rendered flying, airborne or swimming; a character whose `weapon` is empty
+  never holds a weapon; declared allies NEVER attack each other; a character
+  with `on_screen: false` never appears in `character_refs` nor is named in
+  any prompt. The linter rejects manifests that break the contract.
+- Fill `world_state` from the source facts ONLY (`visual_hint` and
+  `forensic_hint` are ground truth observed from the real pixels): never
+  invent positions, altitudes, weapons or factions the source does not show.
+- `transition_delta` is the ONLY permitted change between consecutive scenes:
+  everything else (environment zone, locations, wardrobe, weapons, factions)
+  stays FROZEN unless the delta explicitly says otherwise.
+
 """
 
 TRAILER_STYLE_RULES = """\
@@ -382,7 +396,8 @@ H3_MULTISHOT_RULES = """\
      cast's pictures — the renderer appends headless body sheets and the
      environment plate mechanically after them, and never mention those.
   2. `summary: ` — one sentence starting with "[reference generation]":
-     "A <N>-second gritty 35mm live-action anime sequence ... where
+     "A <N>-second photorealistic 35mm live-action dark-fantasy cinema
+      footage, real human actors ... where
      <Subject X> ... and <Subject Y> ...".
   3. `retention_analysis: ` — one fully_preserved line per subject:
      "<Subject N> (appears in [Shot 1], [Shot 3]): fully_preserved - exact
@@ -419,6 +434,18 @@ H3_MULTISHOT_RULES = """\
   character uses the SAME tag. Never invent a subject without a reference
   picture, never renumber subjects mid-scene, and never write "picture N"
   without angle brackets.
+- STAGED Ref2VA SCENES (clip_route: "staged_ref2va"): write the h3_script
+  EXACTLY as above — cast-only numbering from <Subject 1>/<Picture 1>. The
+  renderer stages the scene's reviewed keyframe as <Picture 1> and shifts
+  your cast tokens one slot right mechanically; you NEVER write the
+  keyframe's subject or renumber for it. Use this route for composition-
+  critical action beats you want to review as a keyframe BEFORE the clip
+  render spends the GPU budget.
+- ON-CAMERA CAST ONLY: never list in `character_refs` a character who does
+  not physically appear on camera in that scene. Every cast portrait is
+  uploaded as <Picture N> and H3 stages that face somewhere in the block —
+  an off-camera reference produces ghost faces, stray close-ups and broken
+  subject numbering. Cast only the faces the shots actually contain.
 - If you leave h3_script empty the renderer still builds the 6-section
   script mechanically (single [Shot 1] block, narration stamped from
   narration_text) — but a DIRECT 3-4-shot h3_script is the whole point of
@@ -472,6 +499,13 @@ H3_MULTISHOT_RULES = """\
   must LIGHT ITS ENVIRONMENT — e.g. "vivid purple rim light reflecting
   across wet stone and cheekbones". Light that does not bounce onto skin,
   wet ground or architecture reads as a cheap overlay, never as cinema.
+- OPTICAL VFX PHYSICS: energy attacks must obey real optics — an
+  overexposed white plasma core inside a translucent ionized corona, a
+  horizontal anamorphic lens flare raking across the frame, heat-haze
+  refraction shimmering above the blast, Mach cones in the shockwave,
+  specular bounce light on wet surfaces, water vaporizing into steam where
+  the blast grazes it. A plain colored glow without these optical layers
+  reads as video-game VFX, never as cinema.
 - KINETIC CAMERA PHYSICS: describe camera moves with real physics —
   "high-speed whip-pan", "low-altitude FPV dive tracking", "micro-recoil
   impact shake", "orbital snap-zoom", "speed-ramped approach into sudden
@@ -485,6 +519,22 @@ H3_MULTISHOT_RULES = """\
   For a no-cut continuation of a previous clip, set `clip_route: "fl2va"`
   + `chain_last_frame: true` with `continue_from_scene` pointing at that
   previous scene.
+
+# WORLD STATE CONTINUITY (Bloque B — THE CONTRACT IS LAW)
+- When a scene carries a `world_state` contract, EVERY prompt field obeys it
+  exactly: a character the contract grounds (`altitude: grounded`) is never
+  rendered flying, airborne or swimming; a character whose `weapon` is empty
+  never holds a weapon; declared allies NEVER attack each other; a character
+  with `on_screen: false` never appears in `character_refs` nor is named in
+  any prompt.
+- Fill `world_state` from the source facts ONLY (`visual_hint` and
+  `forensic_hint` are ground truth observed from the real pixels): never
+  invent positions, altitudes, weapons or factions the source does not show.
+  A faceless glowing-eyed silhouette is ONE character (form "shadow specter"),
+  never a crowd.
+- `transition_delta` is the ONLY permitted change between consecutive scenes:
+  everything else (environment zone, locations, wardrobe, weapons, factions)
+  stays FROZEN unless the delta explicitly says otherwise.
 """
 
 V2V_AURA_EYE_RULES = """\

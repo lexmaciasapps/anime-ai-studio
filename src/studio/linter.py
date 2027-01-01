@@ -30,7 +30,12 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from studio.schemas import ProjectManifest, Scene, slugify_name
+from studio.schemas import (
+    CharacterWorldState,
+    ProjectManifest,
+    Scene,
+    slugify_name,
+)
 
 
 #: One linter finding. ``scene_id`` is None for manifest-level issues
@@ -786,10 +791,10 @@ def _lint_h3_native_blocks(manifest: ProjectManifest) -> list[LintIssue]:
                 code="h3_native_micro_scenes",
                 message=(
                     f"manifest: dialogue_engine='h3_native' got "
-                    f"{len(manifest.scenes)} scenes — native mode renders 2-4 "
-                    f"multi-shot blocks, never more than "
+                    f"{len(manifest.scenes)} scenes — native mode renders 2-8 "
+                    f"duration-scaled multi-shot blocks, never more than "
                     f"{_H3_NATIVE_MAX_SCENES}; merge the exchange into fewer, "
-                    "longer native blocks (8.0-12.0 s each)"
+                    "longer native blocks (~5-15 s each)"
                 ),
             )
         )
@@ -804,8 +809,9 @@ def _lint_h3_native_blocks(manifest: ProjectManifest) -> list[LintIssue]:
                         f"scene {scene.scene_id:02d}: duration_sec "
                         f"{scene.duration_sec:.1f}s is a tts-style micro-cut — "
                         f"h3_native blocks run at least "
-                        f"{_H3_NATIVE_MIN_BLOCK_SEC:.1f}s (8.0-12.0 s multi-shot "
-                        "beats); extend this beat or merge it into the next one"
+                        f"{_H3_NATIVE_MIN_BLOCK_SEC:.1f}s (native beats run "
+                        "~5-15 s); extend this beat or merge it into the next "
+                        "one"
                     ),
                 )
             )
@@ -882,9 +888,16 @@ def _lint_h3_script_picture_range(manifest: ProjectManifest) -> list[LintIssue]:
     gone. What still breaks the render is a script that references
     ``<Picture N>`` BEYOND the slots that actually exist — cast portraits
     plus the environment plate when the scene declares a ``location_id``
-    (body sheets are disk-dependent and the linter cannot see them, but the
-    contract forbids mentioning them anyway). Warning severity: the render
-    ships, but H3 invents the identity of a picture that was never uploaded.
+    AND ``use_env_plate`` is not turned off (body sheets are disk-dependent
+    and the linter cannot see them, but the contract forbids mentioning
+    them anyway). Warning severity: the render ships, but H3 invents the
+    identity of a picture that was never uploaded.
+
+    Bloque A staged Ref2VA (``clip_route="staged_ref2va"``): the renderer
+    claims ``<Picture 1>`` for the scene's keyframe and shifts the cast one
+    slot right, so the scene resolves one MORE slot than its cast count —
+    the Director still writes cast-only scripts (the shift is mechanical),
+    and the raw cast numbers stay in range.
     """
     if manifest.dialogue_engine != "h3_native":
         return []
@@ -893,10 +906,24 @@ def _lint_h3_script_picture_range(manifest: ProjectManifest) -> list[LintIssue]:
         script = (scene.h3_script or "").strip()
         if not script:
             continue
-        available = len(scene.character_refs) + (1 if scene.location_id else 0)
+        # use_env_plate=False keeps the plate OUT of the render, so the
+        # slot stops counting here too (the reference genuinely cannot be
+        # resolved anymore).
+        env_slot = bool(scene.location_id) and scene.use_env_plate
+        staged = scene.clip_route == "staged_ref2va"
+        available = (
+            len(scene.character_refs)
+            + (1 if staged else 0)
+            + (1 if env_slot else 0)
+        )
         for match in _H3_PICTURE_REF_RE.finditer(script):
             ref_number = int(match.group(1))
             if ref_number > available:
+                slot_parts = [f"{len(scene.character_refs)} cast portrait(s)"]
+                if staged:
+                    slot_parts.append("staged keyframe")
+                if env_slot:
+                    slot_parts.append("environment plate")
                 issues.append(
                     LintIssue(
                         scene_id=scene.scene_id,
@@ -906,16 +933,116 @@ def _lint_h3_script_picture_range(manifest: ProjectManifest) -> list[LintIssue]:
                             f"scene {scene.scene_id:02d}: h3_script references "
                             f"{match.group(0)} but the scene only resolves "
                             f"{available} reference slot(s) "
-                            f"({len(scene.character_refs)} cast portrait(s)"
-                            + (
-                                " + environment plate)"
-                                if scene.location_id
-                                else ")")
-                            + " — H3 will invent the missing picture"
+                            f"({', '.join(slot_parts)}) "
+                            "— H3 will invent the missing picture"
                         ),
                     )
                 )
                 break  # one issue per scene is enough to flag the defect
+    return issues
+
+
+#: 2D style vocabulary that must never leak into an h3_native script (S4).
+#: The Director sometimes carries the source medium's vocabulary over
+#: ("anime grading", "manga panel composition", "cel-shaded rim light") and
+#: H3 renders that 2D styling into supposedly live-action footage.
+_ANIME_WORD_IN_SCRIPT_RE = re.compile(
+    r"\b(?:anime|manga|cel[- ]shaded)\b", re.IGNORECASE
+)
+
+#: The ``detailed_description:`` section of the official 6-section script:
+#: everything from the label up to the next section label (or the end of
+#: the script). Used by the on-camera cast rule, which checks the shots —
+#: subject_definitions/retention_analysis legitimately define EVERY cast
+#: subject, on camera or not.
+_H3_DETAILED_SECTION_RE = re.compile(
+    r"detailed_description:\s*(.*?)"
+    r"(?=\n\s*overall_soundscape:|\n\s*non_diegetic_music:|\Z)",
+    re.DOTALL,
+)
+
+
+def _lint_anime_word_in_h3_script(manifest: ProjectManifest) -> list[LintIssue]:
+    """2D style words inside h3_script (h3_native, anti-2D-leak guard S4).
+
+    ``anime``/``manga``/``cel-shaded`` in the H3-Context-IR text pull 2D
+    rendering into the native pass (the production scripts of
+    asta_yuno_vs_licht_canon still carried "live-action anime sequence").
+    Warning severity: the script still renders, but the footage comes back
+    2D — describe real camera, light and physics instead.
+    """
+    if manifest.dialogue_engine != "h3_native":
+        return []
+    issues: list[LintIssue] = []
+    for scene in manifest.scenes:
+        script = scene.h3_script or ""
+        if not script.strip():
+            continue
+        tokens = sorted(
+            {
+                match.group(0).lower()
+                for match in _ANIME_WORD_IN_SCRIPT_RE.finditer(script)
+            }
+        )
+        if tokens:
+            issues.append(
+                LintIssue(
+                    scene_id=scene.scene_id,
+                    severity="warning",
+                    code="anime_word_in_h3_script",
+                    message=(
+                        f"scene {scene.scene_id:02d}: h3_script contains 2D "
+                        f"style word(s) "
+                        f"{', '.join(repr(token) for token in tokens)} — H3 "
+                        "renders 2D/anime styling into supposedly live-action "
+                        "footage; describe real camera, light and physics "
+                        "instead"
+                    ),
+                )
+            )
+    return issues
+
+
+def _lint_unused_character_ref_in_h3_script(
+    manifest: ProjectManifest,
+) -> list[LintIssue]:
+    """Cast hygiene rule (h3_native, S4): a ``character_refs`` member whose
+    ``<Subject N>`` never appears in the script's ``detailed_description``.
+
+    Every cast portrait is uploaded as ``<Picture N>`` and H3 stages that
+    face somewhere in the block — an off-camera cast member produces ghost
+    faces and stray close-ups. Only fires when the script actually carries
+    ``[Shot N]`` markers (a script without shots has no on-camera beats to
+    check); a malformed script without the ``detailed_description:`` label
+    falls back to the whole script (lenient: any mention counts).
+    """
+    if manifest.dialogue_engine != "h3_native":
+        return []
+    issues: list[LintIssue] = []
+    for scene in manifest.scenes:
+        script = (scene.h3_script or "").strip()
+        if not script or not _H3_SHOT_START_RE.search(script):
+            continue
+        if not scene.character_refs:
+            continue
+        section = _H3_DETAILED_SECTION_RE.search(script)
+        detailed = section.group(1) if section else script
+        for index, slug in enumerate(scene.character_refs, start=1):
+            if f"<Subject {index}>" not in detailed:
+                issues.append(
+                    LintIssue(
+                        scene_id=scene.scene_id,
+                        severity="warning",
+                        code="unused_character_ref_in_h3_script",
+                        message=(
+                            f"scene {scene.scene_id:02d}: <Subject {index}> "
+                            f"({slug}) is in character_refs but never appears "
+                            "in detailed_description — H3 stages every "
+                            "uploaded face somewhere; cast only characters "
+                            "physically on camera"
+                        ),
+                    )
+                )
     return issues
 
 
@@ -1126,6 +1253,346 @@ def _lint_subtitle_signs(manifest: ProjectManifest) -> list[LintIssue]:
 
 
 # ---------------------------------------------------------------------------
+# Bloque B: WorldState continuity rules
+# ---------------------------------------------------------------------------
+#
+# Every rule below is a NO-OP when ``scene.world_state is None`` (old
+# manifests keep their historical behavior). The world contract is the
+# ground truth the prompts must obey: a prompt that puts a grounded
+# character in flight, hands a weapon to an unarmed contract, makes declared
+# allies attack each other or references an off-screen character is a
+# guaranteed visual contradiction — error severity.
+
+#: Aerial phrases that contradict altitude="grounded": the prompt cannot
+#: have the character flying while the contract pins them to a surface.
+_SPATIAL_AERIAL_PATTERNS = (
+    re.compile(r"\bflying\b", re.IGNORECASE),
+    re.compile(r"\bsoaring\b", re.IGNORECASE),
+    re.compile(r"\bhovering\b", re.IGNORECASE),
+    re.compile(r"\bfloating\b", re.IGNORECASE),
+    re.compile(r"\bmid-air\b", re.IGNORECASE),
+    re.compile(r"\bin the air\b", re.IGNORECASE),
+    re.compile(r"\bgliding\b", re.IGNORECASE),
+)
+
+#: Ground phrases that contradict altitude="airborne".
+_SPATIAL_GROUND_PATTERNS = (
+    re.compile(r"\bstanding on the ground\b", re.IGNORECASE),
+    re.compile(r"\bfeet on the ground\b", re.IGNORECASE),
+    re.compile(r"\bplanted on the ground\b", re.IGNORECASE),
+    re.compile(r"\bon solid ground\b", re.IGNORECASE),
+)
+
+#: Aquatic phrases that contradict a grounded/airborne altitude.
+_SPATIAL_AQUATIC_PATTERNS = (
+    re.compile(r"\bunderwater\b", re.IGNORECASE),
+    re.compile(r"\bsubmerged\b", re.IGNORECASE),
+    re.compile(r"\bswimming\b", re.IGNORECASE),
+    re.compile(r"\bdiving\b", re.IGNORECASE),
+    re.compile(r"\bbeneath the water\b", re.IGNORECASE),
+)
+
+#: Negation scan for regex banks: a match whose 24-character left context
+#: ends in no/never/without/not (optionally + one intervening word) is an
+#: explicit denial, not a positive mention ("not flying", "without a
+#: weapon"). Word-boundary anchored so "nothing" never negates "flying".
+_NEGATED_PATTERN_PREFIX_RE = re.compile(
+    r"\b(?:no|not|never|without)\s*(?:\w+\s+)?$"
+)
+
+#: Weapon vocabulary for the equipment rule: a POSITIVE mention of any of
+#: these tokens in a scene's prompts must be accounted for by some armed
+#: character's ``world_state`` contract (empty weapon = unarmed).
+_WEAPON_TOKENS = (
+    "sword",
+    "katana",
+    "blade",
+    "knife",
+    "dagger",
+    "spear",
+    "axe",
+    "bow",
+    "arrow",
+    "gun",
+    "pistol",
+    "rifle",
+    "staff",
+    "lance",
+    "club",
+    "mace",
+    "harpoon",
+    "crossbow",
+)
+
+#: Attack verbs for the friendly-fire proximity scan: when an ally's name
+#: and ANOTHER ally's name both appear within the verb's neighbourhood,
+#: the prompt describes allies fighting each other.
+_ATTACK_VERB_RE = re.compile(
+    r"\b(?:attacks?|attacking|strikes?|striking|punch(?:es|ing)?|kicks?|"
+    r"kicking|slashes?|slashing|stabs?|stabbing|shoots?|shooting|hits?|"
+    r"hitting|blasts?|smashes?|bites?|claws?)\b",
+    re.IGNORECASE,
+)
+
+#: Character neighbourhood (characters) scanned around each attack verb.
+_ALLY_PROXIMITY_WINDOW = 80
+
+
+def _positive_pattern_hit(
+    text: str, patterns: tuple[re.Pattern[str], ...]
+) -> re.Match[str] | None:
+    """First match of ``patterns`` in ``text`` that is NOT negated.
+
+    Mirrors :func:`_find_positive_token` for regex banks: "not flying",
+    "without a weapon" and "never submerged" are explicit denials and never
+    contradict the world contract.
+    """
+    for pattern in patterns:
+        for match in pattern.finditer(text):
+            prefix = text[max(0, match.start() - 24) : match.start()]
+            if not _NEGATED_PATTERN_PREFIX_RE.search(prefix):
+                return match
+    return None
+
+
+def _world_state_characters(
+    manifest: ProjectManifest, scene: Scene
+) -> dict[str, CharacterWorldState]:
+    """The scene's world contract characters (empty when None)."""
+    if scene.world_state is None:
+        return {}
+    return dict(scene.world_state.characters)
+
+
+def _display_name_map(manifest: ProjectManifest) -> dict[str, str]:
+    """slugified character name -> original display name."""
+    return {slugify_name(name): name for name in manifest.characters}
+
+
+def _lint_spatial_teleport(manifest: ProjectManifest) -> list[LintIssue]:
+    """Altitude contradictions between the prompts and world_state (Bloque B).
+
+    Per character: ``grounded`` + an aerial phrase, ``airborne`` + a ground
+    phrase, ``submerged`` + ground/aerial, or a grounded/airborne character
+    + an aquatic phrase is a spatial teleport the render cannot honour.
+    ``altitude="unknown"`` is never flagged (undetermined is legal).
+    """
+    issues: list[LintIssue] = []
+    for scene in manifest.scenes:
+        characters = _world_state_characters(manifest, scene)
+        if not characters:
+            continue
+        texts = _scene_texts(scene)
+        for slug, state in characters.items():
+            altitude = state.altitude
+            if altitude == "unknown":
+                continue
+            banks: tuple[tuple[re.Pattern[str], ...], ...] = ()
+            if altitude == "grounded":
+                banks = (_SPATIAL_AERIAL_PATTERNS,)
+            elif altitude == "airborne":
+                banks = (_SPATIAL_GROUND_PATTERNS,)
+            elif altitude == "submerged":
+                banks = (
+                    _SPATIAL_AERIAL_PATTERNS + _SPATIAL_GROUND_PATTERNS,
+                )
+            for bank in banks:
+                for text in texts:
+                    hit = _positive_pattern_hit(text, bank)
+                    if hit:
+                        issues.append(
+                            LintIssue(
+                                scene_id=scene.scene_id,
+                                severity="error",
+                                code="spatial_teleport_violation",
+                                message=(
+                                    f"scene character '{slug}' has altitude "
+                                    f"'{altitude}' but the prompt says "
+                                    f"'{hit.group(0)}' — rewrite the prompt to "
+                                    "match the world contract (or fix the "
+                                    "contract)"
+                                ),
+                            )
+                        )
+                        break
+            if altitude in ("grounded", "airborne"):
+                for text in texts:
+                    hit = _positive_pattern_hit(text, _SPATIAL_AQUATIC_PATTERNS)
+                    if hit:
+                        issues.append(
+                            LintIssue(
+                                scene_id=scene.scene_id,
+                                severity="error",
+                                code="spatial_teleport_violation",
+                                message=(
+                                    f"scene character '{slug}' has altitude "
+                                    f"'{altitude}' but the prompt says "
+                                    f"'{hit.group(0)}' — rewrite the prompt to "
+                                    "match the world contract (or fix the "
+                                    "contract)"
+                                ),
+                            )
+                        )
+                        break
+    return issues
+
+
+def _lint_equipment_contradiction(manifest: ProjectManifest) -> list[LintIssue]:
+    """Weapon tokens in the prompts no armed world_state contract owns.
+
+    A positive weapon mention (negation-aware, via
+    :func:`_find_positive_token`) must belong to SOME character whose
+    ``world_state`` weapon accounts for it — the armed castmate exemption:
+    a shared prompt may legitimately hand the sword to the character that
+    actually holds it.
+    """
+    issues: list[LintIssue] = []
+    for scene in manifest.scenes:
+        characters = _world_state_characters(manifest, scene)
+        if not characters:
+            continue
+        armed = {
+            state.weapon.strip().lower()
+            for state in characters.values()
+            if state.weapon.strip()
+        }
+        for text in _scene_texts(scene):
+            hit = _find_positive_token(text, _WEAPON_TOKENS)
+            if hit is None:
+                continue
+            owned = any(
+                hit in weapon or weapon in hit for weapon in armed
+            )
+            if not owned:
+                issues.append(
+                    LintIssue(
+                        scene_id=scene.scene_id,
+                        severity="error",
+                        code="equipment_contradiction",
+                        message=(
+                            f"the prompt positively mentions '{hit}' but no "
+                            "character's world_state carries that weapon — "
+                            "arm the character in the contract or remove the "
+                            "weapon from the prompt"
+                        ),
+                    )
+                )
+                break
+    return issues
+
+
+def _lint_friendly_fire(manifest: ProjectManifest) -> list[LintIssue]:
+    """Declared allies attacking each other in the prompts (Bloque B).
+
+    Two findings: (1) contract-level — a slug listed in BOTH ``allies`` and
+    ``opponents`` is a broken faction declaration; (2) prompt-level — an
+    attack verb whose ±80-character neighbourhood contains two DIFFERENT
+    allies' names (display name or slug) describes allies fighting.
+    """
+    issues: list[LintIssue] = []
+    names = _display_name_map(manifest)
+    for scene in manifest.scenes:
+        world = scene.world_state
+        if world is None:
+            continue
+        ally_slugs = {slug for group in world.allies for slug in group}
+        opponent_slugs = {slug for group in world.opponents for slug in group}
+        for slug in sorted(ally_slugs & opponent_slugs):
+            issues.append(
+                LintIssue(
+                    scene_id=scene.scene_id,
+                    severity="error",
+                    code="friendly_fire_contradiction",
+                    message=(
+                        f"character '{slug}' is declared in BOTH allies and "
+                        "opponents — pick one side"
+                    ),
+                )
+            )
+        groups = [group for group in world.allies if len(group) >= 2]
+        if not groups:
+            continue
+        texts = _scene_texts(scene)
+        for group in groups:
+            for text in texts:
+                lowered = text.lower()
+                for verb in _ATTACK_VERB_RE.finditer(text):
+                    window = lowered[max(0, verb.start() - _ALLY_PROXIMITY_WINDOW) : verb.end() + _ALLY_PROXIMITY_WINDOW]
+                    present = [
+                        slug
+                        for slug in group
+                        if any(
+                            name in window
+                            for name in (names.get(slug, slug).lower(), slug.lower())
+                        )
+                    ]
+                    if len(present) >= 2:
+                        issues.append(
+                            LintIssue(
+                                scene_id=scene.scene_id,
+                                severity="error",
+                                code="friendly_fire_contradiction",
+                                message=(
+                                    f"allies {' and '.join(sorted(present))} "
+                                    "are on the same side but the prompt has "
+                                    "them attacking each other near "
+                                    f"'{verb.group(0)}'"
+                                ),
+                            )
+                        )
+                        break
+                else:
+                    continue
+                break
+    return issues
+
+
+def _lint_offscreen_character_refs(manifest: ProjectManifest) -> list[LintIssue]:
+    """Off-screen characters referenced in refs or prompts (Bloque B).
+
+    A character whose ``world_state.on_screen`` is False must never appear
+    in ``character_refs`` nor be positively named in the scene's prompts —
+    every reference renders a face the contract says is absent.
+    """
+    issues: list[LintIssue] = []
+    names = _display_name_map(manifest)
+    for scene in manifest.scenes:
+        characters = _world_state_characters(manifest, scene)
+        if not characters:
+            continue
+        texts = " ".join(_scene_texts(scene)).lower()
+        for slug, state in sorted(characters.items()):
+            if state.on_screen:
+                continue
+            if slug in scene.character_refs:
+                issues.append(
+                    LintIssue(
+                        scene_id=scene.scene_id,
+                        severity="error",
+                        code="offscreen_character_in_refs",
+                        message=(
+                            f"character '{slug}' is off-screen per "
+                            "world_state but appears in character_refs"
+                        ),
+                    )
+                )
+            display = names.get(slug, slug).lower()
+            if display and re.search(rf"\b{re.escape(display)}\b", texts):
+                issues.append(
+                    LintIssue(
+                        scene_id=scene.scene_id,
+                        severity="error",
+                        code="offscreen_character_in_refs",
+                        message=(
+                            f"character '{slug}' is off-screen per "
+                            f"world_state but the prompts name '{display}'"
+                        ),
+                    )
+                )
+    return issues
+
+
+# ---------------------------------------------------------------------------
 # Public entry point
 # ---------------------------------------------------------------------------
 
@@ -1148,9 +1615,15 @@ def lint_manifest(manifest: ProjectManifest) -> list[LintIssue]:
     issues.extend(_lint_h3_native_blocks(manifest))
     issues.extend(_lint_h3_dialogue_shot_duration(manifest))
     issues.extend(_lint_h3_script_picture_range(manifest))
+    issues.extend(_lint_anime_word_in_h3_script(manifest))
+    issues.extend(_lint_unused_character_ref_in_h3_script(manifest))
     issues.extend(_lint_location_negative_traps(manifest))
     issues.extend(_lint_combat_rules(manifest))
     issues.extend(_lint_vocal_tokens_in_audio_fields(manifest))
     issues.extend(_lint_male_pitch_drift(manifest))
     issues.extend(_lint_subtitle_signs(manifest))
+    issues.extend(_lint_spatial_teleport(manifest))
+    issues.extend(_lint_equipment_contradiction(manifest))
+    issues.extend(_lint_friendly_fire(manifest))
+    issues.extend(_lint_offscreen_character_refs(manifest))
     return issues

@@ -25,7 +25,7 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from studio import cli, gemini_director, mcp_server, v2v
+from studio import cli, comfy, gemini_director, mcp_server, v2v
 from studio.config import Settings
 from studio.gemini_director import (
     GEMINI_SYSTEM_PROMPT,
@@ -2445,3 +2445,251 @@ def test_system_prompt_and_manual_prompt_document_blockbuster_fields() -> None:
     manual = build_manual_plan_prompt(idea="gon vs pitou final clash")
     for token in ("blockbuster_vfx", "character_states", "location_phases"):
         assert token in manual, token
+
+
+# ---------------------------------------------------------------------------
+# S1 — dialogue_engine="h3_native" on the Gemini plan route
+# ---------------------------------------------------------------------------
+
+
+def test_extract_planned_segments_h3_native_max_seg_sec(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """dialogue_engine='h3_native' raises the planned-window trim to the H3
+    native 15 s block ceiling: an 8 s planned window survives untouched,
+    while the default Wan VACE route still trims it to the 5 s cap."""
+    wired = _wire_extract(monkeypatch, tmp_path, duration=60.0)
+    scenes = _extract_scenes([(20.0, 28.0)])
+    # Default (Wan VACE): the 8 s window trims to the 5 s cap.
+    v2v.extract_planned_segments(wired["project_dir"], scenes)
+    assert wired["calls"]["segments"] == [(20.0, 5.0, "9:16")]
+    wired["calls"]["segments"].clear()
+    # h3_native: the same window survives under the 15 s H3 ceiling.
+    v2v.extract_planned_segments(
+        wired["project_dir"], scenes, max_seg_sec=comfy.H3_MAX_CLIP_SEC
+    )
+    assert wired["calls"]["segments"] == [(20.0, 8.0, "9:16")]
+
+
+def test_plan_to_manifest_h3_native_route_stamps_manifest() -> None:
+    """The h3_native plan route stamps the manifest-level engine, drops each
+    scene's Wan VACE source clip (the H3 native pass synthesizes audio in
+    video), keeps the frame references and defaults character scenes on the
+    auto route to ref2va (direct portrait animation)."""
+    plan = _plan()
+    manifest = plan_to_manifest(
+        plan,
+        _planned_segments(plan),
+        project_slug="gon_vs_pitou",
+        language="ja",
+        aspect_ratio="9:16",
+        style_mode="trailer",
+        subtitle_language="es",
+        source_video_path="00_source/source.mp4",
+        dialogue_engine="h3_native",
+    )
+    assert manifest.dialogue_engine == "h3_native"
+    # Scene 1 carries character_refs on the plan's auto route -> ref2va.
+    assert manifest.scenes[0].clip_route == "ref2va"
+    # Scene 2 has no character refs -> the auto route is untouched.
+    assert manifest.scenes[1].clip_route == "auto"
+    for scene in manifest.scenes:
+        assert scene.source_clip_path is None
+        assert scene.source_frame_path is not None
+
+
+def test_plan_to_manifest_h3_native_carries_h3_script() -> None:
+    """The plan's per-scene H3-Context-IR script rides through verbatim;
+    scenes without one keep the empty Scene default (automatic prompt)."""
+    plan_dict = _plan_dict()
+    script = "subject_definitions: ...\n<d>[00:01] The king returns.</d>"
+    plan_dict["scenes"][0]["h3_script"] = script
+    plan = GeminiVideoPlan.model_validate(plan_dict)
+    manifest = plan_to_manifest(
+        plan,
+        _planned_segments(plan),
+        project_slug="gon_vs_pitou",
+        language="ja",
+        aspect_ratio="9:16",
+        style_mode="trailer",
+        subtitle_language="es",
+        source_video_path="00_source/source.mp4",
+        dialogue_engine="h3_native",
+    )
+    assert manifest.scenes[0].h3_script == script
+    assert manifest.scenes[1].h3_script == ""
+
+
+def test_plan_to_manifest_tts_route_keeps_vace_clips() -> None:
+    """The historical tts route is untouched: source clips survive and the
+    auto clip_route stays auto even with character refs."""
+    plan = _plan()
+    manifest = plan_to_manifest(
+        plan,
+        _planned_segments(plan),
+        project_slug="gon_vs_pitou",
+        language="ja",
+        aspect_ratio="9:16",
+        style_mode="trailer",
+        subtitle_language="es",
+        source_video_path="00_source/source.mp4",
+    )
+    assert manifest.dialogue_engine == "tts"
+    assert manifest.scenes[0].source_clip_path == "00_source/seg_01.mp4"
+    assert manifest.scenes[0].clip_route == "auto"
+
+
+def test_cli_from_video_dialogue_engine_h3_native(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CLI parity: --dialogue-engine h3_native widens the planned segments to
+    the H3 ceiling and the stamped manifest carries the native engine."""
+    from typer.testing import CliRunner
+
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    plan = _plan()
+    captured = _wire_cli_gemini(monkeypatch, projects, plan)
+    result = CliRunner().invoke(
+        cli.app,
+        ["from-video", "https://youtu.be/abc", "--dialogue-engine", "h3_native"],
+    )
+    assert result.exit_code == 0, result.output
+    assert captured["extract"][0][2]["max_seg_sec"] == comfy.H3_MAX_CLIP_SEC
+    manifest = json.loads(
+        (projects / "gon_vs_pitou" / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest["dialogue_engine"] == "h3_native"
+    assert manifest["scenes"][0]["clip_route"] == "ref2va"
+    assert manifest["scenes"][0]["source_clip_path"] is None
+    assert manifest["scenes"][0]["source_frame_path"] is not None
+
+
+def test_cli_from_video_default_dialogue_engine_keeps_wan_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The default tts route never passes max_seg_sec: the Wan VACE 5 s
+    planned-window trim stays bit-identical."""
+    from typer.testing import CliRunner
+
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    plan = _plan()
+    captured = _wire_cli_gemini(monkeypatch, projects, plan)
+    result = CliRunner().invoke(cli.app, ["from-video", "https://youtu.be/abc"])
+    assert result.exit_code == 0, result.output
+    assert "max_seg_sec" not in captured["extract"][0][2]
+    manifest = json.loads(
+        (projects / "gon_vs_pitou" / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest["dialogue_engine"] == "tts"
+    assert manifest["scenes"][0]["source_clip_path"] == "00_source/seg_01.mp4"
+
+
+def test_cli_from_video_h3_native_local_route_warns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The local Director route cannot do h3_native: the CLI warns and keeps
+    rendering with the tts engine instead of failing silently."""
+    from typer.testing import CliRunner
+
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    monkeypatch.setattr(
+        cli,
+        "get_settings",
+        lambda: make_settings(projects_dir=projects, gemini_api_key="k"),
+    )
+    monkeypatch.setattr(
+        cli,
+        "plan_from_video_gemini",
+        lambda *args, **kwargs: pytest.fail("Gemini must not run with --local-director"),
+    )
+    monkeypatch.setattr(
+        cli,
+        "fetch_source_video",
+        lambda project_dir, source, *, start=None, end=None: project_dir
+        / "00_source"
+        / "source.mp4",
+    )
+    monkeypatch.setattr(
+        cli, "segment_source_video", lambda project_dir, **kwargs: _planned_segments(_plan())[:4]
+    )
+    monkeypatch.setattr(
+        cli, "generate_v2v_manifest", lambda *args, **kwargs: _manifest_stub()
+    )
+    result = CliRunner().invoke(
+        cli.app,
+        [
+            "from-video",
+            "/videos/source.mp4",
+            "--idea",
+            "Pain returns",
+            "--local-director",
+            "--dialogue-engine",
+            "h3_native",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    # Rich wraps console output: assert on single-line fragments only.
+    assert "h3_native needs the Gemini plan" in result.output
+    assert "'tts' engine" in result.output
+
+
+def test_mcp_create_from_video_dialogue_engine_h3_native(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MCP parity with the CLI: dialogue_engine='h3_native' widens the
+    planned segments and stamps the native engine on the manifest."""
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    plan = _plan()
+    captured = _wire_mcp_gemini(monkeypatch, projects, plan)
+    result = mcp_server.create_from_video(
+        "https://youtu.be/abc", dialogue_engine="h3_native"
+    )
+    assert result["director"] == "gemini"
+    assert captured["extract"][0][2]["max_seg_sec"] == comfy.H3_MAX_CLIP_SEC
+    manifest = json.loads(
+        (projects / "gon_vs_pitou" / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest["dialogue_engine"] == "h3_native"
+    assert manifest["scenes"][0]["clip_route"] == "ref2va"
+    assert manifest["scenes"][0]["source_clip_path"] is None
+
+
+def test_mcp_create_from_video_h3_native_local_route_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The local Director route has no h3_native path: it raises instead of
+    silently dropping the engine (unlike the CLI, which only warns)."""
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    monkeypatch.setattr(
+        mcp_server,
+        "get_settings",
+        lambda: make_settings(projects_dir=projects, gemini_api_key="k"),
+    )
+    monkeypatch.setattr(
+        mcp_server,
+        "plan_from_video_gemini",
+        lambda *args, **kwargs: pytest.fail("Gemini must not run with use_gemini=False"),
+    )
+    with pytest.raises(ValueError, match="h3_native"):
+        mcp_server.create_from_video(
+            "/videos/source.mp4", "Pain returns", use_gemini=False, dialogue_engine="h3_native"
+        )
+
+
+def test_mcp_create_from_video_invalid_dialogue_engine_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    monkeypatch.setattr(
+        mcp_server,
+        "get_settings",
+        lambda: make_settings(projects_dir=projects, gemini_api_key="k"),
+    )
+    with pytest.raises(ValueError, match="dialogue_engine must be one of"):
+        mcp_server.create_from_video("https://youtu.be/abc", dialogue_engine="bogus")

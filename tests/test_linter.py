@@ -1150,6 +1150,10 @@ def test_h3_native_micro_scenes_fires_on_short_blocks_and_floods() -> None:
     assert hits[0].severity == "error"
     assert hits[0].scene_id == 1
     assert "3.5s" in hits[0].message
+    # The message cites the CURRENT beat band (the stale 8.0-12.0 s band
+    # predates the duration-scaled 2-8 block budget).
+    assert "~5-15 s" in hits[0].message
+    assert "8.0-12.0" not in hits[0].message
 
     # A 9-scene native reel (every block >= 4.0 s) fires the count rule
     # once, at manifest level — the 14-micro-scene shape it exists to stop.
@@ -1164,6 +1168,11 @@ def test_h3_native_micro_scenes_fires_on_short_blocks_and_floods() -> None:
     assert hits[0].severity == "error"
     assert hits[0].scene_id is None
     assert "9 scenes" in hits[0].message
+    # The count rule advertises the duration-scaled 2-8 budget (the stale
+    # "2-4" wording predates it) and the same current beat band.
+    assert "2-8" in hits[0].message
+    assert "2-4" not in hits[0].message
+    assert "~5-15 s" in hits[0].message
 
 
 def test_h3_native_micro_scenes_never_fires_on_tts() -> None:
@@ -1432,6 +1441,45 @@ def test_lint_h3_script_picture_ref_out_of_range_is_warning() -> None:
     assert "<Picture 3>" in issue.message
 
 
+def test_lint_h3_script_picture_range_shrinks_with_disabled_env_plate() -> None:
+    """use_env_plate=False keeps the plate OUT of the render, so the slot
+    stops counting: a script that contracted the environment anchor
+    (<Picture 2> with one cast portrait) is now out of range — and the
+    message no longer promises an environment plate. The same script with
+    the plate enabled (the default) stays silent."""
+    script = _native_script(
+        [(0.0, "wide shot of the arena")],
+        subject=(
+            "<Subject 1> is the character from <Picture 1>. "
+            "<Subject 2> is the environment anchor from <Picture 2>."
+        ),
+    )
+    data = _h3_native_data(
+        [
+            make_scene(
+                scene_id=1,
+                duration_sec=8.0,
+                character_refs=["levi_ackerman"],
+                location_id="arena",
+                use_env_plate=False,
+                h3_script=script,
+            ),
+            make_scene(scene_id=2, duration_sec=7.0),
+        ]
+    )
+    data["locations"] = {"arena": "a cracked arena of red sand, overcast sky"}
+    issues = lint_manifest(ProjectManifest.model_validate(data))
+    codes = [(i.severity, i.code) for i in issues]
+    assert ("warning", "h3_picture_ref_out_of_range") in codes
+    issue = next(i for i in issues if i.code == "h3_picture_ref_out_of_range")
+    assert "<Picture 2>" in issue.message
+    assert "environment plate" not in issue.message
+    # Control: the identical script with the plate enabled is in range.
+    data["scenes"][0]["use_env_plate"] = True
+    codes = [code for _severity, code in lint_codes(data)]
+    assert "h3_picture_ref_out_of_range" not in codes
+
+
 def test_lint_h3_script_picture_ref_at_cast_boundary_is_silent() -> None:
     """References inside the cast budget (2 characters, <Picture 2>, no
     location) never fire — the boundary itself is valid."""
@@ -1467,3 +1515,500 @@ def test_lint_h3_script_picture_range_ignores_tts() -> None:
     data["locations"] = {"arena": "a cracked arena of red sand, overcast sky"}
     codes = [code for _severity, code in lint_codes(data)]
     assert "h3_picture_ref_out_of_range" not in codes
+
+
+# -------------------------------------------------------------------
+# S4 anti-2D-leak + on-camera cast rules (h3_native)
+# -------------------------------------------------------------------
+
+
+def test_lint_anime_word_in_h3_script_flags_2d_tokens() -> None:
+    """2D style words inside h3_script pull anime rendering into the
+    native pass: one warning per scene listing every distinct token."""
+    script = _native_script(
+        [(0.0, "anime grading washes the arena, cel-shaded rim light")],
+    )
+    data = _h3_native_data(
+        [
+            make_scene(scene_id=1, duration_sec=8.0, h3_script=script),
+            make_scene(scene_id=2, duration_sec=7.0),
+        ]
+    )
+    issues = lint_manifest(ProjectManifest.model_validate(data))
+    hits = [i for i in issues if i.code == "anime_word_in_h3_script"]
+    assert len(hits) == 1
+    assert hits[0].severity == "warning"
+    assert hits[0].scene_id == 1
+    assert "'anime'" in hits[0].message
+    assert "'cel-shaded'" in hits[0].message
+
+
+@pytest.mark.parametrize("token", ["manga", "Cel-Shaded", "cel shaded"])
+def test_lint_anime_word_in_h3_script_catches_variants(token: str) -> None:
+    """Case-insensitive, both cel-shaded spellings, manga included."""
+    script = _native_script([(0.0, f"the arena looks like a {token} poster")])
+    data = _h3_native_data(
+        [
+            make_scene(scene_id=1, duration_sec=8.0, h3_script=script),
+            make_scene(scene_id=2, duration_sec=7.0),
+        ]
+    )
+    codes = [code for _severity, code in lint_codes(data)]
+    assert "anime_word_in_h3_script" in codes
+
+
+def test_lint_anime_word_in_h3_script_silent_when_clean_or_tts() -> None:
+    """A clean h3_native script never fires; the same script on the tts
+    engine is ignored (the rule is h3_native-exclusive)."""
+    script = _native_script([(0.0, "wide shot of the arena")])
+    data = _h3_native_data(
+        [
+            make_scene(scene_id=1, duration_sec=8.0, h3_script=script),
+            make_scene(scene_id=2, duration_sec=7.0),
+        ]
+    )
+    codes = [code for _severity, code in lint_codes(data)]
+    assert "anime_word_in_h3_script" not in codes
+    tts_data = make_manifest()
+    tts_data["scenes"][0]["h3_script"] = script
+    codes = [code for _severity, code in lint_codes(tts_data)]
+    assert "anime_word_in_h3_script" not in codes
+
+
+def test_lint_unused_character_ref_in_h3_script_flags_off_camera_cast() -> None:
+    """A <Subject N> defined but never staged in the shots is a ghost-face
+    risk: the portrait is uploaded as <Picture N> and H3 will stage the
+    face somewhere anyway."""
+    script = _native_script(
+        [(0.0, "<Subject 1> charges across the arena")],
+        subject=(
+            "<Subject 1> is the character from <Picture 1>. "
+            "<Subject 2> is the character from <Picture 2>."
+        ),
+    )
+    data = _h3_native_data(
+        [
+            make_scene(
+                scene_id=1,
+                duration_sec=8.0,
+                character_refs=["levi_ackerman", "erwin_smith"],
+                h3_script=script,
+            ),
+            make_scene(scene_id=2, duration_sec=7.0),
+        ]
+    )
+    issues = lint_manifest(ProjectManifest.model_validate(data))
+    hits = [i for i in issues if i.code == "unused_character_ref_in_h3_script"]
+    assert len(hits) == 1
+    assert hits[0].severity == "warning"
+    assert hits[0].scene_id == 1
+    assert "<Subject 2>" in hits[0].message
+    assert "erwin_smith" in hits[0].message
+
+
+def test_lint_unused_character_ref_in_h3_script_checks_detailed_only() -> None:
+    """subject_definitions/retention_analysis legitimately define EVERY
+    cast subject: a <Subject 2> mentioned ONLY there still counts as
+    off-camera (the check is the detailed_description shots)."""
+    script = _native_script(
+        [(0.0, "<Subject 1> charges across the arena")],
+        subject=(
+            "<Subject 1> is the character from <Picture 1>. "
+            "<Subject 2> is the character from <Picture 2>."
+        ),
+    )
+    script += "\nretention_note: <Subject 2> fully_preserved."
+    data = _h3_native_data(
+        [
+            make_scene(
+                scene_id=1,
+                duration_sec=8.0,
+                character_refs=["levi_ackerman", "erwin_smith"],
+                h3_script=script,
+            ),
+            make_scene(scene_id=2, duration_sec=7.0),
+        ]
+    )
+    codes = [code for _severity, code in lint_codes(data)]
+    assert "unused_character_ref_in_h3_script" in codes
+
+
+def test_lint_unused_character_ref_in_h3_script_silent_when_all_on_camera() -> None:
+    """Both subjects staged in the shots: no ghost-face risk, no issue."""
+    script = _native_script(
+        [(0.0, "<Subject 1> charges"), (3.5, "<Subject 2> blocks the slash")],
+        subject=(
+            "<Subject 1> is the character from <Picture 1>. "
+            "<Subject 2> is the character from <Picture 2>."
+        ),
+    )
+    data = _h3_native_data(
+        [
+            make_scene(
+                scene_id=1,
+                duration_sec=8.0,
+                character_refs=["levi_ackerman", "erwin_smith"],
+                h3_script=script,
+            ),
+            make_scene(scene_id=2, duration_sec=7.0),
+        ]
+    )
+    codes = [code for _severity, code in lint_codes(data)]
+    assert "unused_character_ref_in_h3_script" not in codes
+
+
+def test_lint_unused_character_ref_in_h3_script_needs_shot_markers() -> None:
+    """Without [Shot N] markers there are no on-camera beats to check:
+    the rule stays silent even with an all-subject cast."""
+    script = (
+        "subject_definitions: <Subject 1> is the character from "
+        "<Picture 1>. <Subject 2> is the character from <Picture 2>.\n\n"
+        "summary: A duel in the arena.\n\n"
+        "retention_analysis: <Subject 1>: fully_preserved. "
+        "<Subject 2>: fully_preserved.\n\n"
+        "detailed_description: the two fighters face off in silence.\n\n"
+        "overall_soundscape: wind and sand\n\n"
+        "non_diegetic_music: N/A"
+    )
+    data = _h3_native_data(
+        [
+            make_scene(
+                scene_id=1,
+                duration_sec=8.0,
+                character_refs=["levi_ackerman", "erwin_smith"],
+                h3_script=script,
+            ),
+            make_scene(scene_id=2, duration_sec=7.0),
+        ]
+    )
+    codes = [code for _severity, code in lint_codes(data)]
+    assert "unused_character_ref_in_h3_script" not in codes
+
+
+def test_lint_unused_character_ref_in_h3_script_ignores_tts() -> None:
+    """The rule is h3_native-exclusive: the tts route never resolves
+    <Subject N> slots inside h3_script."""
+    script = _native_script(
+        [(0.0, "<Subject 1> charges across the arena")],
+        subject=(
+            "<Subject 1> is the character from <Picture 1>. "
+            "<Subject 2> is the character from <Picture 2>."
+        ),
+    )
+    data = make_manifest()
+    data["scenes"][0]["character_refs"] = ["levi_ackerman", "erwin_smith"]
+    data["scenes"][0]["h3_script"] = script
+    codes = [code for _severity, code in lint_codes(data)]
+    assert "unused_character_ref_in_h3_script" not in codes
+
+
+# ---------------------------------------------------------------------------
+# Bloque B: WorldState continuity rules (world_state=None = no-op everywhere)
+# -------------------------------------------------------------------
+
+
+BLOQUE_B_CODES = {
+    "spatial_teleport_violation",
+    "equipment_contradiction",
+    "friendly_fire_contradiction",
+    "offscreen_character_in_refs",
+}
+
+
+def bloque_b_issues(manifest_dict: dict) -> list[LintIssue]:
+    """Only the Bloque B world-state findings, in emission order."""
+    manifest = ProjectManifest.model_validate(manifest_dict)
+    return [issue for issue in lint_manifest(manifest) if issue.code in BLOQUE_B_CODES]
+
+
+def _with_world_state(world_state: dict, **scene_overrides: Any) -> dict:
+    """make_manifest with scene 1 carrying a world contract + overrides."""
+    data = make_manifest()
+    data["scenes"][0]["world_state"] = world_state
+    data["scenes"][0].update(scene_overrides)
+    return data
+
+
+# -- spatial_teleport_violation ------------------------------------------------
+
+
+def test_spatial_teleport_grounded_contract_with_aerial_prompt() -> None:
+    """A grounded character whose prompt says 'flying' is a spatial
+    teleport the render cannot honour: one error per scene."""
+    data = _with_world_state(
+        {"characters": {"levi_ackerman": {"altitude": "grounded"}}},
+        image_prompt=(
+            "Photorealistic wide shot, Levi Ackerman flying over the ruined "
+            "city, 85mm lens, rain"
+        ),
+    )
+    issues = bloque_b_issues(data)
+    assert len(issues) == 1
+    assert issues[0].code == "spatial_teleport_violation"
+    assert issues[0].severity == "error"
+    assert "levi_ackerman" in issues[0].message
+    assert issues[0].scene_id == 1
+
+
+def test_spatial_teleport_negated_aerial_phrase_is_clean() -> None:
+    """'not flying' is an explicit denial, never a contradiction: the
+    negation-aware scan skips it exactly like _find_positive_token."""
+    data = _with_world_state(
+        {"characters": {"levi_ackerman": {"altitude": "grounded"}}},
+        image_prompt=(
+            "Photorealistic portrait, Levi Ackerman stands motionless and is "
+            "not flying anywhere, 85mm lens"
+        ),
+    )
+    assert bloque_b_issues(data) == []
+
+
+def test_spatial_teleport_unknown_altitude_never_flagged() -> None:
+    """altitude='unknown' is undetermined, not a claim: the rule skips it
+    even when the prompt says 'flying'."""
+    data = _with_world_state(
+        {"characters": {"levi_ackerman": {"altitude": "unknown"}}},
+        image_prompt=(
+            "Photorealistic wide shot, Levi Ackerman flying over the ruined "
+            "city, 85mm lens, rain"
+        ),
+    )
+    assert bloque_b_issues(data) == []
+
+
+def test_spatial_teleport_airborne_contract_with_ground_prompt() -> None:
+    """An airborne character pinned to 'standing on the ground' by the
+    prompt contradicts the contract in the other direction."""
+    data = _with_world_state(
+        {"characters": {"levi_ackerman": {"altitude": "airborne"}}},
+        image_prompt=(
+            "Photorealistic low-angle shot, Levi Ackerman standing on the "
+            "ground exhausted, 35mm lens"
+        ),
+    )
+    issues = bloque_b_issues(data)
+    assert [issue.code for issue in issues] == ["spatial_teleport_violation"]
+    assert "airborne" in issues[0].message
+
+
+def test_spatial_teleport_grounded_contract_with_aquatic_prompt() -> None:
+    """A grounded character swimming/underwater in the prompt is a spatial
+    teleport too (aquatic bank applies to grounded AND airborne)."""
+    data = _with_world_state(
+        {"characters": {"levi_ackerman": {"altitude": "grounded"}}},
+        image_prompt=(
+            "Photorealistic shot, Levi Ackerman swimming through the flooded "
+            "street, 35mm lens, rain"
+        ),
+    )
+    issues = bloque_b_issues(data)
+    assert [issue.code for issue in issues] == ["spatial_teleport_violation"]
+    assert "grounded" in issues[0].message
+
+
+def test_spatial_teleport_submerged_contract_with_aerial_prompt() -> None:
+    """A submerged character cannot be flying: the submerged bank checks
+    aerial AND ground phrases."""
+    data = _with_world_state(
+        {"characters": {"levi_ackerman": {"altitude": "submerged"}}},
+        image_prompt=(
+            "Photorealistic shot, Levi Ackerman hovering above the flooded "
+            "street, 35mm lens"
+        ),
+    )
+    issues = bloque_b_issues(data)
+    assert [issue.code for issue in issues] == ["spatial_teleport_violation"]
+
+
+# -- equipment_contradiction ---------------------------------------------------
+
+
+def test_equipment_unarmed_contract_with_positive_weapon_prompt() -> None:
+    """A positive 'sword' mention with every contract unarmed is a
+    contradiction: arm the contract or remove the weapon."""
+    data = _with_world_state(
+        {"characters": {"levi_ackerman": {"weapon": ""}}},
+        image_prompt=(
+            "Photorealistic portrait, Levi Ackerman draws his sword in the "
+            "rain, 85mm lens, detailed skin texture"
+        ),
+    )
+    issues = bloque_b_issues(data)
+    assert len(issues) == 1
+    assert issues[0].code == "equipment_contradiction"
+    assert issues[0].severity == "error"
+    assert "sword" in issues[0].message
+
+
+def test_equipment_armed_castmate_exemption() -> None:
+    """The armed castmate exemption: a shared prompt may hand the weapon
+    to the character that actually holds it — the katana is owned by
+    Erwin's contract, Levi staying unarmed is legal."""
+    data = _with_world_state(
+        {
+            "characters": {
+                "levi_ackerman": {"weapon": ""},
+                "erwin_smith": {"weapon": "katana"},
+            }
+        },
+        image_prompt=(
+            "Photorealistic portrait, Erwin Smith draws his katana while "
+            "Levi watches, 85mm lens"
+        ),
+    )
+    assert bloque_b_issues(data) == []
+
+
+def test_equipment_negated_weapon_mention_is_clean() -> None:
+    """'no sword' / 'without a weapon' are denials, never positive
+    mentions: the negation-aware token scan skips them."""
+    data = _with_world_state(
+        {"characters": {"levi_ackerman": {"weapon": ""}}},
+        image_prompt=(
+            "Photorealistic portrait, Levi Ackerman stands with no sword, "
+            "hands empty, 85mm lens"
+        ),
+    )
+    assert bloque_b_issues(data) == []
+
+
+# -- friendly_fire_contradiction -----------------------------------------------
+
+
+def _two_ally_manifest(world_state: dict, prompt: str) -> dict:
+    """make_manifest with two cast characters + scene 1 contract/prompt."""
+    data = make_manifest()
+    data["characters"] = ["Levi Ackerman", "Erwin Smith"]
+    data["character_profiles"] = {
+        "levi_ackerman": "pale slim man, black undercut, stern red eyes",
+        "erwin_smith": "blond determined man, survey corps scarf",
+    }
+    data["scenes"][0]["world_state"] = world_state
+    data["scenes"][0]["image_prompt"] = prompt
+    return data
+
+
+def test_friendly_fire_slug_in_both_allies_and_opponents() -> None:
+    """A slug declared in BOTH allies and opponents is a broken faction
+    declaration: contract-level error, prompts irrelevant."""
+    data = _two_ally_manifest(
+        {
+            "characters": {"levi_ackerman": {}, "erwin_smith": {}},
+            "allies": [["levi_ackerman", "erwin_smith"]],
+            "opponents": [["levi_ackerman"]],
+        },
+        "Photorealistic portrait, Levi Ackerman and Erwin Smith stand "
+        "together in the rain, 85mm lens",
+    )
+    issues = bloque_b_issues(data)
+    assert len(issues) == 1
+    assert issues[0].code == "friendly_fire_contradiction"
+    assert "levi_ackerman" in issues[0].message
+    assert "BOTH allies and opponents" in issues[0].message
+
+
+def test_friendly_fire_allies_attacking_each_other_in_prompt() -> None:
+    """An attack verb whose neighbourhood contains TWO different allies
+    (display names or slugs) describes allies fighting each other."""
+    data = _two_ally_manifest(
+        {
+            "characters": {"levi_ackerman": {}, "erwin_smith": {}},
+            "allies": [["levi_ackerman", "erwin_smith"]],
+            "opponents": [],
+        },
+        "Photorealistic action shot, Levi Ackerman attacks Erwin Smith in "
+        "the pouring rain, 35mm lens",
+    )
+    issues = bloque_b_issues(data)
+    assert len(issues) == 1
+    assert issues[0].code == "friendly_fire_contradiction"
+    assert "attacks" in issues[0].message
+
+
+def test_friendly_fire_ally_attacking_opponent_is_clean() -> None:
+    """The SAME prompt shape against an OPPONENT group is legal combat:
+    only two members of the SAME ally group trigger the rule."""
+    data = _two_ally_manifest(
+        {
+            "characters": {"levi_ackerman": {}, "erwin_smith": {}},
+            "allies": [["levi_ackerman", "erwin_smith"]],
+            "opponents": [["gon_freecss"]],
+        },
+        "Photorealistic action shot, Levi Ackerman punches gon_freecss in "
+        "the pouring rain, 35mm lens",
+    )
+    assert bloque_b_issues(data) == []
+
+
+def test_friendly_fire_single_ally_group_never_scanned() -> None:
+    """An ally group of one has nobody to friendly-fire: the prompt-level
+    scan only runs on groups with 2+ members."""
+    data = _with_world_state(
+        {
+            "characters": {"levi_ackerman": {}},
+            "allies": [["levi_ackerman"]],
+            "opponents": [["eren_jaeger"]],
+        },
+        image_prompt=(
+            "Photorealistic action shot, Levi Ackerman attacks the intruder "
+            "in the rain, 35mm lens"
+        ),
+    )
+    assert bloque_b_issues(data) == []
+
+
+# -- offscreen_character_in_refs -----------------------------------------------
+
+
+def test_offscreen_character_in_character_refs() -> None:
+    """An off-screen character in character_refs renders a face the
+    contract says is absent: error."""
+    data = _with_world_state(
+        {"characters": {"levi_ackerman": {"on_screen": False}}},
+        character_refs=["levi_ackerman"],
+    )
+    issues = bloque_b_issues(data)
+    assert len(issues) == 1
+    assert issues[0].code == "offscreen_character_in_refs"
+    assert "character_refs" in issues[0].message
+
+
+def test_offscreen_character_named_in_prompts() -> None:
+    """An off-screen character positively named in the scene prompts is
+    the same violation through the text surface."""
+    data = _with_world_state(
+        {"characters": {"levi_ackerman": {"on_screen": False}}},
+        character_refs=[],
+        image_prompt=(
+            "Photorealistic empty rooftop, Levi Ackerman waits in the rain "
+            "off-camera, 85mm lens"
+        ),
+    )
+    issues = bloque_b_issues(data)
+    assert len(issues) == 1
+    assert issues[0].code == "offscreen_character_in_refs"
+    assert "levi ackerman" in issues[0].message
+
+
+def test_offscreen_on_screen_true_is_clean() -> None:
+    """on_screen=True (the default) characters are never flagged."""
+    data = _with_world_state(
+        {"characters": {"levi_ackerman": {"on_screen": True}}},
+        character_refs=["levi_ackerman"],
+    )
+    assert bloque_b_issues(data) == []
+
+
+# -- backward compatibility: world_state=None is a no-op -----------------------
+
+
+def test_world_state_none_keeps_historical_behavior() -> None:
+    """Old manifests (no world_state anywhere) keep their historical
+    behavior even when the prompts carry every Bloque B violation token:
+    all four rules are no-ops without a contract."""
+    data = make_manifest()
+    data["scenes"][0]["image_prompt"] = (
+        "Photorealistic wide shot, Levi Ackerman flying over the city and "
+        "drawing his sword, swimming afterwards, 85mm lens"
+    )
+    assert bloque_b_issues(data) == []

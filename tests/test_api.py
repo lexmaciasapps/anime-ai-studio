@@ -573,6 +573,50 @@ class TestPipelineJobs:
             assert response.status_code == 202
             assert response.json()["kind"] == kind
 
+    def test_render_candidates_scope_forwarding(self, client, project, monkeypatch):
+        """The candidates_scope body field (RenderBody/BuildBody) defaults to
+        "bookends", forwards "all" to render_episode, and rejects anything
+        else with 422 before the job queue."""
+        from pydantic import ValidationError
+
+        from studio.api import BuildBody, RenderBody
+
+        assert RenderBody().candidates_scope == "bookends"
+        assert BuildBody().candidates_scope == "bookends"
+        assert RenderBody(candidates_scope="all").model_dump()["candidates_scope"] == "all"
+        with pytest.raises(ValidationError):
+            RenderBody(candidates_scope="everybody")
+        with pytest.raises(ValidationError):
+            BuildBody(candidates_scope="everybody")
+
+        calls: list[dict] = []
+
+        def fake_render(project_id, **kwargs):
+            calls.append(kwargs)
+            return {"ok": True}
+
+        monkeypatch.setattr(mcp_server, "render_episode", fake_render)
+        response = client.post(
+            "/api/projects/ui_api_ep/jobs/render",
+            json={"candidates": 3, "candidates_scope": "all"},
+        )
+        assert response.status_code == 202
+        data = wait_for_job(client, response.json()["job_id"])
+        assert data["status"] == "completed"
+        assert calls and calls[0]["candidates_scope"] == "all"
+        assert calls[0]["candidates"] == 3
+        # Default body: the bookends heuristic stays the default.
+        response = client.post("/api/projects/ui_api_ep/jobs/render", json={})
+        assert response.status_code == 202
+        wait_for_job(client, response.json()["job_id"])
+        assert calls[-1]["candidates_scope"] == "bookends"
+        # A bad scope never reaches the job queue.
+        bad = client.post(
+            "/api/projects/ui_api_ep/jobs/render",
+            json={"candidates_scope": "everybody"},
+        )
+        assert bad.status_code == 422
+
     def test_subtitles_style_validation(self, client, project, monkeypatch):
         monkeypatch.setattr(
             mcp_server, "generate_subtitles", lambda project_id, **kw: {"ok": True}
@@ -792,6 +836,35 @@ class TestProjectCreation:
     def test_create_from_video_requires_source(self, client):
         response = client.post("/api/projects/from-video", json={"idea": "x"})
         assert response.status_code == 422
+
+    def test_create_from_video_passes_dialogue_engine(self, client, monkeypatch):
+        """S1 parity: the body field rides through model_dump() into
+        mcp_server.create_from_video; the default stays 'tts'."""
+        created: list[dict] = []
+
+        def fake_create(**kwargs):
+            created.append(kwargs)
+            return {"project_id": kwargs.get("slug") or "v2v_h3", "scenes": 6}
+
+        monkeypatch.setattr(mcp_server, "create_from_video", fake_create)
+        response = client.post(
+            "/api/projects/from-video",
+            json={
+                "source": "https://example.com/clip.mp4",
+                "dialogue_engine": "h3_native",
+            },
+        )
+        assert response.status_code == 202
+        wait_for_job(client, response.json()["job_id"])
+        assert created and created[0]["dialogue_engine"] == "h3_native"
+
+        response = client.post(
+            "/api/projects/from-video",
+            json={"source": "https://example.com/clip.mp4"},
+        )
+        assert response.status_code == 202
+        wait_for_job(client, response.json()["job_id"])
+        assert created[-1]["dialogue_engine"] == "tts"
 
 
 class TestRootRoute:

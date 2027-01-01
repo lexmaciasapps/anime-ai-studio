@@ -37,7 +37,7 @@ import re
 import shutil
 from collections.abc import Callable
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -140,6 +140,7 @@ class FromVideoBody(BaseModel):
     tiktok_frame: bool = False
     color_atmosphere: str = ""
     style_bible: str = ""
+    dialogue_engine: str = "tts"
 
 
 class ReviseBody(BaseModel):
@@ -168,6 +169,8 @@ class RenderBody(BaseModel):
     upscale: bool | None = None
     video_backend: str = "auto"
     candidates: int = 1
+    candidates_scope: Literal["bookends", "all"] = "bookends"
+    h3_model: str = "workflow"
     auto_qa: bool = True
     auto_clip_qa: bool = True
     supervise: bool = False
@@ -215,6 +218,8 @@ class BuildBody(BaseModel):
     vace: bool = False
     backend: str = "auto"
     candidates: int = 1
+    candidates_scope: Literal["bookends", "all"] = "bookends"
+    h3_model: str = "workflow"
     upscale_clips: bool = False
     dialogue_engine: str | None = None
     foley_source: str = "auto"

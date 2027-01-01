@@ -581,6 +581,47 @@ def test_render_clips_single_take_is_unchanged(
         assert (project / "02_clips" / f"scene_{scene_id:02d}.mp4").is_file()
 
 
+def test_render_clips_candidates_scope_validation() -> None:
+    """candidates_scope is bounded to bookends/all: anything else raises
+    before any GPU work."""
+    manifest = ProjectManifest.model_validate(make_manifest())
+    with pytest.raises(ValueError, match="unknown candidates_scope"):
+        comfy.render_clips(
+            Path("."), manifest, candidates=3, candidates_scope="everybody"
+        )
+
+
+def test_render_clips_candidates_scope_all_covers_every_scene(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """candidates_scope="all": a 6-scene reel gives EVERY scene 3 takes
+    (18 renders) — the bookends heuristic is overridden, no middle stays
+    single-take."""
+    _wan_only(monkeypatch)
+    project = _keyframed_project(tmp_path, scenes=6)
+    manifest = _load_manifest(project)
+    client, state = make_comfy_mock(view_content=b"mp4-bytes", save_node="92")
+
+    results = comfy.render_clips(
+        project,
+        manifest,
+        settings=make_settings(),
+        client=client,
+        candidates=3,
+        candidates_scope="all",
+    )
+    assert len(results) == 6
+    by_id = _results_by_id(results)
+    for scene_id in range(1, 7):
+        assert "best-of-3" in by_id[scene_id].detail
+    # 6 scenes x 3 takes = 18 renders.
+    assert state["prompts"] == 18
+    cand_dir = project / "02_clips" / "candidates"
+    for scene_id in range(1, 7):
+        assert (cand_dir / f"scene_{scene_id:02d}_meta.json").is_file()
+        assert (cand_dir / f"scene_{scene_id:02d}_cand_03.mp4").is_file()
+
+
 # ---------------------------------------------------------------------------
 # 4. pick_clip_candidate: promote the winner
 # ---------------------------------------------------------------------------

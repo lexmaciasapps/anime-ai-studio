@@ -865,6 +865,38 @@ def _transcribe_segment(
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
+def _forensic_hint_summary(hint: dict[str, Any]) -> str:
+    """One compact factual line from a forensic world-state dict (Bloque B).
+
+    The ``visual_hint`` enrichment for ``forensic_vision`` segments: the
+    environment zone plus one parenthesised fact bundle per character
+    (location/altitude/form/weapon/facing, ``off-screen`` when the VLM did
+    not see them). Deterministic and order-stable: same dict -> same line.
+    """
+    parts: list[str] = []
+    zone = str(hint.get("environment_zone", "")).strip()
+    if zone:
+        parts.append(zone)
+    characters = hint.get("characters")
+    if isinstance(characters, list):
+        for character in characters:
+            if not isinstance(character, dict):
+                continue
+            name = str(character.get("name", "")).strip()
+            if not name:
+                continue
+            facts: list[str] = []
+            for key in ("location", "altitude", "form", "weapon", "facing"):
+                value = str(character.get(key, "")).strip()
+                if value and value not in ("unknown", ""):
+                    facts.append(f"{key}={value}")
+            if character.get("on_screen") is False:
+                facts.append("off-screen")
+            if facts:
+                parts.append(f"{name} ({', '.join(facts)})")
+    return "; ".join(parts)
+
+
 def segment_source_video(
     project_dir: Path,
     *,
@@ -877,6 +909,7 @@ def segment_source_video(
     describe_visuals: bool = True,
     no_unload: bool = False,
     vision_context: str = "",
+    forensic_vision: bool = False,
 ) -> list[dict[str, Any]]:
     """Cut ``00_source/source.mp4`` into per-scene v2v segments.
 
@@ -909,10 +942,20 @@ def segment_source_video(
     or an empty description) are omitted so the segments stay Bloque 7-shaped.
     ``no_unload`` skips the Strata VRAM unload during the vision handshake.
 
+    Bloque B forensic extraction (``forensic_vision=True``): each winning
+    segment gets THREE extra UNCROPPED frames at 15% / 50% / 85% of its own
+    duration; :func:`studio.vision.describe_segment_forensics` answers ALL
+    groups in ONE VLM load with a strict-JSON world contract, attached to
+    the segment as ``forensic_hint`` and folded into ``visual_hint`` (the
+    existing description is kept and the forensic facts appended). The pass
+    FAILS OPEN: disabled vision, a failed frame export or an unparseable
+    verdict leave the segment Bloque-7-shaped.
+
     Returns one dict per segment: ``index``, ``duration_sec``,
     ``source_clip_path``, ``source_frame_path``, ``transcript_hint`` and —
-    when vision ran and produced a description — ``visual_hint``; the paths
-    are project-relative, ready to stamp onto manifest scenes.
+    when vision ran and produced a description — ``visual_hint``; with
+    ``forensic_vision`` also ``forensic_hint``; the paths are
+    project-relative, ready to stamp onto manifest scenes.
     """
     from studio.config import get_settings
 
@@ -938,6 +981,7 @@ def segment_source_video(
     out_dir = project_dir / SOURCE_SUBDIR
     segments: list[dict[str, Any]] = []
     frame_timestamps: list[float] = []
+    segment_spans: list[tuple[float, float]] = []
     for index, (start, stop) in enumerate(bounds, start=1):
         length = stop - start
         seg_path = out_dir / f"seg_{index:02d}.mp4"
@@ -955,6 +999,7 @@ def segment_source_video(
         # _export_full_frames_for_vlm). Mocked frame exporters may return
         # None/ints, so the segment midpoint is the safe fallback.
         frame_timestamps.append(start + (winner_ratio or 0.5) * length)
+        segment_spans.append((start, length))
         hint = _transcribe_segment(source, start, length, model=model)
         segments.append(
             {
@@ -996,6 +1041,53 @@ def segment_source_video(
         for segment, hint in zip(segments, hints):
             if hint:
                 segment["visual_hint"] = hint
+    if forensic_vision and segments:
+        # Bloque B forensic world-state pass: three UNCROPPED frames per
+        # segment (15% / 50% / 85% of the segment's OWN duration, at source
+        # time), answered by ONE describe_segment_forensics VLM load. The
+        # strict-JSON verdict attaches as forensic_hint and enriches
+        # visual_hint; the whole pass FAILS OPEN (a failed export or an
+        # unparseable verdict leaves the segment Bloque-7-shaped).
+        from studio.vision import describe_segment_forensics
+
+        forensic_timestamps: list[float] = []
+        forensic_fallbacks: list[Path] = []
+        for segment, (start, length) in zip(segments, segment_spans):
+            cropped = out_dir / f"frame_{segment['index']:02d}.png"
+            for ratio in (0.15, 0.50, 0.85):
+                forensic_timestamps.append(start + ratio * length)
+                forensic_fallbacks.append(cropped)
+        try:
+            with tempfile.TemporaryDirectory(prefix="studio_forensic_") as temp_dir:
+                forensic_frames = _export_full_frames_for_vlm(
+                    source,
+                    forensic_timestamps,
+                    Path(temp_dir),
+                    fallback_paths=forensic_fallbacks,
+                )
+                groups = [
+                    forensic_frames[index * 3 : (index + 1) * 3]
+                    for index in range(len(segments))
+                ]
+                forensic_hints = describe_segment_forensics(
+                    groups,
+                    settings=settings,
+                    no_unload=no_unload,
+                )
+        except (RuntimeError, OSError):
+            forensic_hints = [{}] * len(segments)
+        for segment, hint in zip(segments, forensic_hints):
+            if not hint:
+                continue
+            segment["forensic_hint"] = hint
+            summary = _forensic_hint_summary(hint)
+            if summary:
+                base = str(segment.get("visual_hint", "")).strip()
+                segment["visual_hint"] = (
+                    f"{base} Forensic world state: {summary}"
+                    if base
+                    else f"Forensic world state: {summary}"
+                )
     return segments
 
 
@@ -1010,16 +1102,21 @@ _PLANNED_FRAME_OFFSETS_SEC = (-0.25, 0.0, 0.25)
 
 
 def _clamp_planned_window(
-    start: float, end: float, clip_duration: float
+    start: float,
+    end: float,
+    clip_duration: float,
+    max_seg_sec: float = _PLANNED_MAX_SEG_SEC,
 ) -> tuple[float, float]:
     """Clamp one planned window into ``[0, clip_duration]`` with a valid length.
 
     Guarantees ``0 <= start < end <= clip_duration`` and
-    ``end - start <= _PLANNED_MAX_SEG_SEC``; when the window is shorter than
+    ``end - start <= max_seg_sec``; when the window is shorter than
     :data:`_PLANNED_MIN_SEG_SEC` it grows toward whichever side has more
     room. Degenerate windows (a timestamp past the end of the downloaded
     section, e.g. yt-dlp section rounding) pin to the clip tail so every
-    planned scene still yields a cut.
+    planned scene still yields a cut. ``max_seg_sec`` defaults to the Wan
+    VACE 81-frame limit; the h3_native route passes ``H3_MAX_CLIP_SEC``
+    (15.0 s) so MiniMax H3 multi-shot blocks keep their full length.
     """
     start = min(max(start, 0.0), clip_duration)
     end = min(max(end, start), clip_duration)
@@ -1032,8 +1129,8 @@ def _clamp_planned_window(
             end += _PLANNED_MIN_SEG_SEC - length
         else:
             start = max(0.0, end - _PLANNED_MIN_SEG_SEC)
-    if end - start > _PLANNED_MAX_SEG_SEC:
-        end = start + _PLANNED_MAX_SEG_SEC
+    if end - start > max_seg_sec:
+        end = start + max_seg_sec
     return start, end
 
 
@@ -1134,6 +1231,7 @@ def extract_planned_segments(
     *,
     section_start_sec: float = 0.0,
     aspect_ratio: str = "9:16",
+    max_seg_sec: float = _PLANNED_MAX_SEG_SEC,
 ) -> list[dict[str, Any]]:
     """Cut ``00_source/source.mp4`` into the segments the Gemini director planned.
 
@@ -1142,13 +1240,16 @@ def extract_planned_segments(
     ``yt-dlp`` downloaded (starting at 0): timestamps are detected as
     absolute (``>= section_start_sec``) or clip-relative, converted, clamped
     into ``[0, real_duration]`` and validated into
-    ``[_PLANNED_MIN_SEG_SEC, _PLANNED_MAX_SEG_SEC]`` windows that never
-    overflow ``_PLANNED_MAX_TOTAL_SEC`` in total (the longest windows are
-    trimmed first). For each winner this exports the silent 16 fps
-    ``seg_XX.mp4`` center-cropped to ``aspect_ratio`` and the representative
-    ``frame_XX.png``: three candidates sampled ``±0.25 s`` around the
-    plan's ``best_frame_sec`` (the sharpest instant Gemini watched), scored
-    by sharpness and visibility, winner kept.
+    ``[_PLANNED_MIN_SEG_SEC, max_seg_sec]`` windows that never overflow
+    ``_PLANNED_MAX_TOTAL_SEC`` in total (the longest windows are trimmed
+    first). ``max_seg_sec`` defaults to the Wan VACE 5.0 s limit; the
+    h3_native route passes ``comfy.H3_MAX_CLIP_SEC`` (15.0 s) so every
+    MiniMax H3 multi-shot block keeps its full native length. For each
+    winner this exports the silent 16 fps ``seg_XX.mp4`` center-cropped to
+    ``aspect_ratio`` and the representative ``frame_XX.png``: three
+    candidates sampled ``±0.25 s`` around the plan's ``best_frame_sec``
+    (the sharpest instant Gemini watched), scored by sharpness and
+    visibility, winner kept.
 
     No whisper pass runs here: Gemini already heard the real audio track and
     wrote the narration, so ``transcript_hint`` stays empty. The segment
@@ -1177,6 +1278,7 @@ def extract_planned_segments(
             float(scene.start_sec) - offset,
             float(scene.end_sec) - offset,
             clip_duration,
+            max_seg_sec=max_seg_sec,
         )
         for scene in planned_scenes
     ]

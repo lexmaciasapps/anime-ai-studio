@@ -401,3 +401,23 @@ def test_tts_manifest_still_requires_four_scenes() -> None:
         ValidationError, match=r"dialogue_engine='tts' requires at least 4 scenes, got 3"
     ):
         ProjectManifest.model_validate(make_manifest(scenes=scenes))
+
+
+def test_scene_h3_model_defaults_to_auto_and_roundtrips() -> None:
+    """Old manifests (no h3_model key) load with 'auto'; an explicit preset
+    survives a JSON roundtrip; an unknown preset is rejected."""
+    manifest = ProjectManifest.model_validate(make_manifest())
+    assert manifest.scenes[0].h3_model == "auto"
+
+    data = make_manifest()
+    data["scenes"][0]["h3_model"] = "prism"
+    pinned = ProjectManifest.model_validate(data)
+    assert pinned.scenes[0].h3_model == "prism"
+    roundtripped = ProjectManifest.model_validate(
+        json.loads(pinned.model_dump_json())
+    )
+    assert roundtripped.scenes[0].h3_model == "prism"
+
+    data["scenes"][0]["h3_model"] = "flux"
+    with pytest.raises(ValidationError):
+        ProjectManifest.model_validate(data)

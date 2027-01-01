@@ -463,6 +463,36 @@ def test_h3_multishot_rules_carry_the_blockbuster_subsection() -> None:
     assert "chain_last_frame" in H3_MULTISHOT_RULES
 
 
+def test_h3_multishot_rules_carry_anti_2d_leak_and_optical_vfx() -> None:
+    """S4 (asta_yuno_vs_licht_canon): the h3_native prompt surface never
+    teaches 2D wording ("live-action anime sequence" pulled anime styling
+    into the footage), and it carries the optical VFX physics guidance and
+    the on-camera cast rule."""
+    from studio.prompts import H3_MULTISHOT_RULES
+
+    # (a) the 2D-leak phrase is gone; the photorealistic anchor replaced it.
+    assert "live-action anime sequence" not in H3_MULTISHOT_RULES
+    assert "photorealistic 35mm live-action" in H3_MULTISHOT_RULES
+    assert "dark-fantasy cinema" in H3_MULTISHOT_RULES
+    assert "real human actors" in H3_MULTISHOT_RULES
+    # (b) optical VFX physics: the real-optics layers H3 must render.
+    assert "OPTICAL VFX PHYSICS" in H3_MULTISHOT_RULES
+    for marker in (
+        "plasma core",
+        "ionized corona",
+        "anamorphic lens flare",
+        "heat-haze",
+        "Mach cones",
+        "specular bounce light",
+        "vaporizing",
+    ):
+        assert marker in H3_MULTISHOT_RULES
+    # (c) on-camera cast rule: character_refs only holds visible faces.
+    assert "ON-CAMERA CAST ONLY" in H3_MULTISHOT_RULES
+    assert "physically appear on camera in that scene" in H3_MULTISHOT_RULES
+    assert "ghost faces" in H3_MULTISHOT_RULES
+
+
 def test_blockbuster_rules_stay_out_of_the_base_director_prompt() -> None:
     """The subsection lives inside H3_MULTISHOT_RULES (appended ONLY in
     h3_native mode): the base DIRECTOR_SYSTEM_PROMPT constant never

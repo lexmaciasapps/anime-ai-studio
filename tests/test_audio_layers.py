@@ -555,3 +555,56 @@ def test_render_final_trailer_style_uses_quiet_music_volume(
         warnings.simplefilter("ignore")
         assemble.render_final(tmp_path)
     assert captured.get("music_volume") == assemble.TRAILER_MUSIC_VOLUME
+
+
+# ---------------------------------------------------------------------------
+# Bloque A: native audio de-harsh (high-frequency filtering before loudnorm)
+# ---------------------------------------------------------------------------
+
+
+def test_final_mix_loudnorm_helper_toggles_the_deharsh_chain() -> None:
+    # The helper is the single source of the final loudnorm stage: off keeps
+    # the historical chain untouched; on inserts the de-harsh filters BEFORE
+    # loudnorm so the -14 LUFS delivery target never changes.
+    assert (
+        assemble._final_mix_loudnorm("[ca]", native_audio_deharsh=False)
+        == "[ca]loudnorm=I=-14:TP=-1.5:LRA=11[mixout]"
+    )
+    assert (
+        assemble._final_mix_loudnorm("[ca]", native_audio_deharsh=True)
+        == f"[ca]{assemble.NATIVE_AUDIO_DEHARSH_FILTERS},"
+        "loudnorm=I=-14:TP=-1.5:LRA=11[mixout]"
+    )
+
+
+def test_native_audio_deharsh_flag_filters_the_final_mix_in_the_graph(
+    tmp_path: Path,
+) -> None:
+    # The flag rides _build_graph (every loudnorm site routes through the
+    # helper): the de-harsh chain lands before loudnorm on the final mix.
+    _, graph, _ = assemble._build_graph(
+        [_plan_item(tmp_path)],
+        total=5.0,
+        project_dir=tmp_path,
+        music=None,
+        settings=Settings(_env_file=None),
+        burn_subtitles=False,
+        no_music=True,
+        native_audio_deharsh=True,
+    )
+    assert (
+        f"[ca]{assemble.NATIVE_AUDIO_DEHARSH_FILTERS},"
+        "loudnorm=I=-14:TP=-1.5:LRA=11[mixout]" in graph
+    )
+    # Default OFF keeps the historical graph untouched (no extra filters).
+    _, plain_graph, _ = assemble._build_graph(
+        [_plan_item(tmp_path)],
+        total=5.0,
+        project_dir=tmp_path,
+        music=None,
+        settings=Settings(_env_file=None),
+        burn_subtitles=False,
+        no_music=True,
+    )
+    assert "highshelf=f=7500" not in plain_graph
+    assert "[ca]loudnorm=I=-14:TP=-1.5:LRA=11[mixout]" in plain_graph

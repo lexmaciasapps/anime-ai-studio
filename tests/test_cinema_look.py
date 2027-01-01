@@ -1302,6 +1302,7 @@ def test_mcp_assemble_episode_passes_cinematic_overrides(
             "letterbox": True,
             "tiktok_frame": None,
             "no_music": False,
+            "native_audio_deharsh": False,
         }
     ]
     assert calls[0]["settings"].assets_dir is not None

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -70,6 +70,135 @@ def slug_from_idea(idea: str, max_words: int = 5, fallback: str = "from_video") 
     if not slug:
         return fallback
     return "_".join(slug.split("_")[:max_words])
+
+
+class CharacterWorldState(BaseModel):
+    """One character's physical continuity contract inside a single scene.
+
+    Bloque B anti-hallucination: every field is a short factual token the
+    linter and the detailed clip auditor compare the prompts against. Nothing
+    here is generated into the render by itself — the contract only CONSTRAINS
+    what the prompts may say.
+    """
+
+    location: str = Field(
+        default="",
+        max_length=80,
+        description=(
+            "Where the character physically is in this scene (e.g. 'roof "
+            "ridge', 'street level', 'underwater'). Empty when unknown."
+        ),
+    )
+    altitude: Literal["grounded", "airborne", "submerged", "unknown"] = Field(
+        default="unknown",
+        description=(
+            "Vertical state: 'grounded' feet on a surface, 'airborne' flying/"
+            "jumping/falling, 'submerged' below water, 'unknown' undetermined "
+            "(the linter never flags an unknown altitude)."
+        ),
+    )
+    form: str = Field(
+        default="",
+        max_length=80,
+        description=(
+            "Body/form state (e.g. 'human', 'shadow specter', 'half-transformed'). "
+            "Empty when unknown."
+        ),
+    )
+    weapon: str = Field(
+        default="",
+        max_length=80,
+        description=(
+            "Weapon the character ACTUALLY holds (empty string = unarmed). The "
+            "equipment rule flags any positive weapon token in the prompts that "
+            "no armed character's contract accounts for."
+        ),
+    )
+    on_screen: bool = Field(
+        default=True,
+        description=(
+            "True when the character is physically visible in this scene. "
+            "False characters must never appear in character_refs or the "
+            "prompts (offscreen_character_in_refs rule)."
+        ),
+    )
+    facing: str = Field(
+        default="",
+        max_length=80,
+        description=(
+            "Direction the character faces (e.g. 'toward camera left'). "
+            "Advisory only; no linter rule flags it."
+        ),
+    )
+
+
+class WorldState(BaseModel):
+    """Per-scene world continuity contract (Bloque B).
+
+    The single source of truth for WHERE every character is, WHAT they hold
+    and WHO fights WHO in one scene. The linter cross-checks the scene's
+    prompts against it (four error rules), the forensic multi-frame VLM pass
+    feeds it from the real source pixels, and the detailed clip auditor judges
+    the rendered clip against it. ``None`` on a :class:`Scene` keeps the
+    historical behavior: old manifests load unchanged and every world-state
+    rule is a no-op.
+    """
+
+    environment_zone: str = Field(
+        default="",
+        max_length=120,
+        description=(
+            "The scene's environment zone in one short phrase (e.g. 'ruined "
+            "rooftop, night rain'). Empty when unknown."
+        ),
+    )
+    characters: dict[str, CharacterWorldState] = Field(
+        default_factory=dict,
+        description=(
+            "One entry per character present (or referenced) in the scene, "
+            "keyed by the SLUGIFIED character name (:func:`slugify_name`). "
+            "A before-validator slugifies non-slug keys defensively (empty "
+            "slugs are dropped) so the same character always maps to the "
+            "same key."
+        ),
+    )
+    allies: list[list[str]] = Field(
+        default_factory=list,
+        description=(
+            "Groups of character slugs fighting ON THE SAME SIDE (one list per "
+            "allied group). A slug appearing in BOTH allies and opponents is a "
+            "friendly_fire_contradiction linter error."
+        ),
+    )
+    opponents: list[list[str]] = Field(
+        default_factory=list,
+        description=(
+            "Groups of character slugs fighting AGAINST EACH OTHER (one list "
+            "per opposing group)."
+        ),
+    )
+    transition_delta: str = Field(
+        default="",
+        max_length=160,
+        description=(
+            "What CHANGED between the previous scene and this one (e.g. 'Gon's "
+            "coat torn, sword broken'). The ONLY permitted change between "
+            "consecutive scenes; empty keeps the world frozen."
+        ),
+    )
+
+    @field_validator("characters", mode="before")
+    @classmethod
+    def _slugify_character_keys(cls, value: Any) -> Any:
+        """Normalize the characters dict keys to slugs (defensive)."""
+        if not isinstance(value, dict):
+            return value
+        normalized: dict[str, Any] = {}
+        for key, item in value.items():
+            slug = slugify_name(str(key))
+            if slug:
+                normalized[slug] = item
+        return normalized
 
 
 class Scene(BaseModel):
@@ -321,6 +450,19 @@ class Scene(BaseModel):
             "historical prompts untouched."
         ),
     )
+    world_state: WorldState | None = Field(
+        default=None,
+        description=(
+            "Bloque B continuity contract: the exact physical world state of "
+            "this scene (environment zone, every character's "
+            "location/altitude/form/weapon/on_screen/facing, the allied and "
+            "opposing groups, and the transition from the previous scene). "
+            "The linter cross-checks the prompts against it and the detailed "
+            "clip auditor judges the render against it. None (default) keeps "
+            "the historical behavior: old manifests load unchanged and every "
+            "world-state rule is a no-op."
+        ),
+    )
     continue_from_scene: int | None = Field(
         default=None,
         ge=1,
@@ -387,15 +529,59 @@ class Scene(BaseModel):
             "scenes without an override are untouched."
         ),
     )
-    clip_route: Literal["auto", "ref2va", "fl2va"] = Field(
+    clip_route: Literal["auto", "ref2va", "staged_ref2va", "fl2va"] = Field(
         default="auto",
         description=(
             "Per-scene MiniMax H3 route override: 'auto' lets the backend "
             "resolve Ref2VA vs FL2VA automatically (historical routing); "
             "'ref2va' forces the direct portrait-animation route (>= 1 cast "
-            "portrait, no keyframe, the body-sheet bar is dropped); 'fl2va' "
-            "forces the keyframe route — the keyframe is ALWAYS rendered, "
-            "even on h3_native auto. Old manifests load unchanged ('auto')."
+            "portrait, no keyframe, the body-sheet bar is dropped); "
+            "'staged_ref2va' is the staged sibling of 'ref2va': the scene's "
+            "REVIEWED keyframe rides as <Picture 1> and anchors the "
+            "animation (composition/pose staging), every cast portrait "
+            "shifts one slot right (<Picture 2>+) — render images FIRST so "
+            "the keyframe exists (a missing keyframe degrades to plain "
+            "'ref2va' with a warning); 'fl2va' forces the keyframe route — "
+            "the keyframe is ALWAYS rendered, even on h3_native auto. Old "
+            "manifests load unchanged ('auto')."
+        ),
+    )
+    action_pace_ratio: float = Field(
+        default=1.0,
+        ge=0.55,
+        le=1.0,
+        description=(
+            "Kinetic pacing: compresses this scene's RENDERED clip duration "
+            "to duration_sec * action_pace_ratio so fast cuts land tighter "
+            "(0.55 = 55% of the planned length). Only dialogue-free scenes "
+            "are ever compressed (narration_text or an h3_script <d> tag "
+            "disables it — lip-sync and native audio must keep their full "
+            "length); the assembly follows the clip's real duration "
+            "automatically. 1.0 (default) keeps the historical duration. "
+            "Old manifests load unchanged."
+        ),
+    )
+    h3_model: Literal["auto", "workflow", "prism", "nvfp4", "singularity"] = Field(
+        default="auto",
+        description=(
+            "Per-scene MiniMax H3 Ref2VA checkpoint preset override: 'auto' "
+            "(default) inherits the run-wide --h3-model choice; 'workflow' "
+            "renders whatever workflows/minimax_h3_ref2va_api.json carries; "
+            "'prism'/'nvfp4'/'singularity' pin the validated checkpoint plus "
+            "its sampler/scheduler/steps (see comfy.REF2VA_MODELS). Old "
+            "manifests load unchanged ('auto')."
+        ),
+    )
+    use_env_plate: bool = Field(
+        default=True,
+        description=(
+            "Whether the MiniMax H3 Ref2VA route may upload the location's "
+            "empty environment plate (00_refs/env_<location_id>.png) as an "
+            "extra <Picture N> anchor. False keeps leaky 2D or static-VFX "
+            "plates OUT of the clip: no upload, no mechanical environment "
+            "<Subject N> anchor in the h3_script, and the picture-range "
+            "linter stops counting the slot. True (default) keeps the "
+            "historical behavior; old manifests load unchanged."
         ),
     )
     chain_last_frame: bool = Field(
