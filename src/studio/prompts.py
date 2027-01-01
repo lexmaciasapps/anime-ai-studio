@@ -441,6 +441,16 @@ H3_MULTISHOT_RULES = """\
   keyframe's subject or renumber for it. Use this route for composition-
   critical action beats you want to review as a keyframe BEFORE the clip
   render spends the GPU budget.
+- PURE-ACTION BLOCK PACING (dialogue-free): for action beats with NO `<d>`
+  tag and empty `narration_text`, write 2-3 CLEAR shots — one clean
+  cause-and-effect physical chain (wind-up -> strike -> impact) — instead of
+  cramming 4+ micro-shots into ~10 s, and set `action_pace_ratio: 0.7-0.8` on
+  the scene. The renderer then compresses the clip to
+  `duration_sec * action_pace_ratio` so the combat physics land faster and
+  tighter WITHOUT trimming the choreography. Compression is skipped
+  automatically for ANY spoken scene (a `<d>` tag or `narration_text` present)
+  — lip-sync and the native audio track would desync — so it never touches
+  dialogue blocks.
 - ON-CAMERA CAST ONLY: never list in `character_refs` a character who does
   not physically appear on camera in that scene. Every cast portrait is
   uploaded as <Picture N> and H3 stages that face somewhere in the block —
