@@ -1052,13 +1052,19 @@ def _print_reconcile_summary(report: dict) -> None:
     """adult_gon_vs_meruem v2 fix 4b: reconcile failures were invisible — an
     unparseable VLM answer passed silently as OK and the wrong sheet reached
     the portrait prompt. Print ONE line per reconciled character:
-    OK / corrected / parse_error (precedence) + observed traits when present.
+    parse_error / corrected / discrepancy (advisory) / OK (precedence)
+    + observed traits when present. "corrected" is printed ONLY for a real
+    rewrite (``profile_rewritten=true``): since the advisory default, a
+    reported discrepancy usually keeps the existing sheet, and the CLI must
+    never claim a correction that never happened (mahoraga_casting fix).
     """
     for slug, row in report.items():
         if row.get("parse_error") == "true":
             status = "[red]parse_error[/red]"
-        elif row.get("discrepancy") == "true":
+        elif row.get("discrepancy") == "true" and row.get("profile_rewritten") == "true":
             status = "[yellow]corrected[/yellow]"
+        elif row.get("discrepancy") == "true":
+            status = "[yellow]discrepancy (advisory, profile kept)[/yellow]"
         else:
             status = "[green]OK[/green]"
         line = f"Reconcile {slug}: {status}"
@@ -1182,6 +1188,28 @@ def cast(
             ),
         ),
     ] = False,
+    no_reconcile: Annotated[
+        bool,
+        typer.Option(
+            "--no-reconcile",
+            help=(
+                "Skip the VLM reconciliation of the casting sheets against "
+                "the official references on disk: the profiles are used "
+                "exactly as the Director wrote them."
+            ),
+        ),
+    ] = False,
+    rewrite_profiles: Annotated[
+        bool,
+        typer.Option(
+            "--rewrite-profiles",
+            help=(
+                "Overwrite a casting sheet when the references contradict "
+                "it (default: advisory — the discrepancy is reported but "
+                "the existing sheet is kept; only EMPTY sheets are filled)."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Stage A: turn anime references into live-action portraits (00_refs/<slug>_real.png)."""
     # Bonus --note validation runs BEFORE the manifest loads: a puntual
@@ -1219,14 +1247,18 @@ def cast(
     from studio.vision import reconcile_character_profiles
 
     # Re-casting ONE character only re-audits THAT character (the whole cast
-    # would cost one VLM load per reference for nothing).
-    reconcile_report = reconcile_character_profiles(
-        project_dir,
-        manifest,
-        settings=settings,
-        no_unload=no_unload,
-        characters=[character] if character else None,
-    )
+    # would cost one VLM load per reference for nothing). --no-reconcile
+    # skips the audit entirely: the sheets are used exactly as written.
+    reconcile_report: dict = {}
+    if not no_reconcile:
+        reconcile_report = reconcile_character_profiles(
+            project_dir,
+            manifest,
+            settings=settings,
+            no_unload=no_unload,
+            rewrite_profiles=rewrite_profiles,
+            characters=[character] if character else None,
+        )
     # adult_gon_vs_meruem v2 fix 4b: one visible line per character — an
     # unparseable reconcile verdict must never pass silently as OK.
     _print_reconcile_summary(reconcile_report)
@@ -1505,6 +1537,28 @@ def render(
             ),
         ),
     ] = False,
+    no_reconcile: Annotated[
+        bool,
+        typer.Option(
+            "--no-reconcile",
+            help=(
+                "Skip the VLM reconciliation of the casting sheets against "
+                "the official references on disk: the profiles are used "
+                "exactly as the Director wrote them."
+            ),
+        ),
+    ] = False,
+    rewrite_profiles: Annotated[
+        bool,
+        typer.Option(
+            "--rewrite-profiles",
+            help=(
+                "Overwrite a casting sheet when the references contradict "
+                "it (default: advisory — the discrepancy is reported but "
+                "the existing sheet is kept; only EMPTY sheets are filled)."
+            ),
+        ),
+    ] = False,
     depth_mode: Annotated[
         Literal["lite", "full"],
         typer.Option(
@@ -1610,9 +1664,14 @@ def render(
                 # one VLM load for every reference of every character.
                 from studio.vision import reconcile_character_profiles
 
-                reconcile_report = reconcile_character_profiles(
-                    project_dir, manifest, settings=settings, no_unload=no_unload
-                )
+                # --no-reconcile skips the audit entirely: the sheets are
+                # used exactly as the Director wrote them.
+                reconcile_report: dict = {}
+                if not no_reconcile:
+                    reconcile_report = reconcile_character_profiles(
+                        project_dir, manifest, settings=settings,
+                        no_unload=no_unload, rewrite_profiles=rewrite_profiles,
+                    )
                 # adult_gon_vs_meruem v2 fix 4b: one visible line per
                 # character (OK / corrected / parse_error + observed traits).
                 _print_reconcile_summary(reconcile_report)

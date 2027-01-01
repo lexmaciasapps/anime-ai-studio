@@ -1634,6 +1634,26 @@ def _portrait_is_current(refs_dir: Path, slug: str, refs: list[Path]) -> bool:
     return all(ref.stat().st_mtime <= portrait_mtime for ref in refs)
 
 
+# Creature-profile guard (mahoraga_casting fix): the 8B VLM compares casting
+# sheets against HUMAN expectations — a shikigami/titan/kaiju reference with
+# no human face reads as "not the same character", and its
+# ``corrected_profile`` invents a human head on non-human anatomy. When the
+# Director's sheet itself declares a non-human creature, the VLM's identity
+# and discrepancy verdicts are untrusted: the refs are NEVER rejected on
+# ``same_character=False`` and the profile is NEVER rewritten (even with
+# ``rewrite_profiles=True``). Deliberately narrower than
+# :func:`studio.comfy._is_creature_profile`: this guard only protects the
+# reconcile mutations, not the casting-prompt route.
+_CREATURE_PROFILE_RE = re.compile(
+    r"\b(non-human|non_human|monster|shikigami|titan|kaiju)\b", re.IGNORECASE
+)
+
+
+def _profile_declares_creature(profile: str) -> bool:
+    """True when the Director's sheet declares a non-human creature."""
+    return bool(_CREATURE_PROFILE_RE.search(profile or ""))
+
+
 def reconcile_character_profiles(
     project_dir: Path,
     manifest: ProjectManifest,
@@ -1644,6 +1664,7 @@ def reconcile_character_profiles(
     force: bool = False,
     no_unload: bool = False,
     characters: Sequence[str] | None = None,
+    rewrite_profiles: bool = False,
 ) -> dict[str, dict[str, str]]:
     """Validate every profile sheet against the official references on disk.
 
@@ -1654,10 +1675,24 @@ def reconcile_character_profiles(
     One VLM load (single VRAM handshake, same discipline as
     :func:`audit_keyframes`; ``no_unload=True`` skips the Strata unload
     step) describes every reference of every character that HAS refs on
-    disk and compares it with the sheet: a discrepancy
-    with a non-empty ``corrected_profile`` rewrites
-    ``manifest.character_profiles[slug]`` in place and persists the
-    manifest exactly once.
+    disk and compares it with the sheet. The audit is ADVISORY by
+    default: a discrepancy is REPORTED but never overwrites a non-empty
+    sheet — only an EMPTY ``character_profiles`` entry is filled
+    (``rewrite_profiles=True`` restores the legacy behavior: every
+    discrepancy rewrites ``manifest.character_profiles[slug]`` in place;
+    either way the manifest is persisted exactly once when something
+    changed, and every report row carries ``profile_rewritten`` so the
+    CLI can tell a real rewrite from an advisory finding).
+
+    A sheet that declares a NON-HUMAN creature (``non-human``,
+    ``non_human``, ``monster``, ``shikigami``, ``titan``, ``kaiju``) is
+    never rejected and never rewritten: the 8B VLM compares references
+    against human expectations and reads a faceless shikigami as "not the
+    same character", then invents a human face in ``corrected_profile``
+    (the mahoraga_casting defect). For creature sheets the identity
+    verdict ``same_character=False`` is ignored (references are kept, no
+    web re-fetch) and the ``corrected_profile`` is never applied — even
+    with ``rewrite_profiles=True``.
 
     ``characters`` (display names or slugs, slug-normalized) narrows the
     audit to exactly those characters — ``studio cast --character X`` and
@@ -1680,8 +1715,9 @@ def reconcile_character_profiles(
     ``force=True`` (nothing changed since the last cast — the clips-stage
     re-audit wasted a VLM load). Returns ``{slug: {"original_profile",
     "corrected_profile", "discrepancy", "observed_traits",
-    "rejected_wrong_ref"}}`` for the audited characters; a no-op ``{}``
-    when vision is disabled or no character has references.
+    "rejected_wrong_ref", "parse_error", "profile_rewritten"}}`` for the
+    audited characters; a no-op ``{}`` when vision is disabled or no
+    character has references.
     """
     from studio import refs as refs_module  # lazy: heavy module
     from studio.comfy import persist_manifest  # lazy: heavy module
@@ -1728,6 +1764,10 @@ def reconcile_character_profiles(
     changed = False
     try:
         for slug, name, profile, refs in targets:
+            # Creature guard (mahoraga_casting fix): a sheet declaring a
+            # non-human creature is never identity-rejected and never
+            # rewritten — see the docstring.
+            creature = _profile_declares_creature(profile)
             # Cross-anime: a character listed in manifest.character_series is
             # judged against ITS OWN canon, not the episode-global series
             # (Gojo vs Saitama must never compare Saitama against JJK media).
@@ -1762,7 +1802,11 @@ def reconcile_character_profiles(
                     # so the CLI can surface it instead of passing as OK.
                     parse_failed = True
                     continue  # fail-open: an unparseable answer never rewrites
-                if verdict.get("same_character", True) is False:
+                # Creature guard: a creature-declaring sheet is NEVER
+                # identity-rejected — the VLM reads the missing human face
+                # as "not the same character" (mahoraga_casting). The ref
+                # stays and the verdict falls through to trait collection.
+                if verdict.get("same_character", True) is False and not creature:
                     rejected = True
                     # Wrong character on disk (Wiki logo/cosplay/same-series
                     # stranger): drop every ref of the slug and re-fetch
@@ -1812,6 +1856,17 @@ def reconcile_character_profiles(
                 if verdict.get("discrepancy") and candidate:
                     discrepancy = True
                     corrected = candidate
+            # Advisory by default (mahoraga_casting fix): a discrepancy is
+            # REPORTED but never overwrites a non-empty sheet — only an
+            # EMPTY profile is filled. rewrite_profiles=True restores the
+            # legacy overwrite. A creature-declaring sheet is NEVER
+            # rewritten (the VLM's corrected_profile invents a human face
+            # on non-human anatomy), even with rewrite_profiles=True.
+            will_rewrite = bool(
+                discrepancy
+                and not creature
+                and (rewrite_profiles or not profile.strip())
+            )
             report[slug] = {
                 "original_profile": profile,
                 "corrected_profile": corrected or profile,
@@ -1821,8 +1876,12 @@ def reconcile_character_profiles(
                 # adult_gon_vs_meruem v2 fix 4a: an unparseable VLM answer is
                 # no longer silent — the CLI prints parse_error per character.
                 "parse_error": "true" if parse_failed else "false",
+                # Whether the sheet was ACTUALLY rewritten: the CLI prints
+                # "corrected" only for a real rewrite, so an advisory
+                # discrepancy never masquerades as a correction.
+                "profile_rewritten": "true" if will_rewrite else "false",
             }
-            if discrepancy:
+            if will_rewrite:
                 manifest.character_profiles[slug] = corrected
                 changed = True
         if changed:

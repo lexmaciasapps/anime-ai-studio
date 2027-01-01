@@ -373,3 +373,112 @@ def test_reconcile_prompt_penalizes_tiny_distant_faces() -> None:
     assert "tiny" in prompt
     assert "long shot" in prompt
     assert "blurry" in prompt
+
+
+# ---------------------------------------------------------------------------
+# 6. mahoraga_casting fix: the non-human creature casting route
+# ---------------------------------------------------------------------------
+
+
+def test_is_creature_profile_marks_only_non_human_sheets() -> None:
+    """mahoraga_casting fix: the casting route swaps its prompt BASE for
+    the non-human anatomy route when the Director's sheet declares a
+    creature. Token set (word-boundary, case-insensitive):
+    non-human/non_human/monster/shikigami/creature/kaiju/titan/eyeless —
+    deliberately wider than vision._CREATURE_PROFILE_RE (which only guards
+    the reconcile mutations)."""
+    for sheet in (
+        "faceless shikigami, white wheel-shaped halo",
+        "NON-HUMAN colossus, 60 m tall",
+        "non_human titan",
+        "monster, six arms, dark fur",
+        "ancient kaiju silhouette",
+        "eyeless specter of the pit",
+        "dark creature of the void",
+        "Shikigami of the abyss",
+    ):
+        assert comfy._is_creature_profile(sheet), sheet
+    for sheet in (
+        "pale slim man, black undercut",
+        # No word boundary after "titan" inside "titanium".
+        "titanium frame glasses",
+        "",
+    ):
+        assert not comfy._is_creature_profile(sheet), sheet
+
+
+def test_casting_prompt_creature_flag_swaps_the_base_prompt() -> None:
+    """creature=True swaps CASTING_PROMPT for CREATURE_CASTING_PROMPT (the
+    full-silhouette non-human anatomy route — the human head-and-shoulders
+    framing drew a young man's face on Mahoraga's shikigami body). The
+    profile sheet still NEVER re-enters as a fidelity anchor: the flag is
+    what carries the creature intent."""
+    ref = Path(f"{SLUG}.jpg")
+    # Single plain photo -> the plain universal prompt, VERBATIM.
+    assert comfy._casting_prompt([ref]) == comfy.CASTING_PROMPT
+    # ...and with creature=True the creature base takes its place.
+    assert (
+        comfy._casting_prompt([ref], creature=True)
+        == comfy.CREATURE_CASTING_PROMPT
+    )
+    # The creature base composes with the fidelity anchor like any base
+    # (a non-empty profile still anchors — the flag never re-enables it by
+    # itself, and the anchor never overrides the non-human contract).
+    prompt = comfy._casting_prompt([ref], "some sheet", creature=True)
+    assert prompt.startswith(comfy.CREATURE_CASTING_PROMPT)
+    assert "Character fidelity anchor" in prompt
+
+
+def test_cast_characters_z_image_creature_route_uses_the_creature_template(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """mahoraga_casting fix: the Z-Image-Turbo text-only route (no anime
+    reference on disk) selects PROFILE_CREATURE_CASTING_PROMPT for a
+    creature sheet — the human head-and-shoulders framing would draw a
+    human face on the creature — while a human sheet keeps the classic
+    PROFILE_CASTING_PROMPT. The sheet rides verbatim inside the template."""
+    (tmp_path / "00_refs").mkdir(parents=True)  # empty: no refs on disk
+    prompts: list[str] = []
+
+    def fake_patch(workflow: dict, *, prompt: str, **kwargs: Any) -> dict:
+        prompts.append(prompt)
+        return workflow
+
+    monkeypatch.setattr(comfy, "load_workflow", lambda wf_name: {})
+    monkeypatch.setattr(comfy, "patch_z_image_workflow", fake_patch)
+    monkeypatch.setattr(comfy, "queue_prompt", lambda c, b, w, cid: "pid-1")
+    monkeypatch.setattr(
+        comfy, "wait_for_completion", lambda c, b, pid, client_id=None: {"outputs": {}}
+    )
+    monkeypatch.setattr(
+        comfy, "extract_output_items", lambda entry: [{"filename": "result.png"}]
+    )
+
+    def fake_download(client, base_url, item, dest: Path) -> Path:
+        dest.write_bytes(b"portrait")
+        return dest
+
+    monkeypatch.setattr(comfy, "download_view", fake_download)
+
+    creature_sheet = (
+        "faceless shikigami, white wheel-shaped halo, six arms, "
+        "no human facial features"
+    )
+    human_sheet = "pale slim man, black undercut"
+    results = comfy.cast_characters(
+        tmp_path,
+        ["Mahoraga", "Levi Ackerman"],
+        settings=_settings(),
+        client=_client(),
+        character_profiles={"mahoraga": creature_sheet, "levi_ackerman": human_sheet},
+    )
+
+    assert [r.status for r in results] == ["cast", "cast"]
+    assert len(prompts) == 2
+    # Creature sheet -> the non-human anatomy template, sheet verbatim.
+    assert prompts[0] == comfy.PROFILE_CREATURE_CASTING_PROMPT.format(
+        profile=creature_sheet
+    )
+    assert "NON-HUMAN creature" in prompts[0]
+    # Human sheet -> the classic head-and-shoulders template, untouched.
+    assert prompts[1] == comfy.PROFILE_CASTING_PROMPT.format(profile=human_sheet)

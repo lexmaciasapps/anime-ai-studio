@@ -432,7 +432,10 @@ def test_reconcile_rewrites_profile_on_discrepancy_and_persists(
 ) -> None:
     """A reference that contradicts the profile sheet (the wiki-memory
     "gorilla" sheet) rewrites the profile in place, persists the manifest
-    exactly once, and shows the VLM the WRONG sheet it had to correct."""
+    exactly once, and shows the VLM the WRONG sheet it had to correct.
+    mahoraga_casting fix: this legacy overwrite now needs the EXPLICIT
+    ``rewrite_profiles=True`` — the advisory default keeps a non-empty
+    sheet (pinned by test_reconcile_advisory_default...)."""
     project = _write_project(
         tmp_path,
         _manifest_dict(
@@ -470,7 +473,8 @@ def test_reconcile_rewrites_profile_on_discrepancy_and_persists(
         lambda project_dir, manifest: persisted.append(project_dir),
     )
     report = vision.reconcile_character_profiles(
-        project, manifest, settings=make_settings(vision_device="cpu")
+        project, manifest, settings=make_settings(vision_device="cpu"),
+        rewrite_profiles=True,
     )
     assert manifest.character_profiles["levi_ackerman"] == (
         "pale slim man, black undercut, red eyes, Survey Corps jacket"
@@ -866,6 +870,9 @@ def test_reconcile_rejects_wrong_reference_and_refetches_candidates(
         # *_real.png is already current; the identity-rejection path is
         # pinned here through the explicit re-audit entry point.
         force=True,
+        # mahoraga_casting fix: the winning candidate carries a profile
+        # correction — the legacy overwrite needs the explicit flag.
+        rewrite_profiles=True,
     )
     # wrong sheet deleted; the cast portrait is never touched
     assert not (refs_dir / "levi_ackerman_settei.jpg").exists()
@@ -944,6 +951,152 @@ def test_reconcile_rejected_ref_leaves_no_reference_when_candidates_fail(
     assert report["levi_ackerman"]["rejected_wrong_ref"] == "true"
     assert report["levi_ackerman"]["discrepancy"] == "false"
     assert report["levi_ackerman"]["corrected_profile"] == "pale slim man"
+
+
+def test_reconcile_advisory_default_reports_discrepancy_but_keeps_the_sheet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """mahoraga_casting fix: the audit is ADVISORY by default. A reference
+    that contradicts a NON-EMPTY sheet is reported (discrepancy=true,
+    profile_rewritten=false) but the sheet is KEPT — the 8B VLM's
+    corrected_profile invents a human head on non-human anatomy. Only an
+    EMPTY sheet is filled (the manifest is persisted once for that fill)."""
+    project = _write_project(
+        tmp_path,
+        _manifest_dict(
+            characters=["Levi Ackerman", "Zeke Yeager"],
+            # levi keeps his sheet; zeke has NO sheet (empty profile).
+            character_profiles={"levi_ackerman": "pale slim man, black undercut"},
+        ),
+    )
+    (project / "00_refs" / "levi_ackerman_settei.jpg").write_bytes(_PNG)
+    (project / "00_refs" / "zeke_yeager_settei.jpg").write_bytes(_PNG)
+    manifest = _load_manifest(project)
+    responses = [
+        _vlm_json(
+            discrepancy=True,
+            traits="tall blond soldier",
+            corrected="tall blond soldier, yellow jacket",
+        ),
+        _vlm_json(
+            discrepancy=True,
+            traits="blond athlete",
+            corrected="blond athlete, sports uniform",
+        ),
+    ]
+    audited: list[Path] = []
+
+    def fake_generate(
+        model: Any, processor: Any, paths: Any, prompt: str, *, max_new_tokens: int = 256
+    ) -> str:
+        audited.append(Path(paths[0]))
+        return responses[len(audited) - 1]
+
+    monkeypatch.setattr(
+        vision, "_load_vlm", lambda model, device: (object(), object())
+    )
+    monkeypatch.setattr(vision, "_generate_for_images", fake_generate)
+    persisted: list[Path] = []
+    monkeypatch.setattr(
+        comfy,
+        "persist_manifest",
+        lambda project_dir, manifest: persisted.append(project_dir),
+    )
+    report = vision.reconcile_character_profiles(
+        project, manifest, settings=make_settings(vision_device="cpu")
+    )
+    # The non-empty sheet SURVIVES the contradiction (advisory only)...
+    assert manifest.character_profiles["levi_ackerman"] == (
+        "pale slim man, black undercut"
+    )
+    # ...while the EMPTY sheet is filled, and the fill persists exactly once.
+    assert manifest.character_profiles["zeke_yeager"] == "blond athlete, sports uniform"
+    assert persisted == [project]
+    levi = report["levi_ackerman"]
+    assert levi["discrepancy"] == "true"
+    assert levi["profile_rewritten"] == "false"
+    # The VLM's correction is still REPORTED (the operator decides).
+    assert levi["corrected_profile"] == "tall blond soldier, yellow jacket"
+    assert report["zeke_yeager"]["profile_rewritten"] == "true"
+
+
+def test_reconcile_creature_sheet_is_never_rejected_nor_rewritten(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """mahoraga_casting fix: the 8B VLM compares sheets against HUMAN
+    expectations — a faceless shikigami reference reads as "not the same
+    character" and its corrected_profile invents a human face. A sheet
+    declaring a non-human creature (non-human/non_human/monster/shikigami/
+    titan/kaiju) is NEVER identity-rejected (the ref stays, no web
+    re-fetch) and NEVER rewritten — even with rewrite_profiles=True."""
+    project = _write_project(
+        tmp_path,
+        _manifest_dict(
+            characters=["Mahoraga"],
+            character_profiles={
+                "mahoraga": "faceless shikigami, white wheel-shaped halo, "
+                "six arms, no human facial features"
+            },
+        ),
+    )
+    (project / "00_refs" / "mahoraga_settei.jpg").write_bytes(_PNG)
+    manifest = _load_manifest(project)
+    # The VLM misreads the creature: wrong identity + a human-face "fix".
+    responses = [
+        json.dumps(
+            {
+                "same_character": False,
+                "apparent_gender": "male",
+                "visual_traits": "dark figure, no visible human face",
+                "discrepancy": True,
+                "corrected_profile": "young man, black hair, human face",
+            }
+        ),
+    ]
+
+    def fake_generate(
+        model: Any, processor: Any, paths: Any, prompt: str, *, max_new_tokens: int = 256
+    ) -> str:
+        return responses[0]
+
+    monkeypatch.setattr(
+        vision, "_load_vlm", lambda model, device: (object(), object())
+    )
+    monkeypatch.setattr(vision, "_generate_for_images", fake_generate)
+    monkeypatch.setattr(
+        refs,
+        "search_web_ref_candidates",
+        lambda name, **kw: pytest.fail(
+            "a creature ref must never be identity-rejected / re-fetched"
+        ),
+    )
+    persisted: list[Path] = []
+    monkeypatch.setattr(
+        comfy,
+        "persist_manifest",
+        lambda project_dir, manifest: persisted.append(project_dir),
+    )
+    report = vision.reconcile_character_profiles(
+        project,
+        manifest,
+        settings=make_settings(vision_device="cpu"),
+        # Even the legacy overwrite mode cannot touch a creature sheet.
+        rewrite_profiles=True,
+    )
+    # The settei ref SURVIVES the same_character=False verdict...
+    assert (project / "00_refs" / "mahoraga_settei.jpg").exists()
+    # ...the human-face "correction" is NEVER applied...
+    assert manifest.character_profiles["mahoraga"] == (
+        "faceless shikigami, white wheel-shaped halo, six arms, "
+        "no human facial features"
+    )
+    assert persisted == []
+    entry = report["mahoraga"]
+    assert entry["rejected_wrong_ref"] == "false"
+    assert entry["discrepancy"] == "true"
+    assert entry["profile_rewritten"] == "false"
+    # The VLM's (untrusted) observation is still reported for the operator.
+    assert entry["observed_traits"] == "dark figure, no visible human face"
 
 
 # ---------------------------------------------------------------------------
@@ -1209,11 +1362,14 @@ def test_cast_cli_prints_per_character_reconcile_summary(
     """adult_gon_vs_meruem v2 fix 4b: reconcile failures were invisible — an
     unparseable VLM answer passed as OK and the wrong sheet reached the
     portrait prompt. `studio cast` now prints ONE line per reconciled
-    character (OK / corrected / parse_error + observed traits)."""
+    character (OK / corrected / discrepancy (advisory) / parse_error +
+    observed traits). mahoraga_casting fix: "corrected" is printed ONLY for
+    a sheet that was ACTUALLY rewritten (profile_rewritten=true) — an
+    advisory discrepancy keeps the existing sheet and says so."""
     project_dir = _write_project(
         tmp_path,
         _manifest_dict(
-            characters=["Levi Ackerman", "Meruem", "Pitou"],
+            characters=["Levi Ackerman", "Meruem", "Pitou", "Mahoraga"],
         ),
         name="cli_reconcile_summary",
     )
@@ -1225,6 +1381,7 @@ def test_cast_cli_prints_per_character_reconcile_summary(
             "observed_traits": "pale slim man, black undercut",
             "rejected_wrong_ref": "false",
             "parse_error": "false",
+            "profile_rewritten": "false",
         },
         "meruem": {
             "original_profile": "ant-like humanoid",
@@ -1233,6 +1390,8 @@ def test_cast_cli_prints_per_character_reconcile_summary(
             "observed_traits": "golden skin, black carapace crown",
             "rejected_wrong_ref": "false",
             "parse_error": "false",
+            # A REAL rewrite (rewrite_profiles=True) -> "corrected".
+            "profile_rewritten": "true",
         },
         "pitou": {
             "original_profile": "petit cougar ant",
@@ -1241,6 +1400,17 @@ def test_cast_cli_prints_per_character_reconcile_summary(
             "observed_traits": "",
             "rejected_wrong_ref": "false",
             "parse_error": "true",
+            "profile_rewritten": "false",
+        },
+        "mahoraga": {
+            "original_profile": "faceless shikigami",
+            "corrected_profile": "young man, black hair",
+            "discrepancy": "true",
+            "observed_traits": "dark figure, no visible human face",
+            "rejected_wrong_ref": "false",
+            "parse_error": "false",
+            # Advisory default: reported but the sheet is KEPT.
+            "profile_rewritten": "false",
         },
     }
     calls: list[tuple] = []
@@ -1259,12 +1429,54 @@ def test_cast_cli_prints_per_character_reconcile_summary(
     monkeypatch.setattr(
         comfy, "cast_characters", lambda *a, **kw: calls.append(("cast",)) or []
     )
+    # Keep Rich from wrapping the (long) advisory status across lines.
+    monkeypatch.setenv("COLUMNS", "300")
     result = CliRunner().invoke(cli.app, ["cast", str(project_dir), "--no-unload"])
     assert result.exit_code == 0, result.output
     assert "Reconcile levi_ackerman: OK" in result.output
     assert "traits: pale slim man, black undercut" in result.output
     assert "Reconcile meruem: corrected" in result.output
     assert "Reconcile pitou: parse_error" in result.output
+    assert (
+        "Reconcile mahoraga: discrepancy (advisory, profile kept)" in result.output
+    )
+
+
+def test_cast_cli_no_reconcile_flag_skips_the_vlm_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """mahoraga_casting fix: ``studio cast --no-reconcile`` skips the VLM
+    audit entirely — the Director's sheets are used exactly as written (no
+    reconcile call at all) and the cast still runs."""
+    project_dir = _write_project(
+        tmp_path,
+        _manifest_dict(
+            characters=["Levi Ackerman"],
+            character_profiles={"levi_ackerman": "pale slim man"},
+        ),
+        name="cli_no_reconcile",
+    )
+    calls: list[tuple] = []
+
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("reconcile must be skipped with --no-reconcile")
+
+    monkeypatch.setattr(cli, "get_settings", lambda: make_settings())
+    monkeypatch.setattr(cli, "_comfy_preflight", lambda settings: None)
+    monkeypatch.setattr(cli.vram, "unload_strata", lambda **kw: None)
+    monkeypatch.setattr(cli.vram, "free_comfyui", lambda **kw: None)
+    monkeypatch.setattr(
+        comfy, "default_client", lambda: SimpleNamespace(close=lambda: None)
+    )
+    monkeypatch.setattr(vision, "reconcile_character_profiles", _boom)
+    monkeypatch.setattr(
+        comfy, "cast_characters", lambda *a, **kw: calls.append(("cast",)) or []
+    )
+    result = CliRunner().invoke(
+        cli.app, ["cast", str(project_dir), "--no-unload", "--no-reconcile"]
+    )
+    assert result.exit_code == 0, result.output
+    assert calls == [("cast",)]
 
 
 def test_cast_cli_note_without_character_exits(
@@ -1420,6 +1632,64 @@ def test_mcp_cast_episode_ensures_refs_reconciles_then_casts(
     summary = mcp_server.cast_episode("ep1", no_unload=True)
     assert calls == ["ensure", "reconcile", "cast"]
     assert summary["project_id"] == "ep1"
+
+
+def test_mcp_cast_episode_no_reconcile_skips_the_vlm_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """mahoraga_casting fix: ``cast_episode(no_reconcile=True)`` skips the
+    VLM audit entirely (sheets used exactly as written); the flags also
+    ride through to reconcile_character_profiles verbatim."""
+    projects = tmp_path / "projects"
+    project = projects / "ep1"
+    project.mkdir(parents=True)
+    (project / "manifest.json").write_text(
+        json.dumps(
+            _manifest_dict(
+                project_id="ep1",
+                characters=["Levi Ackerman"],
+                character_profiles={"levi_ackerman": "pale slim man"},
+            )
+        ),
+        encoding="utf-8",
+    )
+    calls: list[str] = []
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(
+        mcp_server, "get_settings", lambda: make_settings(projects_dir=projects)
+    )
+    monkeypatch.setattr(vram, "check_comfyui_health", lambda **kw: None)
+    monkeypatch.setattr(vram, "unload_strata", lambda **kw: None)
+    monkeypatch.setattr(vram, "free_comfyui", lambda **kw: None)
+    monkeypatch.setattr(
+        comfy, "default_client", lambda: SimpleNamespace(close=lambda: None)
+    )
+    monkeypatch.setattr(
+        mcp_server,
+        "ensure_character_refs",
+        lambda chars, *a, **kw: calls.append("ensure") or [],
+    )
+
+    def fake_reconcile(project_dir, manifest, **kw):
+        calls.append("reconcile")
+        captured.update(kw)
+        return {}
+
+    monkeypatch.setattr(vision, "reconcile_character_profiles", fake_reconcile)
+    monkeypatch.setattr(
+        comfy, "cast_characters", lambda *a, **kw: calls.append("cast") or []
+    )
+    # no_reconcile=True: the audit never runs...
+    summary = mcp_server.cast_episode(
+        "ep1", no_unload=True, no_reconcile=True
+    )
+    assert calls == ["ensure", "cast"]
+    assert summary["project_id"] == "ep1"
+    # ...and without it, rewrite_profiles rides through verbatim.
+    calls.clear()
+    mcp_server.cast_episode("ep1", no_unload=True, rewrite_profiles=True)
+    assert calls == ["ensure", "reconcile", "cast"]
+    assert captured["rewrite_profiles"] is True
 
 
 # ---------------------------------------------------------------------------

@@ -785,6 +785,8 @@ def render_episode(
     sigma_shift_audio: float | None = None,
     upscale: bool | None = None,
     supervise: bool = False,
+    no_reconcile: bool = False,
+    rewrite_profiles: bool = False,
 ) -> dict:
     """Render keyframes and clips through ComfyUI (stage: all|images|clips).
 
@@ -839,7 +841,11 @@ def render_episode(
     into 00_refs/ before the images stage (the series — or the title — as
     search context; existing references are never overwritten); set it False
     to cast from whatever 00_refs/ already holds. Either way the Director's
-    casting sheets are reconciled against the references on disk before casting.
+    casting sheets are reconciled against the references on disk before
+    casting — unless ``no_reconcile`` (default False) skips the audit
+    entirely. Reconcile is advisory by default: a contradicting sheet is
+    reported but kept (only EMPTY sheets are filled); ``rewrite_profiles``
+    (default False) restores the legacy overwrite behavior.
     ``depth_mode`` selects the FASE B depth-ControlNet model patch for
     character-less pre-vis keyframes: "lite" (default, 8-step distilled
     sheet) or "full" (full-quality variant); anything else raises ValueError.
@@ -912,13 +918,18 @@ def render_episode(
             # prompt when the reference image says otherwise. Fail-open.
             from studio.vision import reconcile_character_profiles
 
-            reconcile_report = reconcile_character_profiles(
-                project_dir, manifest, settings=settings, no_unload=no_unload
-            )
+            reconcile_report: dict = {}
+            if not no_reconcile:
+                reconcile_report = reconcile_character_profiles(
+                    project_dir, manifest, settings=settings,
+                    no_unload=no_unload, rewrite_profiles=rewrite_profiles,
+                )
+            # "corrected" ONLY for sheets ACTUALLY rewritten (advisory
+            # discrepancies keep the existing sheet — mahoraga_casting fix).
             corrected = [
                 {"label": slug, "status": "corrected"}
                 for slug, row in reconcile_report.items()
-                if row["discrepancy"] == "true"
+                if row.get("profile_rewritten") == "true"
             ]
             if corrected:
                 summary["reconciled_profiles"] = corrected
@@ -1322,6 +1333,8 @@ def cast_episode(
     no_unload: bool = False,
     note: str | None = None,
     body_sheets: bool = False,
+    no_reconcile: bool = False,
+    rewrite_profiles: bool = False,
 ) -> dict:
     """Turn the project's 00_refs/ references into live-action portraits.
 
@@ -1341,7 +1354,11 @@ def cast_episode(
     casting note appended LAST to that character's casting prompt (strongest
     recency over the fidelity anchors) and requires ``character``;
     ``body_sheets`` also derives full-body turnaround sheets per character
-    state. Requires ComfyUI to be running; frees Strata from VRAM first
+    state. ``no_reconcile`` (default False) skips the VLM reconciliation of
+    the casting sheets; reconcile is advisory by default (a contradicting
+    sheet is reported but kept, only EMPTY sheets are filled) and
+    ``rewrite_profiles`` (default False) restores the legacy overwrite
+    behavior. Requires ComfyUI to be running; frees Strata from VRAM first
     unless ``no_unload`` is set and frees ComfyUI afterwards.
     """
     # A puntual casting note only makes sense narrowed to one character
@@ -1384,13 +1401,16 @@ def cast_episode(
 
         # Re-casting ONE character only re-audits THAT character (the whole
         # cast would cost one VLM load per reference for nothing).
-        reconcile_character_profiles(
-            project_dir,
-            manifest,
-            settings=settings,
-            no_unload=no_unload,
-            characters=[character] if character else None,
-        )
+        # --no-reconcile skips the audit entirely.
+        if not no_reconcile:
+            reconcile_character_profiles(
+                project_dir,
+                manifest,
+                settings=settings,
+                no_unload=no_unload,
+                rewrite_profiles=rewrite_profiles,
+                characters=[character] if character else None,
+            )
     client = comfy.default_client()
     try:
         results = comfy.cast_characters(

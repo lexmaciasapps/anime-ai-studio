@@ -159,6 +159,8 @@ class CastBody(BaseModel):
     body_sheets: bool = False
     force: bool = False
     no_unload: bool = False
+    no_reconcile: bool = False
+    rewrite_profiles: bool = False
 
 
 class RenderBody(BaseModel):
@@ -178,6 +180,8 @@ class RenderBody(BaseModel):
     web_refs: bool = True
     depth_mode: str = "lite"
     no_unload: bool = False
+    no_reconcile: bool = False
+    rewrite_profiles: bool = False
 
 
 class SceneOptionalBody(BaseModel):

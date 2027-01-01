@@ -610,9 +610,13 @@ def cast_mocks(monkeypatch: pytest.MonkeyPatch, no_vram: list[str]) -> dict[str,
         comfy, "default_client", lambda: client
     )
 
-    def fake_reconcile(project_dir, manifest, *, settings, no_unload, characters=None):
+    def fake_reconcile(
+        project_dir, manifest, *, settings, no_unload, characters=None,
+        rewrite_profiles=False,
+    ):
         captured["reconcile_no_unload"] = no_unload
         captured["reconcile_characters"] = characters
+        captured["reconcile_rewrite_profiles"] = rewrite_profiles
 
         return {}
 
@@ -908,17 +912,23 @@ def test_revise_scenes_trailer_tts_keeps_trailer_rules(
 def test_render_episode_images_forwards_no_unload_to_reconcile(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_vram: list[str]
 ) -> None:
-    """The images stage passes ``no_unload`` into reconcile_character_profiles
-    (the VRAM handshake must honour the caller's opt-out)."""
+    """The images stage passes ``no_unload`` AND ``rewrite_profiles`` into
+    reconcile_character_profiles (the VRAM handshake must honour the
+    caller's opt-out; mahoraga_casting: the advisory/legacy sheet-rewrite
+    switch must ride through the MCP tool too)."""
     write_project(
         tmp_path, make_manifest(characters=["Levi Ackerman"])
     )
     patch_settings(monkeypatch, tmp_path / "projects")
     captured: dict[str, Any] = {}
 
-    def fake_reconcile(project_dir, manifest, *, settings, no_unload, characters=None):
+    def fake_reconcile(
+        project_dir, manifest, *, settings, no_unload, characters=None,
+        rewrite_profiles=False,
+    ):
         captured["no_unload"] = no_unload
         captured["characters"] = characters
+        captured["rewrite_profiles"] = rewrite_profiles
         return {}
 
     monkeypatch.setattr(vision, "reconcile_character_profiles", fake_reconcile)
@@ -927,9 +937,12 @@ def test_render_episode_images_forwards_no_unload_to_reconcile(
     monkeypatch.setattr(comfy, "render_images", lambda *a, **k: [])
     monkeypatch.setattr(comfy, "default_client", lambda: _FakeClient())
 
-    mcp_server.render_episode("mcp_parity", stage="images", no_unload=True)
+    mcp_server.render_episode(
+        "mcp_parity", stage="images", no_unload=True, rewrite_profiles=True
+    )
 
     assert captured["no_unload"] is True
+    assert captured["rewrite_profiles"] is True
 
 
 # ---------------------------------------------------------------------------

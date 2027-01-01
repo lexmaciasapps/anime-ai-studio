@@ -397,6 +397,63 @@ PROFILE_CASTING_PROMPT = (
     "face. Character: {profile}"
 )
 
+# Creature casting prompts (mahoraga_casting fix): when the Director's sheet
+# declares a NON-HUMAN creature (shikigami/titan/kaiju/...), the human
+# head-and-shoulders framing of CASTING_PROMPT makes Qwen Edit draw a human
+# face UNDER the creature anatomy (Mahoraga cast with a young-man head on a
+# wheel-shaped shikigami body). These prompts keep the reference's full
+# silhouette and non-human anatomy verbatim. EXACT wording; the settei /
+# multi-angle prefixes and the fidelity anchor compose around them as usual.
+CREATURE_CASTING_PROMPT = (
+    "Convert the 2D anime illustration in picture 1 into an ultra-photorealistic "
+    "35mm dark-fantasy creature photograph. The subject is a NON-HUMAN "
+    "creature: strictly preserve the full upper-body silhouette, the exact "
+    "non-human head and facial anatomy (skull shape, eye arrangement or "
+    "absence of eyes, mouth, mandibles, horns), the exact body proportions, "
+    "skin color and texture, and every appendage, wing, wheel, halo, limb "
+    "and weapon shown in picture 1 verbatim, without adding, altering, or "
+    "erasing anything. NEVER invent a human face, human eyes, or a human "
+    "head-and-shoulders anatomy: keep whatever non-human anatomy picture 1 "
+    "shows exactly as drawn, and only replace the 2D flat cel-shaded "
+    "drawing style with realistic live-action surface textures, shot on "
+    "35mm cinema lens with crisp dramatic lighting."
+)
+
+# Text-only creature casting (the Z-Image-Turbo Actor-First route): the
+# non-anatomical sibling of :data:`CREATURE_CASTING_PROMPT` — same
+# non-human preservation contract, ``{profile}`` carries the sheet.
+PROFILE_CREATURE_CASTING_PROMPT = (
+    "Ultra-photorealistic 35mm dark-fantasy creature photograph, full upper "
+    "body, facing forward, neutral dark studio background, crisp soft "
+    "cinematic key light, realistic skin and surface textures. The subject "
+    "is a NON-HUMAN creature: follow the character sheet EXACTLY as written "
+    "- keep the exact non-human head and facial anatomy, the exact body "
+    "proportions, skin color, and every appendage, wing, wheel, halo, limb "
+    "and weapon the sheet describes - without adding, removing, or altering "
+    "any feature, and NEVER invent a human face, human eyes, or human "
+    "anatomy. Character: {profile}"
+)
+
+# Creature token set for the casting route — deliberately wider than
+# vision._CREATURE_PROFILE_RE (which only guards the reconcile mutations):
+# "creature" and "eyeless" also mark a sheet whose portrait must keep its
+# non-human silhouette (faceless specters, eyeless shikigami).
+_CREATURE_PROFILE_RE = re.compile(
+    r"\b(non[-_ ]human|shikigami|monster|creature|kaiju|titan|eyeless)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_creature_profile(profile: str) -> bool:
+    """True when the Director's sheet declares a non-human creature.
+
+    The casting route reads it to swap :data:`CASTING_PROMPT` /
+    :data:`PROFILE_CASTING_PROMPT` for their creature counterparts: the
+    human head-and-shoulders framing would otherwise draw a human face on
+    non-human anatomy (the mahoraga_casting defect)."""
+    return bool(_CREATURE_PROFILE_RE.search(profile or ""))
+
+
 # Multi-state casting prompt: picture 1 is the base character's cast portrait
 # (00_refs/<base>_real.png) and ONLY {state_prompt} is applied — the identity,
 # bone structure, apparent age and the 35mm casting style of picture 1 are
@@ -2078,20 +2135,25 @@ def _casting_prompt(
     *,
     erase_overlays: bool = False,
     note: str | None = None,
+    creature: bool = False,
 ) -> str:
     """Compose the casting prompt for the discovered references.
 
     Settei sheet first -> turnaround cross-reference prefix; 2-3 photos ->
     multi-angle triangulation prefix; a single photo -> the plain universal
-    casting prompt. A non-empty profile is appended as the ``Character
-    fidelity anchor`` in every case. ``erase_overlays`` (v2v projects, where
-    the reference is a source-video frame carrying burned-in subtitles)
-    appends :data:`_OVERLAY_ERASE_CLAUSE` right after the base prompt, before
-    any prefix or fidelity anchor. ``note`` (bonus --note) appends the
+    casting prompt (``creature=True`` swaps that base for
+    :data:`CREATURE_CASTING_PROMPT` — the non-human anatomy route, the
+    profile sheet itself NEVER re-enters as an anchor; the flag is what
+    carries the creature intent, see :func:`_is_creature_profile`). A
+    non-empty profile is appended as the ``Character fidelity anchor`` in
+    every case. ``erase_overlays`` (v2v projects, where the reference is a
+    source-video frame carrying burned-in subtitles) appends
+    :data:`_OVERLAY_ERASE_CLAUSE` right after the base prompt, before any
+    prefix or fidelity anchor. ``note`` (bonus --note) appends the
     operator casting note LAST — after the fidelity anchor (strongest
     recency).
     """
-    prompt = CASTING_PROMPT
+    prompt = CREATURE_CASTING_PROMPT if creature else CASTING_PROMPT
     if erase_overlays:
         prompt = f"{prompt}{_OVERLAY_ERASE_CLAUSE}"
     if refs and _is_settei_sheet(refs[0]):
@@ -2565,11 +2627,19 @@ def cast_characters(
             # refs on disk: the web reference is bad, the sheet is truth.
             if (ignore_refs or not refs) and profile and not erase_overlays:
                 try:
+                    # Creature sheets cast on the non-human anatomy route
+                    # (mahoraga_casting): the human head-and-shoulders
+                    # framing would draw a human face on the creature.
+                    profile_template = (
+                        PROFILE_CREATURE_CASTING_PROMPT
+                        if _is_creature_profile(profile)
+                        else PROFILE_CASTING_PROMPT
+                    )
                     workflow = patch_z_image_workflow(
                         load_workflow(Z_IMAGE_WORKFLOW),
                         # Bonus --note: the operator note rides LAST here
                         # too (strongest recency, same as the Qwen path).
-                        prompt=f"{PROFILE_CASTING_PROMPT.format(profile=profile)}"
+                        prompt=f"{profile_template.format(profile=profile)}"
                         f"{_casting_note_clause(note)}",
                         # Identity reference only: the safe negative guards
                         # the photorealistic 35mm sheet (never 2D/anime).
@@ -2705,9 +2775,13 @@ def cast_characters(
             # faithful for the same reason (gon_vs_pitou_v5: the profile
             # steered Qwen Edit toward an INVENTED identity, Pitou cast as a
             # man in shorts). Profiles survive only for the Z-Image no-photo
-            # fallback and the VLM reconciliation gate.
+            # fallback and the VLM reconciliation gate. The creature flag
+            # (mahoraga_casting) is the ONE thing the profile still decides
+            # here — it swaps the prompt BASE for the non-human anatomy
+            # route without re-activating the text anchor.
             prompt = _casting_prompt(
-                refs, "", erase_overlays=erase_overlays, note=note
+                refs, "", erase_overlays=erase_overlays, note=note,
+                creature=_is_creature_profile(profile),
             )
             # Settei case: the sheet is picture 1 and at most one extra face
             # close-up joins as picture 2. Multi-angle case: every numbered
