@@ -67,7 +67,15 @@ commits at the end (user-authorized "al final haz commit de todo"). Test runner:
   1758 passed / 1 skipped; ruff clean. Fixes during T5: Gemini docstring leaked the
   literal 'additionalProperties' token into the schema guard test; CLI/MCP tests
   reused the same idea slug across runs -> distinct ideas.)
-- T6 (S10): commits — inline — in progress
+- T6 (S10): commits — inline — DONE
+  (commit 4062011 on main: "feat(studio): ref2va/H3 native hardening + world-state
+  continuity contract" — 30 files, +5453/-146; Bloque A + B in one commit because the
+  two blocks share interleaved hunks in cli.py/prompts.py/schemas.py/linter.py/etc.
+  Excluded from the commit: workflows/minimax_h3_ref2va_api.json (the user's nvfp4
+  disk experiment per the Bloque A doc, restorable via git checkout), patch_*.py,
+  plan_asta_yuno_licht_canon.json, workflows/minimax_h3_ref2va_singularity_backup.json.
+  RDD assess (base 4f7ed79, committed-only, untracked excluded): medium / under_budget,
+  review_due=false -> no review lifecycle; reviewed boundary stays pending at 4f7ed79.)
 
 ## Log
 
@@ -83,3 +91,14 @@ when detailed=False, forensic_vision=False keeps the exact Bloque 7/8 segment sh
 Suite: 1758 passed, 1 skipped; ruff check src tests clean. Two test-only fixes during
 T5 (Gemini docstring token; slug reuse in CLI/MCP tests) plus one fixture duration fix
 (ProjectManifest requires total >= 15s). Next: T6 commit everything (Bloque A + B).
+
+L3 (2027-01-01): T6 done. Commit 4062011 (main) carries Bloque A + Bloque B together
+(30 files, +5453/-146): the two blocks share interleaved hunks in cli.py, prompts.py,
+schemas.py, linter.py, mcp_server.py, capabilities.py and shared test files, so a
+hunk-surgery split would risk commits that do not pass tests. Left uncommitted on
+purpose: workflows/minimax_h3_ref2va_api.json (the user's nvfp4 disk experiment per the
+Bloque A doc L7; restore with git checkout), patch_*.py, plan_asta_yuno_licht_canon.json
+and the singularity workflow backup. RDD assess on 4f7ed79..4062011 (untracked excluded):
+medium / under_budget, review_due=false — no review lifecycle; the reviewed boundary
+stays pending at 4f7ed79 until a high-risk commit or an explicit user request.
+Feature COMPLETE: S1-S10 implemented and verified.
