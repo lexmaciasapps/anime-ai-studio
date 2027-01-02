@@ -1820,6 +1820,158 @@ def test_spatial_teleport_submerged_contract_with_aerial_prompt() -> None:
     assert [issue.code for issue in issues] == ["spatial_teleport_violation"]
 
 
+def test_spatial_teleport_floating_object_noun_is_exempt() -> None:
+    """'floating golden Dharma wheel' — the WHEEL floats, not the grounded
+    character (mahoraga_vs_sukuna_h3 scene 02/03 false positive): an object
+    noun within the token's short window exempts the occurrence."""
+    data = _with_world_state(
+        {"characters": {"mahoraga": {"altitude": "grounded"}}},
+        image_prompt=(
+            "Photorealistic wide shot, the ornate golden eight-spoked Dharma "
+            "wheel floating independently above the pale shikigami's head, "
+            "35mm lens"
+        ),
+    )
+    assert bloque_b_issues(data) == []
+
+
+def test_spatial_teleport_flying_object_nouns_are_exempt() -> None:
+    """'flying glass shards' (scene 04) and 'flying cars' (scene 07): the
+    DEBRIS and VEHICLES fly, not the grounded character — each object noun
+    sits inside its token's short window."""
+    data = _with_world_state(
+        {"characters": {"mahoraga": {"altitude": "grounded"}}},
+        image_prompt=(
+            "Photorealistic wide shot, cascading crystal shards scatter "
+            "while flying glass and flying cars tumble through the night, "
+            "35mm lens"
+        ),
+    )
+    assert bloque_b_issues(data) == []
+
+
+def test_spatial_teleport_mixed_scene_mid_air_belongs_to_airborne_castmate() -> (
+    None
+):
+    """Scene 07: Sukuna IS airborne in the SAME scene, so the global
+    'mid-air' token belongs to him — the grounded Mahoraga is never
+    re-flagged for it (no name ties Mahoraga to the token)."""
+    data = _with_world_state(
+        {
+            "characters": {
+                "mahoraga": {"altitude": "grounded"},
+                "ryomen_sukuna": {"altitude": "airborne"},
+            }
+        },
+        image_prompt=(
+            "Photorealistic wide shot, the agile demon king carving glowing "
+            "cross-slashes mid-air above the pale shikigami, 35mm lens"
+        ),
+    )
+    assert bloque_b_issues(data) == []
+
+
+def test_spatial_teleport_solo_ground_character_aerial_still_flagged() -> None:
+    """No airborne castmate in the scene: 'floating through the night sky'
+    and 'hovering mid-air' remain genuine spatial teleports."""
+    data = _with_world_state(
+        {"characters": {"levi_ackerman": {"altitude": "grounded"}}},
+        image_prompt=(
+            "Photorealistic wide shot, Levi Ackerman floating through the "
+            "night sky over Shibuya, 35mm lens"
+        ),
+    )
+    issues = bloque_b_issues(data)
+    assert len(issues) == 1
+    assert issues[0].code == "spatial_teleport_violation"
+    assert "grounded" in issues[0].message
+
+    hovering = _with_world_state(
+        {"characters": {"levi_ackerman": {"altitude": "grounded"}}},
+        image_prompt=(
+            "Photorealistic wide shot, Levi Ackerman hovering mid-air above "
+            "the ruined street, 35mm lens"
+        ),
+    )
+    issues = bloque_b_issues(hovering)
+    assert len(issues) == 1
+    assert issues[0].code == "spatial_teleport_violation"
+
+
+def test_spatial_teleport_tie_to_grounded_character_overrides_castmate() -> (
+    None
+):
+    """The castmate exemption has ONE exception: the grounded character's
+    OWN name is the closest mention to the token's left ('Levi Ackerman
+    hovering mid-air' with Sukuna airborne) — still a real teleport."""
+    data = _with_world_state(
+        {
+            "characters": {
+                "levi_ackerman": {"altitude": "grounded"},
+                "ryomen_sukuna": {"altitude": "airborne"},
+            }
+        },
+        image_prompt=(
+            "Photorealistic shot, Levi Ackerman hovering mid-air above the "
+            "street as the demon king lands below, 35mm lens"
+        ),
+    )
+    issues = bloque_b_issues(data)
+    assert len(issues) == 1
+    assert issues[0].code == "spatial_teleport_violation"
+    assert "levi_ackerman" in issues[0].message
+
+
+def test_spatial_teleport_exemption_never_masks_later_violation() -> None:
+    """The exemptions judge EACH occurrence on its own: the object-motion
+    'floating golden Dharma wheel' does not mask the genuine 'Levi
+    Ackerman is floating upward' later in the SAME prompt."""
+    data = _with_world_state(
+        {"characters": {"levi_ackerman": {"altitude": "grounded"}}},
+        image_prompt=(
+            "Photorealistic wide shot, the floating golden Dharma wheel "
+            "spins while Levi Ackerman is floating upward over the ruined "
+            "city, 35mm lens"
+        ),
+    )
+    issues = bloque_b_issues(data)
+    assert len(issues) == 1
+    assert issues[0].code == "spatial_teleport_violation"
+    assert "levi_ackerman" in issues[0].message
+
+
+def test_spatial_teleport_airborne_to_ground_transition_still_flagged() -> (
+    None
+):
+    """Scene 1 has Levi airborne; scene 2 drops him to grounded with NO
+    transition_delta. The airborne-castmate exemption never leaks across
+    scenes: scene 2's grounded 'hovering mid-air' is flagged even though
+    the PREVIOUS scene's contract carried an airborne character."""
+    data = make_manifest()
+    data["scenes"][0]["world_state"] = {
+        "characters": {"levi_ackerman": {"altitude": "airborne"}}
+    }
+    data["scenes"][0]["image_prompt"] = (
+        "Photorealistic wide shot, Levi Ackerman soaring over the neon "
+        "Shibuya skyline, 35mm lens"
+    )
+    data["scenes"][1]["world_state"] = {
+        "characters": {"levi_ackerman": {"altitude": "grounded"}}
+    }
+    data["scenes"][1]["image_prompt"] = (
+        "Photorealistic wide shot, Levi Ackerman hovering mid-air above the "
+        "ruined street, 35mm lens"
+    )
+    issues = [
+        issue
+        for issue in bloque_b_issues(data)
+        if issue.code == "spatial_teleport_violation"
+    ]
+    assert len(issues) == 1
+    assert issues[0].scene_id == 2
+    assert "levi_ackerman" in issues[0].message
+
+
 # -- equipment_contradiction ---------------------------------------------------
 
 

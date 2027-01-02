@@ -1300,6 +1300,84 @@ _NEGATED_PATTERN_PREFIX_RE = re.compile(
     r"\b(?:no|not|never|without)\s*(?:\w+\s+)?$"
 )
 
+#: Inanimate object/prop/VFX vocabulary for the grounded-aerial exemption:
+#: an aerial token whose short neighbourhood contains one of these nouns
+#: describes the OBJECT moving, not the character ('floating golden Dharma
+#: wheel', 'flying glass shards', 'flying cars' — the mahoraga_vs_sukuna_h3
+#: false positives). Word-boundary anchored so 'moonlight' never matches
+#: 'light' and 'scatter' never matches 'car'.
+_AERIAL_OBJECT_NOUNS = (
+    "wheel",
+    "dharma",
+    "halo",
+    "ring",
+    "rings",
+    "orb",
+    "orbs",
+    "crown",
+    "glass",
+    "shard",
+    "shards",
+    "fragment",
+    "fragments",
+    "debris",
+    "boulder",
+    "boulders",
+    "rock",
+    "rocks",
+    "rubble",
+    "masonry",
+    "concrete",
+    "dust",
+    "ash",
+    "ember",
+    "embers",
+    "spark",
+    "sparks",
+    "smoke",
+    "mist",
+    "car",
+    "cars",
+    "sedan",
+    "sedans",
+    "vehicle",
+    "vehicles",
+    "weapon",
+    "sword",
+    "blade",
+    "cable",
+    "cables",
+    "pillar",
+    "slab",
+    "slabs",
+    "talisman",
+    "aura",
+    "light",
+    "wisp",
+    "wisps",
+    "feather",
+    "feathers",
+    "rain",
+    "water",
+    "drop",
+    "drops",
+    "bird",
+    "birds",
+)
+
+_AERIAL_OBJECT_NOUN_RE = re.compile(
+    r"\b(?:" + "|".join(_AERIAL_OBJECT_NOUNS) + r")\b",
+    re.IGNORECASE,
+)
+
+#: Characters scanned either side of an aerial token for object nouns.
+_AERIAL_OBJECT_WINDOW = 32
+
+#: Characters of left context scanned for the closest character mention
+#: (display name, slug or <Subject N>) that ties an aerial token to a
+#: specific character — the grammatical-subject position.
+_AERIAL_TIE_WINDOW = 40
+
 #: Weapon vocabulary for the equipment rule: a POSITIVE mention of any of
 #: these tokens in a scene's prompts must be accounted for by some armed
 #: character's ``world_state`` contract (empty weapon = unarmed).
@@ -1355,6 +1433,115 @@ def _positive_pattern_hit(
     return None
 
 
+def _positive_pattern_hits(
+    text: str, patterns: tuple[re.Pattern[str], ...]
+) -> list[re.Match[str]]:
+    """Every non-negated match of ``patterns`` in ``text``.
+
+    Plural counterpart of :func:`_positive_pattern_hit`: the grounded-aerial
+    exemption judges EACH occurrence on its own, so one exempt object-motion
+    phrase ('flying glass shards') never masks a genuine aerial contradiction
+    elsewhere in the same prompt ('Mahoraga hovering mid-air').
+    """
+    hits: list[re.Match[str]] = []
+    for pattern in patterns:
+        for match in pattern.finditer(text):
+            prefix = text[max(0, match.start() - 24) : match.start()]
+            if not _NEGATED_PATTERN_PREFIX_RE.search(prefix):
+                hits.append(match)
+    return hits
+
+
+def _aerial_token_describes_object(text: str, match: re.Match[str]) -> bool:
+    """True when an aerial token's neighbourhood names an inanimate object.
+
+    'floating golden Dharma wheel', 'flying glass shards', 'flying cars':
+    the token belongs to the prop/VFX in motion, not to a character's
+    altitude, so it can never contradict the grounded contract.
+    """
+    window = text[
+        max(0, match.start() - _AERIAL_OBJECT_WINDOW) : match.end()
+        + _AERIAL_OBJECT_WINDOW
+    ]
+    return _AERIAL_OBJECT_NOUN_RE.search(window) is not None
+
+
+def _closest_character_mention(
+    text: str,
+    token_start: int,
+    characters: dict[str, CharacterWorldState],
+    names: dict[str, str],
+    character_refs: list[str],
+) -> str | None:
+    """Slug whose mention sits closest to the LEFT of an aerial token.
+
+    The subject-verb position decides WHO moves: 'Sukuna flying above
+    Mahoraga' ties the token to Sukuna (legitimately exempt for grounded
+    Mahoraga when Sukuna is airborne), 'Mahoraga floating through the night
+    sky' ties it to Mahoraga (a genuine contradiction). Mentions are the
+    display name, the slug or the <Subject N> label of the scene's
+    character_refs. None when no contract character is mentioned within the
+    tie window — a global/scenery token ('mid-air' over a mixed scene).
+    """
+    lowered = text.lower()
+    prefix = lowered[max(0, token_start - _AERIAL_TIE_WINDOW) : token_start]
+    closest_slug: str | None = None
+    closest_pos = -1
+    for slug in characters:
+        labels = [names.get(slug, slug).lower(), slug.lower()]
+        if slug in character_refs:
+            labels.append(f"<subject {character_refs.index(slug) + 1}>")
+        for label in labels:
+            pos = prefix.rfind(label)
+            if pos > closest_pos:
+                closest_pos = pos
+                closest_slug = slug
+    return closest_slug
+
+
+def _first_aerial_contradiction(
+    text: str,
+    slug: str,
+    characters: dict[str, CharacterWorldState],
+    names: dict[str, str],
+    scene: Scene,
+) -> re.Match[str] | None:
+    """First aerial phrase occurrence that truly contradicts grounded ``slug``.
+
+    Two exemption classes keep production prompts honest (the six
+    mahoraga_vs_sukuna_h3 false positives):
+    1. OBJECT motion — an inanimate noun within :data:`_AERIAL_OBJECT_WINDOW`
+       characters of the token ('floating golden Dharma wheel', 'flying glass
+       shards', 'flying cars'): the prop/VFX moves, the character does not.
+    2. AIRBORNE CASTMATE — an on-screen airborne character in the SAME
+       scene's contract legitimately owns a global token ('mid-air' in a
+       mixed scene), UNLESS the grounded character's own name/slug/<Subject
+       N> is the closest mention to the token's left (the tie exception:
+       'Mahoraga hovering mid-air while Sukuna lands' is still a lie).
+    Negated occurrences ('not flying') are skipped as always, and the
+    exemption never leaks across scenes: only the scene's own contract
+    counts, so an airborne->grounded transition without transition_delta
+    re-arms the rule immediately.
+    """
+    airborne_castmate = any(
+        state.altitude == "airborne" and state.on_screen
+        for other, state in characters.items()
+        if other != slug
+    )
+    for match in _positive_pattern_hits(text, _SPATIAL_AERIAL_PATTERNS):
+        if _aerial_token_describes_object(text, match):
+            continue
+        if airborne_castmate and (
+            _closest_character_mention(
+                text, match.start(), characters, names, scene.character_refs
+            )
+            != slug
+        ):
+            continue
+        return match
+    return None
+
+
 def _world_state_characters(
     manifest: ProjectManifest, scene: Scene
 ) -> dict[str, CharacterWorldState]:
@@ -1376,8 +1563,17 @@ def _lint_spatial_teleport(manifest: ProjectManifest) -> list[LintIssue]:
     phrase, ``submerged`` + ground/aerial, or a grounded/airborne character
     + an aquatic phrase is a spatial teleport the render cannot honour.
     ``altitude="unknown"`` is never flagged (undetermined is legal).
+
+    The grounded + aerial scan is exemption-aware
+    (:func:`_first_aerial_contradiction`): an aerial token that describes an
+    inanimate object in motion ('floating golden Dharma wheel', 'flying
+    glass shards') or that belongs to an on-screen airborne castmate of the
+    SAME scene ('mid-air' in a mixed scene) is not a contradiction of the
+    grounded character — unless the grounded character's own name/slug/
+    <Subject N> is tied to the token.
     """
     issues: list[LintIssue] = []
+    names = _display_name_map(manifest)
     for scene in manifest.scenes:
         characters = _world_state_characters(manifest, scene)
         if not characters:
@@ -1398,7 +1594,16 @@ def _lint_spatial_teleport(manifest: ProjectManifest) -> list[LintIssue]:
                 )
             for bank in banks:
                 for text in texts:
-                    hit = _positive_pattern_hit(text, bank)
+                    # grounded only ever carries the aerial bank, so the
+                    # exemption-aware scan replaces the plain one there;
+                    # every other bank keeps the first-positive-hit scan.
+                    hit = (
+                        _first_aerial_contradiction(
+                            text, slug, characters, names, scene
+                        )
+                        if altitude == "grounded"
+                        else _positive_pattern_hit(text, bank)
+                    )
                     if hit:
                         issues.append(
                             LintIssue(
