@@ -843,6 +843,45 @@ _COLOSSAL_MARKER_RE = re.compile(
     re.IGNORECASE,
 )
 
+#: Explicit metric height declared in the text ("17-meter", "3.2 m",
+#: "4 metres"). ``broken_scale`` briefs the inspector to expect a >15 m
+#: giant, so an EXPLICIT height below :data:`_COLOSSAL_MIN_HEIGHT_M`
+#: cancels the colossal marker: "colossal" is relative, and a 3.2-meter
+#: shikigami towering over Shibuya must never be audited as a 17-meter
+#: titan (the Mahoraga keyframe leak — the colossal recipe's trees and
+#: 17 m silhouette landed on an urban shot of a small subject).
+_COLOSSAL_HEIGHT_RE = re.compile(
+    r"\b(\d+(?:\.\d+)?)\s*[- ]?(?:meter|metre|m)\b",
+    re.IGNORECASE,
+)
+
+#: A declared height below this (meters) never triggers the colossal
+#: audit, even when the text carries a colossal marker word.
+_COLOSSAL_MIN_HEIGHT_M = 10.0
+
+
+def _declared_height_m(text: str) -> float | None:
+    """First explicit metric height declared in ``text``, or ``None``."""
+    match = _COLOSSAL_HEIGHT_RE.search(text)
+    if not match:
+        return None
+    return float(match.group(1))
+
+
+def _text_declares_colossal(text: str) -> bool:
+    """True when ``text`` reads as a >15 m colossal subject.
+
+    A colossal marker (:data:`_COLOSSAL_MARKER_RE`) with no explicit
+    height, or with one of :data:`_COLOSSAL_MIN_HEIGHT_M` meters or
+    more. An explicit height below the threshold cancels the marker —
+    the marker word alone does not prove a 15 m subject.
+    """
+    if not _COLOSSAL_MARKER_RE.search(text):
+        return False
+    height_m = _declared_height_m(text)
+    return height_m is None or height_m >= _COLOSSAL_MIN_HEIGHT_M
+
+
 #: Shot framings with no full-body scale to judge: even on a colossal
 #: subject, a pure face close-up or macro detail can never carry
 #: ``broken_scale`` (there is no ground line, no vegetation, no full
@@ -859,8 +898,12 @@ def scene_is_colossal(
     scene's ``character_refs`` are catalogued in ``character_profiles``,
     the referenced profiles decide (a colossal marker —
     :data:`_COLOSSAL_MARKER_RE`: titan/giant/colossal/kaiju/17-meter/
-    monstrous giant, case-insensitive — inside ANY referenced
-    profile) and ``image_prompt`` is deliberately ignored. A human scene
+    monstrous giant, case-insensitive — inside ANY referenced profile) and
+    ``image_prompt`` is deliberately ignored. An explicit height below
+    :data:`_COLOSSAL_MIN_HEIGHT_M` meters declared in the deciding text
+    ("3.2-meter shikigami", "4 m") cancels the marker: the word
+    "colossal" is relative and must not drag a small subject into the
+    >15 m audit. A human scene
     whose prompt mentions a colossal prop (``giant ankle``) must never be
     classified colossal: the levi_vs_beast_v4 scene-08 retry used that
     prompt-only signal and turned Levi into a 17-meter giant. The bare
@@ -889,10 +932,8 @@ def scene_is_colossal(
             if (profile := character_profiles.get(slug))
         ]
         if referenced_profiles:
-            return any(
-                _COLOSSAL_MARKER_RE.search(profile) for profile in referenced_profiles
-            )
-    return bool(_COLOSSAL_MARKER_RE.search(scene.image_prompt or ""))
+            return any(_text_declares_colossal(profile) for profile in referenced_profiles)
+    return _text_declares_colossal(scene.image_prompt or "")
 
 
 def _audit_scene_context(
@@ -944,14 +985,15 @@ def _audit_scene_context(
         )
     if scene_is_colossal(scene, character_profiles):
         lines.append(
-            "- This frame casts a COLOSSAL subject (titan/giant/kaiju, taller "
-            "than ~15 meters): the giant MUST read as colossal — extreme "
+            "- This frame casts a COLOSSAL subject (declared taller than "
+            "~15 meters): the giant MUST read as colossal — extreme "
             "worm's-eye low-angle perspective looking steeply upward, the "
-            "head far above the clouds/treetops, with tiny miniature scale "
-            "anchors (trees reaching only to the ankles, tiny birds, low mist "
-            "around the waist). A ~1.70 m human-sized figure, human clothing "
-            "on a bare titan, or knee-high grass/ground-level vegetation "
-            "beside the body is broken_scale."
+            "subject dwarfing every nearby architectural and environmental "
+            "anchor of THIS scene (buildings, doorways, vehicles, street "
+            "furniture, vegetation — whatever this environment actually "
+            "contains) for clear relative size. An anchor that is NOT tiny "
+            "next to the body, or a ~1.70 m human-sized figure where the "
+            "colossus should stand, is broken_scale."
         )
     if scene.visual_hint:
         lines.append(f"- Source-frame ground truth: {scene.visual_hint}")

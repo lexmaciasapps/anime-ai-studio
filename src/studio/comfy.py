@@ -4935,9 +4935,9 @@ _QA_DEFECT_REINFORCEMENTS = {
     ),
     "broken_scale": (
         ", extreme worm's-eye low-angle shot looking steeply upward, "
-        "towering 17-meter colossal silhouette with tiny miniature trees at "
-        "the bottom edge for scale, thick atmospheric haze around massive "
-        "waist, proportionally tiny head on colossal shoulders"
+        "towering massive scale dwarfing nearby architectural and "
+        "environmental anchors for clear relative size, strong "
+        "atmospheric depth"
     ),
     "absurd_artifact": (
         ", clean human anatomy, intact skin without perforations, dark "

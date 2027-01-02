@@ -289,6 +289,43 @@ def test_scene_is_colossal_false_for_normal_human() -> None:
     )
 
 
+def test_scene_is_colossal_explicit_small_height_cancels_marker() -> None:
+    """Mahoraga leak: the profile declares a 3.2-meter shikigami — colossal
+    next to humans, but tiny against an urban skyline. An explicit height
+    below 10 m cancels the colossal marker, so the >15 m broken_scale audit
+    (and its 17-meter/trees recipe) never fires on it, even though the text
+    carries the word 'Colossal'."""
+    scene = _scene(
+        image_prompt="Photorealistic 35mm medium shot in a narrow Tokyo alley",
+        shot_type="medium",
+        character_refs=["mahoraga"],
+    )
+    assert (
+        vision.scene_is_colossal(
+            scene,
+            {
+                "mahoraga": (
+                    "Colossal 3.2-meter shikigami, white hair, six arms, "
+                    "towering over the street"
+                )
+            },
+        )
+        is False
+    )
+
+
+def test_scene_is_colossal_marker_without_small_height_still_fires() -> None:
+    """Regression pin: no declared height (or >= 10 m) keeps the marker
+    logic — '17-meter titan' and a bare 'colossal titan' are colossal."""
+    scene = _scene(
+        image_prompt="Photorealistic 35mm wide shot in the mist",
+        shot_type="wide",
+        character_refs=["titan"],
+    )
+    assert vision.scene_is_colossal(scene, {"titan": "a 17-meter titan"}) is True
+    assert vision.scene_is_colossal(scene, {"titan": "colossal titan"}) is True
+
+
 def test_audit_defects_vocabulary_includes_broken_scale() -> None:
     """broken_scale is the 5th objective Auto-QA defect and AUDIT_PROMPT
     documents it inside the allowed-defect list."""
@@ -443,11 +480,32 @@ def test_qa_retry_actor_first_injects_broken_scale_reinforcement(
     assert (
         "extreme worm's-eye low-angle shot looking steeply upward" in text
     )
-    assert "towering 17-meter colossal silhouette" in text
-    assert "tiny miniature trees at the bottom edge for scale" in text
-    assert "proportionally tiny head on colossal shoulders" in text
+    assert (
+        "towering massive scale dwarfing nearby architectural and "
+        "environmental anchors for clear relative size" in text
+    )
+    assert "strong atmospheric depth" in text
+    # Scenario-agnostic: no hardcoded Attack-on-Titan recipe (17-meter,
+    # trees) — urban shots have no trees to anchor against.
+    assert "17-meter" not in text
+    assert "trees" not in text
     # image_prompt is NEVER mutated (the reinforcement is prompt-local).
     assert manifest.scenes[0].image_prompt == original_prompt
+
+
+def test_broken_scale_reinforcement_is_scenario_agnostic() -> None:
+    """The broken_scale retry reinforcement must not hardcode the
+    Attack-on-Titan recipe: a 3.2-meter shikigami in Shibuya once got a
+    '17-meter silhouette with tiny miniature trees' prompt and rendered as
+    a giant over Tokyo. The fix is environment-relative scale, valid for
+    urban and natural scenes alike."""
+    reinforcement = comfy._QA_DEFECT_REINFORCEMENTS["broken_scale"]
+    assert "17-meter" not in reinforcement
+    assert "trees" not in reinforcement
+    assert (
+        "towering massive scale dwarfing nearby architectural and "
+        "environmental anchors for clear relative size" in reinforcement
+    )
 
 
 def test_render_images_landscape_injects_reel_latent_and_fidelity_anchor(
