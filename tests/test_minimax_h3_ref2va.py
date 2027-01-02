@@ -1931,9 +1931,13 @@ def test_schema_accepts_staged_ref2va_and_validates_pace_ratio() -> None:
 
 def test_patch_ref2va_sigma_shift_injects_one_node_and_rewires_consumers() -> None:
     """Providing either shift value injects ONE MiniMaxH3SigmaShift fed by
-    the switch node, and every model consumer that read the switch (the
-    validated graph's BasicScheduler + BasicGuider) now reads the shift."""
+    the switch node, and the terminal model consumers (the validated graph's
+    BasicScheduler + BasicGuider) now read the shift. Upstream nodes keep
+    their original inputs: MiniMaxH3ContextWindows reads a DIFFERENT switch
+    feeding the source, and rewiring it closed a dependency cycle
+    (mahoraga_vs_sukuna_h3: 1000 -> 152 -> 151 -> 1000)."""
     patched = _patch_ref2va(sigma_shift_video=8.0, sigma_shift_audio=4.0)
+    original = _ref2va_workflow()
     sigma_ids = comfy.find_nodes_by_class(patched, "MiniMaxH3SigmaShift")
     assert len(sigma_ids) == 1
     sigma_id = sigma_ids[0]
@@ -1941,10 +1945,13 @@ def test_patch_ref2va_sigma_shift_injects_one_node_and_rewires_consumers() -> No
     assert patched[sigma_id]["inputs"]["model"][0] in switch_ids
     assert patched[sigma_id]["inputs"]["shift_video"] == 8.0
     assert patched[sigma_id]["inputs"]["shift_audio"] == 4.0
-    # No model consumer still reads a switch output: the injection rewired them.
-    for node_id, node in patched.items():
-        source = comfy._link_target(node.get("inputs", {}).get("model"))
-        assert source not in switch_ids or node_id == sigma_id
+    # The terminal sampling pair reads the injected shift node ...
+    for class_type in ("BasicScheduler", "BasicGuider"):
+        (consumer_id,) = comfy.find_nodes_by_class(patched, class_type)
+        assert patched[consumer_id]["inputs"]["model"] == [sigma_id, 0]
+    # ... while MiniMaxH3ContextWindows keeps the input it was validated with.
+    (context_id,) = comfy.find_nodes_by_class(patched, "MiniMaxH3ContextWindows")
+    assert patched[context_id]["inputs"]["model"] == original[context_id]["inputs"]["model"]
 
 
 def test_patch_ref2va_sigma_shift_partial_value_falls_back_to_template_defaults() -> None:
@@ -1973,6 +1980,70 @@ def test_patch_ref2va_sigma_shift_rejects_negative_values() -> None:
     for kwargs in ({"sigma_shift_video": -1.0}, {"sigma_shift_audio": -0.5}):
         with pytest.raises(ValueError, match="non-negative"):
             _patch_ref2va(**kwargs)
+
+
+def _assert_workflow_is_dag(workflow: dict[str, Any]) -> None:
+    """Three-color DFS cycle check over every input link of every node.
+
+    Raises ``AssertionError`` naming the cycle when the graph is not a DAG
+    (ComfyUI rejects such graphs with "Dependency cycle detected")."""
+    color: dict[str, int] = dict.fromkeys(workflow, 0)  # 0 white, 1 grey, 2 black
+
+    def visit(node_id: str, path: tuple[str, ...]) -> None:
+        color[node_id] = 1
+        node = workflow.get(node_id)
+        if isinstance(node, dict):
+            for value in (node.get("inputs") or {}).values():
+                target = comfy._link_target(value)
+                if target is None or target not in workflow:
+                    continue
+                state = color[target]
+                if state == 1:  # back edge onto the current DFS path
+                    start = path.index(target) if target in path else 0
+                    cycle = " -> ".join([*path[start:], target])
+                    raise AssertionError(f"dependency cycle detected: {cycle}")
+                if state == 0:
+                    visit(target, (*path, target))
+        color[node_id] = 2
+
+    for node_id in workflow:
+        if color[node_id] == 0:
+            visit(node_id, (node_id,))
+
+
+def test_patch_ref2va_sigma_shift_keeps_the_workflow_a_dag() -> None:
+    """mahoraga_vs_sukuna_h3: injecting MiniMaxH3SigmaShift at
+    sigma_shift_video=12.0 / sigma_shift_audio=3.0 closed a dependency cycle
+    (1000 -> 152 ComfySwitchNode -> 151 MiniMaxH3ContextWindows -> 1000)
+    because the old consumer scan rewired EVERY node reading ANY switch —
+    including MiniMaxH3ContextWindows, a transitive INPUT of the source
+    switch (on_true). The injection now splices ONLY between the switch
+    feeding BasicScheduler/BasicGuider and its downstream consumers."""
+    patched = _patch_ref2va(sigma_shift_video=12.0, sigma_shift_audio=3.0)
+    original = _ref2va_workflow()
+
+    # 1. The patched graph is a DAG: zero cycles under full DFS.
+    _assert_workflow_is_dag(patched)
+
+    # 2. BasicScheduler and BasicGuider read the injected shift node ...
+    sigma_ids = comfy.find_nodes_by_class(patched, "MiniMaxH3SigmaShift")
+    assert len(sigma_ids) == 1
+    sigma_id = sigma_ids[0]
+    for class_type in ("BasicScheduler", "BasicGuider"):
+        (consumer_id,) = comfy.find_nodes_by_class(patched, class_type)
+        assert patched[consumer_id]["inputs"]["model"] == [sigma_id, 0]
+    # ... and the shift node is fed by a switch (the source they read before).
+    assert (
+        patched[sigma_id]["inputs"]["model"][0]
+        in comfy.find_nodes_by_class(patched, "ComfySwitchNode")
+    )
+    assert patched[sigma_id]["inputs"]["shift_video"] == 12.0
+    assert patched[sigma_id]["inputs"]["shift_audio"] == 3.0
+
+    # 3. MiniMaxH3ContextWindows keeps its ORIGINAL input — never rewired.
+    (context_id,) = comfy.find_nodes_by_class(patched, "MiniMaxH3ContextWindows")
+    assert patched[context_id]["inputs"]["model"] == original[context_id]["inputs"]["model"]
+    assert patched[context_id]["inputs"]["model"][0] != sigma_id
 
 
 def test_render_clips_staged_ref2va_uploads_keyframe_first_and_shifts_cast(

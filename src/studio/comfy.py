@@ -639,6 +639,31 @@ def _prune_unreachable_nodes(workflow: dict[str, Any]) -> dict[str, Any]:
     return {node_id: node for node_id, node in workflow.items() if node_id in reachable}
 
 
+def _workflow_ancestors(workflow: dict[str, Any], node_id: str) -> set[str]:
+    """Every transitive upstream node id of ``node_id`` (excluding itself).
+
+    Walks ALL input links (not just ``model``) — any input of any upstream
+    node can feed the target. Workflow patchers use it to stay acyclic:
+    splicing a new node between a source and its consumers is only safe
+    when a consumer is not itself a transitive input of that source
+    (rewiring an ancestor would close a dependency cycle and ComfyUI
+    rejects the graph with "Dependency cycle detected").
+    """
+    ancestors: set[str] = set()
+    stack = [node_id]
+    while stack:
+        current = stack.pop()
+        node = workflow.get(current)
+        if not isinstance(node, dict):
+            continue
+        for value in (node.get("inputs") or {}).values():
+            target = _link_target(value)
+            if target is not None and target not in ancestors:
+                ancestors.add(target)
+                stack.append(target)
+    return ancestors
+
+
 def _trace_to_class(
     workflow: dict[str, Any], node_id: str, input_key: str, target_class: str
 ) -> str | None:
@@ -1379,9 +1404,12 @@ def patch_minimax_h3_ref2va_workflow(
     - ``sigma_shift_video``/``sigma_shift_audio`` (Bloque A) inject a
       ``MiniMaxH3SigmaShift`` node ONLY when at least one value is provided
       (the validated JSON carries none by default). The injection is
-      structural — no hardcoded node ids: every model consumer (BasicScheduler
-      /BasicGuider/...) whose ``model`` link reads a ``ComfySwitchNode``
-      output is rewired behind ONE injected shift node fed by that switch.
+      structural — no hardcoded node ids: the switch feeding the terminal
+      sampling pair (BasicScheduler/BasicGuider) is spliced behind ONE
+      injected shift node, rewiring ONLY that switch's downstream consumers
+      that are NOT transitive inputs of it (rewiring an ancestor — e.g.
+      ``MiniMaxH3ContextWindows``, which reads a different switch feeding
+      the source — closes a dependency cycle and ComfyUI rejects the graph).
       A provided value of ``None`` falls back to the continuum template
       defaults (video 12.0, audio 3.0); a workflow that ALREADY carries a
       ``MiniMaxH3SigmaShift`` node gets its shift values set instead of
@@ -1530,10 +1558,11 @@ def patch_minimax_h3_ref2va_workflow(
     # Bloque A SigmaShift: injected ONLY when the operator provides shift
     # values (the validated JSON carries none; an unshifted schedule keeps
     # the backend's own defaults). STRUCTURAL discovery — no hardcoded node
-    # ids: the model consumers whose `model` link reads a ComfySwitchNode
-    # output (BasicScheduler/BasicGuider in the validated Ref2VA graph) are
-    # rewired behind ONE injected MiniMaxH3SigmaShift fed by that switch,
-    # BEFORE pruning so the new node stays reachable. Unspecified values fall
+    # ids: the switch feeding the terminal sampling pair (BasicScheduler/
+    # BasicGuider in the validated Ref2VA graph) is spliced behind ONE
+    # injected MiniMaxH3SigmaShift, rewiring ONLY its downstream consumers
+    # (never a transitive input of the source), BEFORE pruning so the new
+    # node stays reachable. Unspecified values fall
     # back to the continuum template defaults (video 12.0, audio 3.0).
     if sigma_shift_video is not None or sigma_shift_audio is not None:
         for name, value in (
@@ -1558,18 +1587,57 @@ def patch_minimax_h3_ref2va_workflow(
                     sigma_inputs["shift_audio"] = shift_audio
         else:
             switch_ids = set(find_nodes_by_class(patched, "ComfySwitchNode"))
+            # model_source is the switch feeding the terminal sampling pair
+            # (BasicScheduler + BasicGuider): structurally, the common `model`
+            # source those two nodes read. The old scan rewired EVERY node
+            # reading ANY switch — including MiniMaxH3ContextWindows, which
+            # reads a DIFFERENT switch upstream and is a transitive INPUT of
+            # the source (on_true) — closing the cycle
+            # 1000 -> 152 -> 151 -> 1000 that ComfyUI rejected.
+            terminal_ids = find_nodes_by_class(
+                patched, "BasicScheduler"
+            ) + find_nodes_by_class(patched, "BasicGuider")
             model_source: str | None = None
-            consumers: list[str] = []
-            for node_id, node in patched.items():
-                source_id = _link_target(node.get("inputs", {}).get("model"))
-                if source_id is not None and source_id in switch_ids:
-                    if model_source is None:
-                        model_source = source_id
-                    consumers.append(node_id)
-            if model_source is None or not consumers:
+            for node_id in terminal_ids:
+                source_id = _link_target(
+                    (patched[node_id].get("inputs") or {}).get("model")
+                )
+                if source_id is None or source_id not in switch_ids:
+                    raise ValueError(
+                        "cannot inject MiniMaxH3SigmaShift: BasicScheduler/"
+                        "BasicGuider must read a ComfySwitchNode output in "
+                        "the Ref2VA workflow"
+                    )
+                if model_source is None:
+                    model_source = source_id
+                elif source_id != model_source:
+                    raise ValueError(
+                        "cannot inject MiniMaxH3SigmaShift: BasicScheduler "
+                        "and BasicGuider read different model sources"
+                    )
+            if model_source is None:
                 raise ValueError(
-                    "cannot inject MiniMaxH3SigmaShift: no model consumer "
-                    "reads a ComfySwitchNode output in the Ref2VA workflow"
+                    "cannot inject MiniMaxH3SigmaShift: no BasicScheduler/"
+                    "BasicGuider model consumer reads a ComfySwitchNode "
+                    "output in the Ref2VA workflow"
+                )
+            # Consumers to rewire: nodes whose `model` link reads the source
+            # AND that are NOT transitive inputs of it — splicing the shift
+            # node between source and consumer is only acyclic when the
+            # consumer sits downstream of the source.
+            source_ancestors = _workflow_ancestors(patched, model_source)
+            consumers = [
+                node_id
+                for node_id, node in patched.items()
+                if node_id not in source_ancestors
+                and _link_target((node.get("inputs") or {}).get("model"))
+                == model_source
+            ]
+            if not consumers:
+                raise ValueError(
+                    "cannot inject MiniMaxH3SigmaShift: no rewirable model "
+                    "consumer reads the ComfySwitchNode output in the Ref2VA "
+                    "workflow"
                 )
             sigma_id = _next_clone_id(patched)
             patched[sigma_id] = {
